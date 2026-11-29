@@ -210,3 +210,33 @@ TEST(Sync, NestedSync) {
     EXPECT_EQ(dump(a), "{\"doc\":{\"items\":[\"one\"],\"meta\":{\"by\":\"bob\"}}}");
     EXPECT_EQ(dump(b), dump(a));
 }
+
+// Regression: a put that loses the LWW race for its map entry must still
+// create its container node. The node is part of the document's history
+// and later ops may reference it (here: an insert into the list the losing
+// put created). Before the fix, loading C after A left the insert pending
+// forever because node (1,3) never existed in the receiving doc.
+TEST(Sync, LosingPutStillCreatesNode) {
+    crdt::doc a(1), c(3);
+    // C creates a list at "b" (op (1,3)) and inserts into it (op (2,3)).
+    EXPECT_FALSE(c.make_list({}, "b"));
+    EXPECT_FALSE(c.insert(k("b"), 0, crdt::value{42}));
+    // A overwrites "b" with a higher op id (3,1) > (1,3), so C's put loses.
+    EXPECT_FALSE(a.put({}, "x", crdt::value{1}));
+    EXPECT_FALSE(a.put({}, "y", crdt::value{2}));
+    EXPECT_FALSE(a.put({}, "b", crdt::value{true}));
+
+    crdt::doc d1(11), d2(12);
+    sync_all(a, d1);
+    sync_all(c, d1);  // C's ops arrive after A's winning put.
+    sync_all(c, d2);
+    sync_all(a, d2);  // Same ops, opposite order.
+    EXPECT_EQ(d1.pending_count(), 0u);
+    EXPECT_EQ(d2.pending_count(), 0u);
+    EXPECT_EQ(d1.op_count(), 5u);
+    EXPECT_EQ(d2.op_count(), 5u);
+    // A's value wins the visible entry; C's list is an orphaned subtree.
+    EXPECT_EQ(dump(d1), "{\"b\":true,\"x\":1,\"y\":2}");
+    EXPECT_EQ(dump(d2), dump(d1));
+    EXPECT_EQ(save(d1), save(d2));
+}

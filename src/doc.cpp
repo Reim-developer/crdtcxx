@@ -339,20 +339,27 @@ struct doc::impl {
                 if (parent == nullptr) return make_error_code(errc::not_found);
                 if (parent->type != detail::node::kind::map)
                     return make_error_code(errc::invalid_argument);
+                // The node exists in the document's history even when this
+                // put loses the LWW race for the visible entry: later ops
+                // may reference it (e.g. inserts into a list this put
+                // created), so it must be materialised unconditionally.
+                // Only the visible entry follows the LWW winner; a losing
+                // node is an orphaned subtree that stays addressable in
+                // the node table.
+                detail::node* child = nullptr;
+                if (o.data.tag == detail::payload_tag::map) {
+                    child = create_node(o.id, detail::node::kind::map);
+                } else if (o.data.tag == detail::payload_tag::list) {
+                    child = create_node(o.id, detail::node::kind::list);
+                } else if (o.data.tag == detail::payload_tag::counter) {
+                    child = create_node(o.id, detail::node::kind::counter);
+                }
                 detail::node::map_entry& entry = parent->entries[o.key];
                 if (entry.last_op < o.id) {
                     entry.last_op = o.id;
                     entry.removed = false;
-                    entry.child = nullptr;
-                    if (o.data.tag == detail::payload_tag::map) {
-                        entry.child = create_node(o.id, detail::node::kind::map);
-                    } else if (o.data.tag == detail::payload_tag::list) {
-                        entry.child = create_node(o.id, detail::node::kind::list);
-                    } else if (o.data.tag == detail::payload_tag::counter) {
-                        entry.child = create_node(o.id, detail::node::kind::counter);
-                    } else {
-                        entry.scalar = o.data;
-                    }
+                    entry.child = child;
+                    if (child == nullptr) entry.scalar = o.data;
                 }
                 return std::error_code{};
             }
