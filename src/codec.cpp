@@ -1,6 +1,8 @@
 // Binary op-log codec: magic + version + op count, then one record per
 // op. All integers little-endian, all reads bounds-checked; any
-// truncation, unknown tag, or trailing byte is a clean bad_data error.
+// truncation, unknown tag, trailing byte, or repeated op id is a clean
+// bad_data error. Op ids are unique by construction (one op per
+// (lamport, actor)), so a repeated id means a corrupt log.
 //
 // Layout:
 //   magic "CRDT" (4 bytes), version u16 = 1, op_count u32
@@ -19,6 +21,7 @@
 #include "crdtcxx/error.h"
 
 #include <cstring>
+#include <set>
 #include <utility>
 
 namespace crdt::detail {
@@ -269,11 +272,18 @@ std::error_code decode_ops(const std::uint8_t* data, std::size_t size,
     if (static_cast<std::size_t>(count) * 17 > r.n)
         return make_error_code(errc::bad_data);
     out.reserve(count);
+    // Op ids are unique in a valid log. A repeated id is corrupt input:
+    // without this check, two different ops sharing an id would confuse
+    // load()'s duplicate/pending bookkeeping and break idempotency (the
+    // same bytes would apply a different number of ops on a second load).
+    std::set<op_id> seen;
     for (std::uint32_t i = 0; i < count; ++i) {
         op o;
         if (!r.u64(o.id.lamport) || !r.u64(o.id.actor))
             return make_error_code(errc::bad_data);
         if (o.id.lamport == 0 || o.id.actor == 0)
+            return make_error_code(errc::bad_data);
+        if (!seen.insert(o.id).second)
             return make_error_code(errc::bad_data);
         std::uint8_t kind = 0;
         if (!r.u8(kind)) return make_error_code(errc::bad_data);

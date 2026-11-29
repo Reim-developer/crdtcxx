@@ -1,0 +1,199 @@
+# crdtcxx API
+
+A C++20 CRDT / local-first sync engine. One document type, `crdt::doc`:
+a JSON-like tree replicated by an op log. Include the umbrella header:
+
+```cpp
+#include "crdtcxx/crdtcxx.h"
+```
+
+## Model
+
+A document is a tree. The root is a map. Each node is one of:
+
+- **map** — string keys to values (last-writer-wins per key);
+- **list** — an ordered sequence of values (RGA: inserts carry a unique
+  element id, so concurrent inserts at the same position get a
+  deterministic order and no element is lost);
+- **counter** — a PN-counter (per-actor slots; merge takes the max per
+  slot, the value is the sum);
+- **scalar** — null, bool, int64, double, or string.
+
+Text is a list of characters through the same RGA. There is no rich
+text, no marks, and no movable lists in v0.1.0.
+
+Every mutation is an **op** carrying an actor id (a random 64-bit id
+per doc instance, never 0) and a Lamport timestamp. Ops are the unit of
+sync and persistence. Two replicas that have applied the same set of
+ops hold the same visible state, regardless of the order the ops
+arrived in. Applying the same op twice is a no-op.
+
+## Threading and errors
+
+The library is single-threaded: the caller synchronizes access. It does
+no I/O and no networking; sync is byte buffers in, byte buffers out.
+
+No `crdt::doc` method throws. Fallible methods return `std::error_code`
+(default-constructed means success). `value` and `path` are plain value
+types.
+
+| `crdt::errc` | Meaning |
+| --- | --- |
+| `invalid_argument` | bad path, bad index, wrong value kind |
+| `not_found` | path does not resolve in the visible tree |
+| `type_mismatch` | operation on a node of the wrong kind |
+| `bad_data` | malformed serialized bytes |
+| `no_memory` | allocation failure |
+| `internal_error` | unexpected internal failure (a bug) |
+
+## `crdt::doc`
+
+```cpp
+doc();                              // random actor id (never 0)
+explicit doc(std::uint64_t actor_id);  // deterministic id, for tests
+```
+
+Actor ids must be unique per live doc instance; two live docs sharing
+an actor id will corrupt each other's counter state. The
+deterministic constructor exists for tests — the caller owns
+uniqueness. `doc` is move-only.
+
+```cpp
+std::uint64_t actor_id() const noexcept;
+std::uint64_t clock() const noexcept;      // Lamport clock (>= every lamport in the log)
+std::size_t op_count() const noexcept;     // applied ops in the log
+std::size_t pending_count() const noexcept;  // received ops waiting on a dependency
+```
+
+### Reads
+
+```cpp
+std::error_code get(const path& target, value& out) const;
+std::error_code dump(std::string& out) const;  // canonical text form, for tests/debugging
+```
+
+`get` returns a snapshot of the visible subtree at `target` (the empty
+path is the root). `dump` is deterministic: the same state always
+produces the same bytes (sorted map keys, counters as `counter(N)`).
+
+### Mutations
+
+Each mutation creates one op, applies it locally, and appends it to the
+log. `parent` must resolve to a map (put family) or a list (insert
+family) in the visible tree.
+
+```cpp
+// Scalars only (null/bool/int/double/string). Containers and counters
+// have their own ops; passing one returns invalid_argument.
+std::error_code put(const path& parent, const std::string& key, const value& scalar);
+std::error_code insert(const path& parent, std::size_t index, const value& scalar);
+std::error_code put_counter(const path& parent, const std::string& key);
+std::error_code make_map(const path& parent, const std::string& key);
+std::error_code make_list(const path& parent, const std::string& key);
+std::error_code insert_counter(const path& parent, std::size_t index);
+std::error_code make_map_at(const path& parent, std::size_t index);
+std::error_code make_list_at(const path& parent, std::size_t index);
+std::error_code remove(const path& target);  // not the root
+std::error_code increment(const path& target, std::int64_t delta);  // may be negative
+```
+
+`insert` at `index == size` appends. Indices address the *visible*
+list (tombstoned elements excluded).
+
+### Sync and persistence
+
+```cpp
+// actor -> highest Lamport applied from that actor.
+std::error_code state_vector(std::map<std::uint64_t, std::uint64_t>& out) const;
+// Serialize the whole op log.
+std::error_code save(std::vector<std::uint8_t>& out) const;
+// Serialize the ops the peer (at `since`) does not have yet.
+std::error_code save_incremental(
+    const std::map<std::uint64_t, std::uint64_t>& since,
+    std::vector<std::uint8_t>& out) const;
+// Apply serialized ops.
+std::error_code load(const std::uint8_t* data, std::size_t size);
+std::error_code load(const std::vector<std::uint8_t>& bytes);
+```
+
+Typical sync: A asks B for B's state vector, B replies with
+`save_incremental(A's vector)`, A calls `load` on the bytes. The
+reply contains exactly the ops A has not seen.
+
+`load` is idempotent (loading the same bytes twice changes nothing)
+and order-independent (ops arriving before their dependencies are
+buffered in `pending_` and retried on every `load`). Malformed bytes
+return `bad_data` and leave the doc unchanged. Ops whose dependencies
+never arrive stay pending; they do not block the ops that can apply.
+
+Persistence is the same mechanism: `save` writes the whole log,
+`load` restores it. There is no snapshot or compaction in v0.1.0.
+
+## `crdt::value` and `crdt::path`
+
+```cpp
+struct value {
+    using list = std::vector<value>;
+    using map = std::map<std::string, value>;
+    // null, bool, int64, double, string, counter_value, map, list
+    std::variant<std::monostate, bool, std::int64_t, double,
+                 std::string, counter_value, map, list> data;
+    value();                    // null
+    value(bool); value(int); value(std::int64_t);
+    value(float); value(double);
+    value(const char*); value(std::string);
+    value(counter_value); value(map); value(list);
+    static value counter(std::int64_t v);
+    kind type() const noexcept;  // null/boolean/integer/real/string/counter/map/list
+};
+```
+
+A counter is a distinct type (`counter_value`), never confused with a
+plain integer. Note: unsigned integer literals are ambiguous between
+the `int` and `int64_t` constructors — use plain ints or `int64_t`.
+
+```cpp
+struct path_segment {
+    static path_segment key_of(std::string k);
+    static path_segment index_of(std::size_t i);
+};
+using path = std::vector<path_segment>;
+```
+
+The empty path is the root map.
+
+## Convergence rules
+
+- **Map key**: last-writer-wins by op id `(Lamport, actor)` — the
+  higher id wins; a remove is a tombstone with its own op id, so a
+  remove wins over an older put and loses to a newer one. A put that
+  loses still creates its node in the document's history (later ops
+  may reference it); only the visible entry follows the winner.
+- **List**: each element's parent is the element it was inserted after
+  (or the head). Siblings are ordered by element id, descending, so
+  concurrent inserts at the same position have a deterministic order.
+  A remove tombstones the element; a remove wins only if it observed
+  the element (an op that never saw the element cannot remove it).
+- **Counter**: each actor keeps its own slot (its running total).
+  Merge takes the max per slot; the value is the saturating sum of
+  the slots. Increments from different actors add up; increments from
+  the same actor keep only the latest total.
+
+## Binary format
+
+`save` / `save_incremental` produce an op log: magic `CRDT`, version
+`u16 = 1`, op count `u32`, then one record per op (Lamport `u64`,
+actor `u64`, kind `u8`, then kind fields). All integers little-endian.
+The decoder is bounds-checked; any truncation, unknown tag, trailing
+byte, or repeated op id is a clean `bad_data` error, never a crash.
+Op ids are unique by construction, so a repeated id means a corrupt
+log.
+
+## Limits (v0.1.0)
+
+- No snapshot/compaction: the log only grows. `save` always writes
+  the whole log; `save_incremental` is the way to send less.
+- List operations are O(n) in the list size (the visible sequence is
+  rebuilt per call).
+- No sockets, no threads, no I/O: the caller owns transport, storage,
+  and synchronization.

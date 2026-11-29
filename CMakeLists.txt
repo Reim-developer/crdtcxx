@@ -42,6 +42,7 @@ if(CRDTCXX_BUILD_TESTS)
         tests/test_doc.cxx
         tests/test_sync.cxx
         tests/test_convergence.cxx
+        tests/test_malformed.cxx
     )
     target_link_libraries(crdtcxx_tests PRIVATE crdtcxx GTest::gtest_main)
     if(MSVC)
@@ -60,6 +61,26 @@ if(CRDTCXX_BUILD_TESTS)
         target_compile_options(crdtcxx_demo PRIVATE -Wall -Wextra -Werror)
     endif()
     add_test(NAME demo COMMAND crdtcxx_demo)
+
+    # Corpus replay: every fuzz seed (hex text, see fuzz/corpus/) is run
+    # through the same invariants the libFuzzer harness checks, as an
+    # ordinary test on every platform. The seed files are listed at
+    # configure time and passed as arguments, so the runner needs no
+    # directory listing.
+    add_executable(crdtcxx_corpus_replay fuzz/corpus_replay.cxx)
+    target_link_libraries(crdtcxx_corpus_replay PRIVATE crdtcxx)
+    target_include_directories(crdtcxx_corpus_replay PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/fuzz)
+    if(MSVC)
+        target_compile_options(crdtcxx_corpus_replay PRIVATE /W4 /WX)
+    else()
+        target_compile_options(crdtcxx_corpus_replay PRIVATE -Wall -Wextra -Werror)
+    endif()
+
+    file(GLOB CRDTCXX_CORPUS_FILES LIST_DIRECTORIES false
+        "${CMAKE_CURRENT_SOURCE_DIR}/fuzz/corpus/*")
+    add_test(NAME corpus_replay
+        COMMAND crdtcxx_corpus_replay ${CRDTCXX_CORPUS_FILES})
 endif()
 
 if(CRDTCXX_FUZZING)
