@@ -1,0 +1,77 @@
+cmake_minimum_required(VERSION 3.20)
+project(crdtcxx VERSION 0.1.0 LANGUAGES CXX)
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+
+add_library(crdtcxx
+    src/doc.cpp
+    src/error.cpp
+)
+target_include_directories(crdtcxx PUBLIC
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+    $<INSTALL_INTERFACE:include>
+)
+
+if(MSVC)
+    target_compile_options(crdtcxx PRIVATE /W4 /WX)
+else()
+    target_compile_options(crdtcxx PRIVATE -Wall -Wextra -Werror)
+endif()
+
+option(CRDTCXX_BUILD_TESTS "Build crdtcxx tests" ON)
+option(CRDTCXX_FUZZING "Build libFuzzer targets (clang with libFuzzer only)" OFF)
+
+if(CRDTCXX_BUILD_TESTS)
+    include(FetchContent)
+    FetchContent_Declare(
+        googletest
+        URL https://github.com/google/googletest/archive/refs/tags/v1.14.0.zip
+    )
+    # For Windows: prevent overriding the parent project's compiler/linker settings.
+    set(gtest_force_shared_crt ON CACHE BOOL "" FORCE)
+    FetchContent_MakeAvailable(googletest)
+
+    enable_testing()
+
+    add_executable(crdtcxx_tests
+        tests/test_smoke.cxx
+    )
+    target_link_libraries(crdtcxx_tests PRIVATE crdtcxx GTest::gtest_main)
+    if(MSVC)
+        target_compile_options(crdtcxx_tests PRIVATE /W4 /WX)
+    else()
+        target_compile_options(crdtcxx_tests PRIVATE -Wall -Wextra -Werror)
+    endif()
+    include(GoogleTest)
+    gtest_discover_tests(crdtcxx_tests)
+
+    add_executable(crdtcxx_demo examples/demo.cxx)
+    target_link_libraries(crdtcxx_demo PRIVATE crdtcxx)
+    if(MSVC)
+        target_compile_options(crdtcxx_demo PRIVATE /W4 /WX)
+    else()
+        target_compile_options(crdtcxx_demo PRIVATE -Wall -Wextra -Werror)
+    endif()
+    add_test(NAME demo COMMAND crdtcxx_demo)
+endif()
+
+if(CRDTCXX_FUZZING)
+    # Apple Clang ships no libFuzzer, MSVC has none, and GCC has none:
+    # a live fuzzer is only practical on Linux CI with clang.
+    if(NOT CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
+        message(FATAL_ERROR "CRDTCXX_FUZZING requires clang with libFuzzer")
+    endif()
+
+    # Instrument the library itself: the fuzzer needs ASan and coverage
+    # instrumentation of the code under test.
+    target_compile_options(crdtcxx PRIVATE -fsanitize=fuzzer,address)
+    target_link_options(crdtcxx INTERFACE -fsanitize=address)
+
+    add_executable(fuzz_decode fuzz/fuzz_decode.cpp)
+    target_link_libraries(fuzz_decode PRIVATE crdtcxx)
+    target_compile_options(fuzz_decode PRIVATE -Wall -Wextra -Werror
+        -fsanitize=fuzzer,address)
+    target_link_options(fuzz_decode PRIVATE -fsanitize=fuzzer,address)
+endif()
