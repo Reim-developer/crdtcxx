@@ -7,6 +7,7 @@
 #include <map>
 #include <memory>
 #include <string>
+#include <system_error>
 #include <variant>
 #include <vector>
 
@@ -97,5 +98,11 @@ struct node {
 };
 
 std::int64_t saturating_add(std::int64_t a, std::int64_t b) noexcept;
+
+// Binary op-log codec (src/codec.cpp). encode_ops emits ops in the
+// order given (callers pass log order, which is causal order).
+std::vector<std::uint8_t> encode_ops(const std::vector<op>& ops);
+std::error_code decode_ops(const std::uint8_t* data, std::size_t size,
+                           std::vector<op>& out);
 
 }  // namespace crdt::detail

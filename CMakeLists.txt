@@ -6,6 +6,7 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
 add_library(crdtcxx
+    src/codec.cpp
     src/doc.cpp
     src/error.cpp
 )
@@ -38,6 +39,7 @@ if(CRDTCXX_BUILD_TESTS)
     add_executable(crdtcxx_tests
         tests/test_smoke.cxx
         tests/test_doc.cxx
+        tests/test_sync.cxx
     )
     target_link_libraries(crdtcxx_tests PRIVATE crdtcxx GTest::gtest_main)
     if(MSVC)

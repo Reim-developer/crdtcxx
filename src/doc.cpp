@@ -640,4 +640,85 @@ std::error_code doc::dump(std::string& out) const {
     });
 }
 
+std::error_code doc::state_vector(
+    std::map<std::uint64_t, std::uint64_t>& out) const {
+    return guard([&] {
+        if (!impl_) return make_error_code(errc::internal_error);
+        out.clear();
+        for (const auto& [id, o] : impl_->log_) {
+            (void)o;
+            std::uint64_t& v = out[id.actor];
+            if (id.lamport > v) v = id.lamport;
+        }
+        return std::error_code{};
+    });
+}
+
+std::error_code doc::save(std::vector<std::uint8_t>& out) const {
+    return guard([&] {
+        if (!impl_) return make_error_code(errc::internal_error);
+        std::vector<detail::op> ops;
+        ops.reserve(impl_->log_.size());
+        for (const auto& [id, o] : impl_->log_) {
+            (void)id;
+            ops.push_back(o);
+        }
+        out = detail::encode_ops(ops);
+        return std::error_code{};
+    });
+}
+
+std::error_code doc::save_incremental(
+    const std::map<std::uint64_t, std::uint64_t>& since,
+    std::vector<std::uint8_t>& out) const {
+    return guard([&] {
+        if (!impl_) return make_error_code(errc::internal_error);
+        std::vector<detail::op> ops;
+        for (const auto& [id, o] : impl_->log_) {
+            (void)o;
+            const auto it = since.find(id.actor);
+            const std::uint64_t have = it == since.end() ? 0 : it->second;
+            if (id.lamport > have) ops.push_back(o);
+        }
+        out = detail::encode_ops(ops);
+        return std::error_code{};
+    });
+}
+
+std::error_code doc::load(const std::uint8_t* data, std::size_t size) {
+    return guard([&] {
+        if (!impl_) return make_error_code(errc::internal_error);
+        if (data == nullptr && size != 0)
+            return make_error_code(errc::invalid_argument);
+        std::vector<detail::op> ops;
+        if (const std::error_code ec = detail::decode_ops(data, size, ops); ec)
+            return ec;
+        for (const detail::op& o : ops) {
+            if (o.id.lamport > impl_->clock) impl_->clock = o.id.lamport;
+            if (impl_->log_.find(o.id) != impl_->log_.end()) continue;
+            bool dup_pending = false;
+            for (const detail::op& p : impl_->pending_)
+                if (p.id == o.id) {
+                    dup_pending = true;
+                    break;
+                }
+            if (dup_pending) continue;
+            const std::error_code ec = impl_->apply_op(o);
+            if (!ec) {
+                impl_->record(o);
+            } else if (ec == make_error_code(errc::invalid_argument)) {
+                // Malformed op: drop it. It can never apply anywhere.
+            } else {
+                impl_->pending_.push_back(o);
+            }
+        }
+        impl_->retry_pending();
+        return std::error_code{};
+    });
+}
+
+std::error_code doc::load(const std::vector<std::uint8_t>& bytes) {
+    return load(bytes.data(), bytes.size());
+}
+
 }  // namespace crdt
