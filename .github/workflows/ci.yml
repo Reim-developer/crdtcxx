@@ -1,0 +1,73 @@
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+
+jobs:
+  build-and-test:
+    name: ${{ matrix.os }} (${{ matrix.label }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            label: gcc
+            cxx: g++
+          - os: ubuntu-latest
+            label: clang
+            cxx: clang++
+          - os: macos-latest
+            label: clang
+            cxx: clang++
+          - os: windows-latest
+            label: msvc
+            cxx: ""
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure
+        shell: bash
+        run: |
+          if [ -n "${{ matrix.cxx }}" ]; then
+            export CXX="${{ matrix.cxx }}"
+          fi
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+
+      - name: Build
+        run: cmake --build build --config Release
+
+      - name: Test
+        run: ctest --test-dir build -C Release --output-on-failure
+
+  # Live fuzzing is Linux-only by design: Apple Clang ships no libFuzzer
+  # and MSVC has none. The corpus itself is replayed as an ordinary test
+  # on every platform (see corpus_replay), so a crash found here is
+  # verified fixed everywhere. The target runs 60 seconds; any crash
+  # or leak fails the job.
+  fuzz:
+    name: fuzz (ubuntu, clang, libFuzzer)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure
+        run: |
+          export CXX=clang++
+          cmake -S . -B build-fuzz -DCMAKE_BUILD_TYPE=Release -DCRDTCXX_FUZZING=ON -DCRDTCXX_BUILD_TESTS=OFF
+
+      - name: Build
+        run: cmake --build build-fuzz --config Release
+
+      - name: Decode corpus seeds
+        # Corpus seeds are stored as hex text (push-files is UTF-8-only);
+        # libFuzzer needs the raw seed bytes, so decode them first.
+        run: |
+          mkdir -p build-fuzz/corpus-bin
+          python3 -c "import binascii,glob,os; [open('build-fuzz/corpus-bin/'+os.path.basename(p)[:-4]+'.bin','wb').write(binascii.unhexlify(open(p).read().strip())) for p in glob.glob('fuzz/corpus/*.hex')]"
+
+      - name: Fuzz decode
+        run: ./build-fuzz/fuzz_decode build-fuzz/corpus-bin -max_total_time=60
