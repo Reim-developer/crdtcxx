@@ -166,42 +166,42 @@ struct reader {
         n -= len;
         return true;
     }
-    bool payload(payload& p) {
+    bool payload(payload& out) {
         std::uint8_t tag = 0;
         if (!u8(tag)) return false;
         switch (tag) {
-            case k_tag_null: p.tag = payload_tag::null; return true;
+            case k_tag_null: out.tag = payload_tag::null; return true;
             case k_tag_bool: {
                 std::uint8_t b = 0;
                 if (!u8(b) || b > 1) return false;
-                p.tag = payload_tag::boolean;
-                p.scalar = b != 0;
+                out.tag = payload_tag::boolean;
+                out.scalar = b != 0;
                 return true;
             }
             case k_tag_int: {
                 std::int64_t v = 0;
                 if (!i64(v)) return false;
-                p.tag = payload_tag::integer;
-                p.scalar = v;
+                out.tag = payload_tag::integer;
+                out.scalar = v;
                 return true;
             }
             case k_tag_double: {
                 double v = 0;
                 if (!f64(v)) return false;
-                p.tag = payload_tag::real;
-                p.scalar = v;
+                out.tag = payload_tag::real;
+                out.scalar = v;
                 return true;
             }
             case k_tag_string: {
                 std::string s;
                 if (!str(s)) return false;
-                p.tag = payload_tag::string;
-                p.scalar = std::move(s);
+                out.tag = payload_tag::string;
+                out.scalar = std::move(s);
                 return true;
             }
-            case k_tag_map: p.tag = payload_tag::map; return true;
-            case k_tag_list: p.tag = payload_tag::list; return true;
-            case k_tag_counter: p.tag = payload_tag::counter; return true;
+            case k_tag_map: out.tag = payload_tag::map; return true;
+            case k_tag_list: out.tag = payload_tag::list; return true;
+            case k_tag_counter: out.tag = payload_tag::counter; return true;
             default: return false;
         }
     }
