@@ -1,13 +1,43 @@
 #pragma once
 
 #include "crdtcxx/error.h"
+#include "crdtcxx/value.h"
 #include "crdtcxx/version.h"
 
 #include <cstddef>
 #include <cstdint>
+#include <map>
 #include <memory>
+#include <string>
+#include <vector>
 
 namespace crdt {
+
+// One address step in the visible tree: a map key or a list index.
+struct path_segment {
+    std::string key;
+    std::size_t index = 0;
+    bool is_index = false;
+
+    static path_segment key_of(std::string k) {
+        path_segment s;
+        s.key = std::move(k);
+        s.is_index = false;
+        return s;
+    }
+    static path_segment index_of(std::size_t i) {
+        path_segment s;
+        s.index = i;
+        s.is_index = true;
+        return s;
+    }
+
+    bool operator==(const path_segment&) const = default;
+};
+
+// An address in the visible tree. The empty path is the root map.
+// Indices address the *visible* list (tombstoned elements excluded).
+using path = std::vector<path_segment>;
 
 // A CRDT document: a JSON-like tree (maps, ordered lists, scalars,
 // counters) replicated by an op log. All replicas that have applied the
@@ -44,6 +74,51 @@ public:
     // Ops received but not yet applicable (a dependency is missing).
     // They are retried on every load().
     std::size_t pending_count() const noexcept;
+
+    // -- mutations: each creates one op, applies it locally, appends
+    // it to the log. `parent` must resolve to a map (put family) or a
+    // list (insert family) in the visible tree.
+    //
+    // put/insert carry scalars only (null/bool/int/double/string);
+    // containers and counters have their own ops below.
+    std::error_code put(const path& parent, const std::string& key,
+                        const value& scalar);
+    std::error_code put_counter(const path& parent, const std::string& key);
+    std::error_code make_map(const path& parent, const std::string& key);
+    std::error_code make_list(const path& parent, const std::string& key);
+    // Insert at `index` in the visible list; index == size appends.
+    std::error_code insert(const path& parent, std::size_t index,
+                           const value& scalar);
+    std::error_code insert_counter(const path& parent, std::size_t index);
+    std::error_code make_map_at(const path& parent, std::size_t index);
+    std::error_code make_list_at(const path& parent, std::size_t index);
+    // Remove the map entry or list element at `target` (not the root).
+    std::error_code remove(const path& target);
+    // Add `delta` to the counter at `target` (may be negative).
+    std::error_code increment(const path& target, std::int64_t delta);
+
+    // -- reads --
+    // Snapshot of the visible subtree at `target` (empty path = root).
+    std::error_code get(const path& target, value& out) const;
+    // Canonical text form of the whole visible tree, for tests and
+    // debugging. Deterministic: same state, same bytes.
+    std::error_code dump(std::string& out) const;
+
+    // -- sync & persistence (implemented in the next step) --
+    // actor -> highest lamport applied from that actor.
+    std::error_code state_vector(
+        std::map<std::uint64_t, std::uint64_t>& out) const;
+    // Serialize the whole op log.
+    std::error_code save(std::vector<std::uint8_t>& out) const;
+    // Serialize the ops the peer (at `since`) does not have yet.
+    std::error_code save_incremental(
+        const std::map<std::uint64_t, std::uint64_t>& since,
+        std::vector<std::uint8_t>& out) const;
+    // Apply serialized ops. Unknown or duplicate ops are ignored;
+    // ops whose dependencies are missing are buffered and retried on
+    // the next load(). Malformed bytes are a clean bad_data error.
+    std::error_code load(const std::uint8_t* data, std::size_t size);
+    std::error_code load(const std::vector<std::uint8_t>& bytes);
 
 private:
     struct impl;

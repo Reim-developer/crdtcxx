@@ -37,6 +37,7 @@ if(CRDTCXX_BUILD_TESTS)
 
     add_executable(crdtcxx_tests
         tests/test_smoke.cxx
+        tests/test_doc.cxx
     )
     target_link_libraries(crdtcxx_tests PRIVATE crdtcxx GTest::gtest_main)
     if(MSVC)

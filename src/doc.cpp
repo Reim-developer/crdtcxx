@@ -1,15 +1,28 @@
 #include "crdtcxx/doc.h"
 
+#include "crdtcxx/value.h"
+#include "internal.h"
+
+#include <algorithm>
+#include <charconv>
+#include <functional>
+#include <limits>
 #include <random>
 
 namespace crdt {
-
-struct doc::impl {
-    std::uint64_t actor_id = 0;
-    std::uint64_t clock = 0;
-};
-
 namespace {
+
+template <typename F>
+std::error_code guard(F&& f) noexcept {
+    try {
+        return f();
+    } catch (const std::bad_alloc&) {
+        return make_error_code(errc::no_memory);
+    } catch (...) {
+        return make_error_code(errc::internal_error);
+    }
+}
+
 std::uint64_t random_actor_id() {
     std::random_device rd;
     std::mt19937_64 rng(rd());
@@ -19,7 +32,445 @@ std::uint64_t random_actor_id() {
     }
     return id;
 }
+
+detail::payload payload_from_value(const value& v) {
+    detail::payload p;
+    switch (v.type()) {
+        case value::kind::null: p.tag = detail::payload_tag::null; break;
+        case value::kind::boolean:
+            p.tag = detail::payload_tag::boolean;
+            p.scalar = std::get<bool>(v.data);
+            break;
+        case value::kind::integer:
+            p.tag = detail::payload_tag::integer;
+            p.scalar = std::get<std::int64_t>(v.data);
+            break;
+        case value::kind::real:
+            p.tag = detail::payload_tag::real;
+            p.scalar = std::get<double>(v.data);
+            break;
+        case value::kind::string:
+            p.tag = detail::payload_tag::string;
+            p.scalar = std::get<std::string>(v.data);
+            break;
+        case value::kind::counter: p.tag = detail::payload_tag::counter; break;
+        case value::kind::map: p.tag = detail::payload_tag::map; break;
+        case value::kind::list: p.tag = detail::payload_tag::list; break;
+    }
+    return p;
+}
+
+value value_from_payload(const detail::payload& p) {
+    switch (p.tag) {
+        case detail::payload_tag::null: return value{};
+        case detail::payload_tag::boolean: return value{std::get<bool>(p.scalar)};
+        case detail::payload_tag::integer: return value{std::get<std::int64_t>(p.scalar)};
+        case detail::payload_tag::real: return value{std::get<double>(p.scalar)};
+        case detail::payload_tag::string: return value{std::get<std::string>(p.scalar)};
+        case detail::payload_tag::counter: return value::counter(0);
+        case detail::payload_tag::map: return value{value::map{}};
+        case detail::payload_tag::list: return value{value::list{}};
+    }
+    return value{};
+}
+
+std::string quote_string(const std::string& s) {
+    static const char* k_hex = "0123456789abcdef";
+    std::string out;
+    out += '"';
+    for (unsigned char c : s) {
+        switch (c) {
+            case '"': out += "\\\""; break;
+            case '\\': out += "\\\\"; break;
+            case '\n': out += "\\n"; break;
+            case '\r': out += "\\r"; break;
+            case '\t': out += "\\t"; break;
+            default:
+                if (c < 0x20 || c >= 0x7f) {
+                    out += "\\u00";
+                    out += k_hex[(c >> 4) & 0xF];
+                    out += k_hex[c & 0xF];
+                } else {
+                    out += static_cast<char>(c);
+                }
+        }
+    }
+    out += '"';
+    return out;
+}
+
+std::string canonical(const value& v) {
+    switch (v.type()) {
+        case value::kind::null: return "null";
+        case value::kind::boolean: return std::get<bool>(v.data) ? "true" : "false";
+        case value::kind::integer: return std::to_string(std::get<std::int64_t>(v.data));
+        case value::kind::real: {
+            char buf[64];
+            const auto res = std::to_chars(buf, buf + sizeof(buf), std::get<double>(v.data));
+            return std::string(buf, res.ptr);
+        }
+        case value::kind::string: return quote_string(std::get<std::string>(v.data));
+        case value::kind::counter:
+            return "counter(" + std::to_string(std::get<counter_value>(v.data).value) + ")";
+        case value::kind::map: {
+            std::string out = "{";
+            bool first = true;
+            for (const auto& [k, val] : std::get<value::map>(v.data)) {
+                if (!first) out += ",";
+                first = false;
+                out += quote_string(k);
+                out += ":";
+                out += canonical(val);
+            }
+            out += "}";
+            return out;
+        }
+        case value::kind::list: {
+            std::string out = "[";
+            bool first = true;
+            for (const value& item : std::get<value::list>(v.data)) {
+                if (!first) out += ",";
+                first = false;
+                out += canonical(item);
+            }
+            out += "]";
+            return out;
+        }
+    }
+    return "null";
+}
+
 }  // namespace
+
+namespace detail {
+
+std::int64_t saturating_add(std::int64_t a, std::int64_t b) noexcept {
+    if (b > 0 && a > (std::numeric_limits<std::int64_t>::max)() - b) {
+        return (std::numeric_limits<std::int64_t>::max)();
+    }
+    if (b < 0 && a < (std::numeric_limits<std::int64_t>::min)() - b) {
+        return (std::numeric_limits<std::int64_t>::min)();
+    }
+    return a + b;
+}
+
+std::int64_t node::counter_value() const {
+    std::int64_t sum = 0;
+    for (const auto& [actor, slot] : slots) {
+        (void)actor;
+        sum = saturating_add(sum, slot.second);
+    }
+    return sum;
+}
+
+}  // namespace detail
+
+struct doc::impl {
+    std::uint64_t actor_id = 0;
+    std::uint64_t clock = 0;
+    std::map<detail::op_id, detail::op> log_;  // applied ops, by (lamport, actor)
+    std::map<detail::op_id, std::unique_ptr<detail::node>> nodes_;
+    std::vector<detail::op> pending_;
+
+    impl() {
+        auto root = std::make_unique<detail::node>();
+        root->type = detail::node::kind::map;
+        root->id = detail::k_root_id;
+        nodes_.emplace(detail::k_root_id, std::move(root));
+    }
+
+    detail::node* find_node(const detail::op_id& id) {
+        const auto it = nodes_.find(id);
+        return it == nodes_.end() ? nullptr : it->second.get();
+    }
+
+    detail::node* root() { return nodes_.at(detail::k_root_id).get(); }
+
+    detail::node* create_node(const detail::op_id& id, detail::node::kind kind) {
+        if (detail::node* existing = find_node(id)) return existing;
+        auto n = std::make_unique<detail::node>();
+        n->type = kind;
+        n->id = id;
+        detail::node* ptr = n.get();
+        nodes_.emplace(id, std::move(n));
+        return ptr;
+    }
+
+    std::uint64_t next_lamport() { return ++clock; }
+
+    detail::op new_op(detail::op_kind kind) {
+        detail::op o;
+        o.kind = kind;
+        o.id = {next_lamport(), actor_id};
+        return o;
+    }
+
+    void record(const detail::op& o) {
+        log_.emplace(o.id, o);
+        if (o.id.lamport > clock) clock = o.id.lamport;
+    }
+
+    // Visible list elements in RGA order (tombstones excluded). The
+    // list is a tree: each element's parent is the element it was
+    // inserted after, siblings ordered by id descending; the sequence
+    // is a pre-order traversal.
+    std::vector<detail::node::list_element*> visible_sequence(detail::node* list) {
+        std::map<detail::op_id, std::vector<detail::node::list_element*>> children;
+        for (auto& [id, el] : list->elements) {
+            (void)id;
+            children[el.after].push_back(&el);
+        }
+        for (auto& [after, vec] : children) {
+            (void)after;
+            std::sort(vec.begin(), vec.end(),
+                      [](const detail::node::list_element* a,
+                         const detail::node::list_element* b) {
+                          return b->id < a->id;  // siblings: higher id first
+                      });
+        }
+        std::vector<detail::node::list_element*> out;
+        std::function<void(const detail::op_id&)> dfs = [&](const detail::op_id& parent) {
+            const auto it = children.find(parent);
+            if (it == children.end()) return;
+            for (detail::node::list_element* el : it->second) {
+                if (!el->tombstoned) out.push_back(el);
+                dfs(el->id);
+            }
+        };
+        dfs(detail::k_root_id);
+        return out;
+    }
+
+    // Resolve a path to a container node. Empty path = root.
+    std::error_code resolve_node(const path& p, detail::node*& out) {
+        detail::node* cur = root();
+        for (const path_segment& seg : p) {
+            if (!seg.is_index) {
+                if (cur->type != detail::node::kind::map)
+                    return make_error_code(errc::type_mismatch);
+                const auto it = cur->entries.find(seg.key);
+                if (it == cur->entries.end() || it->second.removed)
+                    return make_error_code(errc::not_found);
+                if (it->second.child == nullptr)
+                    return make_error_code(errc::type_mismatch);
+                cur = it->second.child;
+            } else {
+                if (cur->type != detail::node::kind::list)
+                    return make_error_code(errc::type_mismatch);
+                std::vector<detail::node::list_element*> seq = visible_sequence(cur);
+                if (seg.index >= seq.size()) return make_error_code(errc::not_found);
+                if (seq[seg.index]->child == nullptr)
+                    return make_error_code(errc::type_mismatch);
+                cur = seq[seg.index]->child;
+            }
+        }
+        out = cur;
+        return std::error_code{};
+    }
+
+    struct target {
+        detail::node* parent = nullptr;
+        bool is_key = false;
+        std::string key;
+        detail::node::list_element* element = nullptr;
+        detail::node::map_entry* entry = nullptr;
+    };
+
+    // Resolve a non-empty path to its target location.
+    std::error_code resolve_target(const path& p, target& out) {
+        if (p.empty()) return make_error_code(errc::invalid_argument);
+        const path parent_path(p.begin(), p.end() - 1);
+        detail::node* parent = nullptr;
+        if (const std::error_code ec = resolve_node(parent_path, parent); ec) return ec;
+        const path_segment& last = p.back();
+        out.parent = parent;
+        if (!last.is_index) {
+            if (parent->type != detail::node::kind::map)
+                return make_error_code(errc::type_mismatch);
+            const auto it = parent->entries.find(last.key);
+            if (it == parent->entries.end() || it->second.removed)
+                return make_error_code(errc::not_found);
+            out.is_key = true;
+            out.key = last.key;
+            out.entry = &it->second;
+            return std::error_code{};
+        }
+        if (parent->type != detail::node::kind::list)
+            return make_error_code(errc::type_mismatch);
+        std::vector<detail::node::list_element*> seq = visible_sequence(parent);
+        if (last.index >= seq.size()) return make_error_code(errc::not_found);
+        out.is_key = false;
+        out.element = seq[last.index];
+        return std::error_code{};
+    }
+
+    value snapshot(detail::node* n) {
+        switch (n->type) {
+            case detail::node::kind::map: {
+                value::map m;
+                for (auto& [k, e] : n->entries) {
+                    if (e.removed) continue;
+                    m.emplace(k, e.child ? snapshot(e.child) : value_from_payload(e.scalar));
+                }
+                return value{std::move(m)};
+            }
+            case detail::node::kind::list: {
+                value::list l;
+                for (detail::node::list_element* el : visible_sequence(n)) {
+                    l.push_back(el->child ? snapshot(el->child)
+                                          : value_from_payload(el->scalar));
+                }
+                return value{std::move(l)};
+            }
+            case detail::node::kind::counter:
+                return value::counter(n->counter_value());
+        }
+        return value{};
+    }
+
+    // Apply one op. ok = applied; not_found = a dependency is missing
+    // (caller buffers the op); invalid_argument = malformed op (caller
+    // drops it). The op is NOT recorded in the log here; the caller does
+    // that after a successful apply.
+    std::error_code apply_op(const detail::op& o) {
+        switch (o.kind) {
+            case detail::op_kind::map_put: {
+                detail::node* parent = find_node(o.parent);
+                if (parent == nullptr) return make_error_code(errc::not_found);
+                if (parent->type != detail::node::kind::map)
+                    return make_error_code(errc::invalid_argument);
+                detail::node::map_entry& entry = parent->entries[o.key];
+                if (entry.last_op < o.id) {
+                    entry.last_op = o.id;
+                    entry.removed = false;
+                    entry.child = nullptr;
+                    if (o.data.tag == detail::payload_tag::map) {
+                        entry.child = create_node(o.id, detail::node::kind::map);
+                    } else if (o.data.tag == detail::payload_tag::list) {
+                        entry.child = create_node(o.id, detail::node::kind::list);
+                    } else if (o.data.tag == detail::payload_tag::counter) {
+                        entry.child = create_node(o.id, detail::node::kind::counter);
+                    } else {
+                        entry.scalar = o.data;
+                    }
+                }
+                return std::error_code{};
+            }
+            case detail::op_kind::map_remove: {
+                detail::node* parent = find_node(o.parent);
+                if (parent == nullptr) return make_error_code(errc::not_found);
+                if (parent->type != detail::node::kind::map)
+                    return make_error_code(errc::invalid_argument);
+                detail::node::map_entry& entry = parent->entries[o.key];
+                if (entry.last_op < o.id) {
+                    entry.last_op = o.id;
+                    entry.removed = true;
+                }
+                return std::error_code{};
+            }
+            case detail::op_kind::list_insert: {
+                detail::node* parent = find_node(o.parent);
+                if (parent == nullptr) return make_error_code(errc::not_found);
+                if (parent->type != detail::node::kind::list)
+                    return make_error_code(errc::invalid_argument);
+                if (o.after != detail::k_root_id &&
+                    parent->elements.find(o.after) == parent->elements.end())
+                    return make_error_code(errc::not_found);
+                if (parent->elements.find(o.id) != parent->elements.end())
+                    return std::error_code{};
+                detail::node::list_element el;
+                el.id = o.id;
+                el.after = o.after;
+                el.scalar = o.data;
+                if (o.data.tag == detail::payload_tag::map) {
+                    el.child = create_node(o.id, detail::node::kind::map);
+                } else if (o.data.tag == detail::payload_tag::list) {
+                    el.child = create_node(o.id, detail::node::kind::list);
+                } else if (o.data.tag == detail::payload_tag::counter) {
+                    el.child = create_node(o.id, detail::node::kind::counter);
+                }
+                parent->elements.emplace(o.id, std::move(el));
+                return std::error_code{};
+            }
+            case detail::op_kind::list_remove: {
+                detail::node* parent = find_node(o.parent);
+                if (parent == nullptr) return make_error_code(errc::not_found);
+                if (parent->type != detail::node::kind::list)
+                    return make_error_code(errc::invalid_argument);
+                const auto it = parent->elements.find(o.target);
+                if (it == parent->elements.end())
+                    return make_error_code(errc::not_found);
+                it->second.tombstoned = true;
+                return std::error_code{};
+            }
+            case detail::op_kind::counter_inc: {
+                detail::node* node = find_node(o.target);
+                if (node == nullptr) return make_error_code(errc::not_found);
+                if (node->type != detail::node::kind::counter)
+                    return make_error_code(errc::invalid_argument);
+                auto& slot = node->slots[o.id.actor];
+                if (o.id.lamport > slot.first) slot = {o.id.lamport, o.total};
+                return std::error_code{};
+            }
+        }
+        return make_error_code(errc::invalid_argument);
+    }
+
+    void retry_pending() {
+        bool progress = true;
+        while (progress) {
+            progress = false;
+            for (auto it = pending_.begin(); it != pending_.end();) {
+                if (log_.find(it->id) != log_.end()) {
+                    it = pending_.erase(it);
+                    continue;
+                }
+                const std::error_code ec = apply_op(*it);
+                if (!ec) {
+                    record(*it);
+                    it = pending_.erase(it);
+                    progress = true;
+                } else if (ec == make_error_code(errc::invalid_argument)) {
+                    it = pending_.erase(it);  // malformed: drop
+                } else {
+                    ++it;  // still missing a dependency
+                }
+            }
+        }
+    }
+
+    std::error_code put_impl(const path& parent, const std::string& key,
+                             const detail::payload& data) {
+        detail::node* p = nullptr;
+        if (const std::error_code ec = resolve_node(parent, p); ec) return ec;
+        if (p->type != detail::node::kind::map)
+            return make_error_code(errc::type_mismatch);
+        detail::op o = new_op(detail::op_kind::map_put);
+        o.parent = p->id;
+        o.key = key;
+        o.data = data;
+        if (const std::error_code ec = apply_op(o); ec) return ec;
+        record(o);
+        return std::error_code{};
+    }
+
+    std::error_code insert_impl(const path& parent, std::size_t index,
+                                const detail::payload& data) {
+        detail::node* p = nullptr;
+        if (const std::error_code ec = resolve_node(parent, p); ec) return ec;
+        if (p->type != detail::node::kind::list)
+            return make_error_code(errc::type_mismatch);
+        std::vector<detail::node::list_element*> seq = visible_sequence(p);
+        if (index > seq.size()) return make_error_code(errc::invalid_argument);
+        detail::op o = new_op(detail::op_kind::list_insert);
+        o.parent = p->id;
+        o.after = index == 0 ? detail::k_root_id : seq[index - 1]->id;
+        o.data = data;
+        if (const std::error_code ec = apply_op(o); ec) return ec;
+        record(o);
+        return std::error_code{};
+    }
+};
 
 doc::doc() : impl_(new impl()) { impl_->actor_id = random_actor_id(); }
 
@@ -32,9 +483,161 @@ doc::doc(doc&&) noexcept = default;
 doc& doc::operator=(doc&&) noexcept = default;
 doc::~doc() = default;
 
-std::uint64_t doc::actor_id() const noexcept { return impl_->actor_id; }
-std::uint64_t doc::clock() const noexcept { return impl_->clock; }
-std::size_t doc::op_count() const noexcept { return 0; }
-std::size_t doc::pending_count() const noexcept { return 0; }
+std::uint64_t doc::actor_id() const noexcept {
+    return impl_ ? impl_->actor_id : 0;
+}
+std::uint64_t doc::clock() const noexcept { return impl_ ? impl_->clock : 0; }
+std::size_t doc::op_count() const noexcept { return impl_ ? impl_->log_.size() : 0; }
+std::size_t doc::pending_count() const noexcept {
+    return impl_ ? impl_->pending_.size() : 0;
+}
+
+std::error_code doc::put(const path& parent, const std::string& key,
+                         const value& scalar) {
+    return guard([&] {
+        if (!impl_) return make_error_code(errc::internal_error);
+        if (!scalar.is_scalar()) return make_error_code(errc::invalid_argument);
+        return impl_->put_impl(parent, key, payload_from_value(scalar));
+    });
+}
+
+std::error_code doc::put_counter(const path& parent, const std::string& key) {
+    return guard([&] {
+        if (!impl_) return make_error_code(errc::internal_error);
+        detail::payload data;
+        data.tag = detail::payload_tag::counter;
+        return impl_->put_impl(parent, key, data);
+    });
+}
+
+std::error_code doc::make_map(const path& parent, const std::string& key) {
+    return guard([&] {
+        if (!impl_) return make_error_code(errc::internal_error);
+        detail::payload data;
+        data.tag = detail::payload_tag::map;
+        return impl_->put_impl(parent, key, data);
+    });
+}
+
+std::error_code doc::make_list(const path& parent, const std::string& key) {
+    return guard([&] {
+        if (!impl_) return make_error_code(errc::internal_error);
+        detail::payload data;
+        data.tag = detail::payload_tag::list;
+        return impl_->put_impl(parent, key, data);
+    });
+}
+
+std::error_code doc::insert(const path& parent, std::size_t index,
+                            const value& scalar) {
+    return guard([&] {
+        if (!impl_) return make_error_code(errc::internal_error);
+        if (!scalar.is_scalar()) return make_error_code(errc::invalid_argument);
+        return impl_->insert_impl(parent, index, payload_from_value(scalar));
+    });
+}
+
+std::error_code doc::insert_counter(const path& parent, std::size_t index) {
+    return guard([&] {
+        if (!impl_) return make_error_code(errc::internal_error);
+        detail::payload data;
+        data.tag = detail::payload_tag::counter;
+        return impl_->insert_impl(parent, index, data);
+    });
+}
+
+std::error_code doc::make_map_at(const path& parent, std::size_t index) {
+    return guard([&] {
+        if (!impl_) return make_error_code(errc::internal_error);
+        detail::payload data;
+        data.tag = detail::payload_tag::map;
+        return impl_->insert_impl(parent, index, data);
+    });
+}
+
+std::error_code doc::make_list_at(const path& parent, std::size_t index) {
+    return guard([&] {
+        if (!impl_) return make_error_code(errc::internal_error);
+        detail::payload data;
+        data.tag = detail::payload_tag::list;
+        return impl_->insert_impl(parent, index, data);
+    });
+}
+
+std::error_code doc::remove(const path& target) {
+    return guard([&] {
+        if (!impl_) return make_error_code(errc::internal_error);
+        impl::target t;
+        if (const std::error_code ec = impl_->resolve_target(target, t); ec) return ec;
+        detail::op o;
+        if (t.is_key) {
+            o = impl_->new_op(detail::op_kind::map_remove);
+            o.parent = t.parent->id;
+            o.key = t.key;
+        } else {
+            o = impl_->new_op(detail::op_kind::list_remove);
+            o.parent = t.parent->id;
+            o.target = t.element->id;
+        }
+        if (const std::error_code ec = impl_->apply_op(o); ec) return ec;
+        impl_->record(o);
+        return std::error_code{};
+    });
+}
+
+std::error_code doc::increment(const path& target, std::int64_t delta) {
+    return guard([&] {
+        if (!impl_) return make_error_code(errc::internal_error);
+        impl::target t;
+        if (const std::error_code ec = impl_->resolve_target(target, t); ec) return ec;
+        detail::node* counter = nullptr;
+        if (t.is_key) {
+            if (t.entry->child == nullptr) return make_error_code(errc::type_mismatch);
+            counter = t.entry->child;
+        } else {
+            if (t.element->child == nullptr) return make_error_code(errc::type_mismatch);
+            counter = t.element->child;
+        }
+        if (counter->type != detail::node::kind::counter)
+            return make_error_code(errc::type_mismatch);
+        const auto it = counter->slots.find(impl_->actor_id);
+        const std::int64_t mine = it == counter->slots.end() ? 0 : it->second.second;
+        detail::op o = impl_->new_op(detail::op_kind::counter_inc);
+        o.target = counter->id;
+        o.delta = delta;
+        o.total = detail::saturating_add(mine, delta);
+        if (const std::error_code ec = impl_->apply_op(o); ec) return ec;
+        impl_->record(o);
+        return std::error_code{};
+    });
+}
+
+std::error_code doc::get(const path& target, value& out) const {
+    return guard([&] {
+        if (!impl_) return make_error_code(errc::internal_error);
+        if (target.empty()) {
+            out = impl_->snapshot(impl_->root());
+            return std::error_code{};
+        }
+        impl::target t;
+        if (const std::error_code ec = impl_->resolve_target(target, t); ec) return ec;
+        if (t.is_key) {
+            out = t.entry->child ? impl_->snapshot(t.entry->child)
+                                 : value_from_payload(t.entry->scalar);
+        } else {
+            out = t.element->child ? impl_->snapshot(t.element->child)
+                                   : value_from_payload(t.element->scalar);
+        }
+        return std::error_code{};
+    });
+}
+
+std::error_code doc::dump(std::string& out) const {
+    return guard([&] {
+        if (!impl_) return make_error_code(errc::internal_error);
+        out = canonical(impl_->snapshot(impl_->root()));
+        return std::error_code{};
+    });
+}
 
 }  // namespace crdt
