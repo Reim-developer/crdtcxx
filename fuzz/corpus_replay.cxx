@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <vector>
 
 #include "check_input.h"
@@ -53,24 +54,26 @@ bool hex_decode(std::vector<std::uint8_t>& buf, std::size_t& out_len) {
 }
 
 bool read_seed(const char* path, std::vector<std::uint8_t>& bytes) {
-    std::FILE* f = std::fopen(path, "rb");
-    if (f == nullptr) {
+    // std::ifstream, not std::fopen: MSVC deprecates fopen (C4996,
+    // an error under /WX in CI) and the stream API is portable.
+    std::ifstream in(path, std::ios::binary);
+    if (!in) {
         std::fprintf(stderr, "corpus_replay: cannot open %s\n", path);
         return false;
     }
     std::vector<std::uint8_t> text;
     unsigned char chunk[4096];
-    std::size_t n = 0;
-    while ((n = std::fread(chunk, 1, sizeof(chunk), f)) > 0) {
+    while (in) {
+        in.read(reinterpret_cast<char*>(chunk),
+                static_cast<std::streamsize>(sizeof(chunk)));
+        const std::size_t n = static_cast<std::size_t>(in.gcount());
         if (text.size() + n > MAX_SEED_SIZE) {
             std::fprintf(stderr, "corpus_replay: %s exceeds %u bytes\n", path,
                          MAX_SEED_SIZE);
-            std::fclose(f);
             return false;
         }
         text.insert(text.end(), chunk, chunk + n);
     }
-    std::fclose(f);
     std::size_t len = 0;
     if (!hex_decode(text, len)) {
         std::fprintf(stderr, "corpus_replay: %s is not valid hex\n", path);
