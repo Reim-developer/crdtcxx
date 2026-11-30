@@ -1,11 +1,13 @@
 #include "crdtcxx/doc.hxx"
 
 #include "crdtcxx/value.hxx"
+#include "arena.hxx"
 #include "internal.hxx"
 
 #include <charconv>
 #include <limits>
 #include <map>
+#include <new>
 #include <random>
 #include <unordered_set>
 
@@ -203,32 +205,54 @@ struct doc::impl {
     // replicas' saved bytes identical (the convergence test checks
     // byte identity). Everything else below is hashed.
     std::map<detail::op_id, detail::op> log_;
-    detail::flat_map<detail::op_id, std::unique_ptr<detail::node>, detail::op_id_hash> nodes_;
+    // Bump arena for nodes (and, below, list elements): one 64 KiB
+    // block holds ~280 nodes, so node creation is a pointer bump
+    // instead of a malloc. Declared first so its destructor runs
+    // last; ~impl() below destroys the nodes and clears the arena
+    // explicitly. Nodes are destroyed (their members freed) before
+    // the arena's blocks are released.
+    detail::arena arena_;
+    detail::flat_map<detail::op_id, detail::node*, detail::op_id_hash> nodes_;
     std::vector<detail::op> pending_;
     std::unordered_set<detail::op_id, detail::op_id_hash> pending_ids_;
 
     impl() {
-        auto root = std::make_unique<detail::node>();
+        auto* root = new (arena_.allocate(sizeof(detail::node),
+                                         alignof(detail::node)))
+            detail::node();
         root->type = detail::node::kind::map;
         root->id = detail::k_root_id;
-        nodes_.insert(detail::k_root_id, std::move(root));
+        nodes_.insert(detail::k_root_id, root);
+    }
+
+    ~impl() {
+        // Destroy the nodes (freeing their members' heap storage:
+        // the entries/slots tables, the elements map, the visible
+        // lists) before releasing the arena blocks the nodes
+        // themselves sit in.
+        for (auto& [id, n] : nodes_) {
+            (void)id;
+            n->~node();
+        }
+        arena_.clear();
     }
 
     detail::node* find_node(const detail::op_id& id) {
         auto* found = nodes_.find(id);
-        return found == nullptr ? nullptr : found->get();
+        return found == nullptr ? nullptr : *found;
     }
 
-    detail::node* root() { return nodes_.at(detail::k_root_id).get(); }
+    detail::node* root() { return nodes_.at(detail::k_root_id); }
 
     detail::node* create_node(const detail::op_id& id, detail::node::kind kind) {
         if (detail::node* existing = find_node(id)) return existing;
-        auto n = std::make_unique<detail::node>();
+        auto* n = new (arena_.allocate(sizeof(detail::node),
+                                       alignof(detail::node)))
+            detail::node();
         n->type = kind;
         n->id = id;
-        detail::node* ptr = n.get();
-        nodes_.insert(id, std::move(n));
-        return ptr;
+        nodes_.insert(id, n);
+        return n;
     }
 
     std::uint64_t next_lamport() { return ++clock; }
