@@ -157,8 +157,8 @@ struct node {
     flat_map<std::uint64_t, std::pair<std::uint64_t, std::int64_t>, u64_hash> slots;
 
     ~node() {
-        for (auto& [id, e] : elements) {
-            (void)id;
+        for (auto& [key, e] : elements) {
+            (void)key;
             e->~list_element();
         }
     }
