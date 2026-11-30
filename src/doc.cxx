@@ -113,6 +113,38 @@ patch_kind insert_kind(detail::payload_tag tag) {
     }
 }
 
+// The node kind a payload tag creates, for container/counter/text
+// payloads; false for scalars (no node). Used by the group overlay
+// (see doc::impl::overlay_add).
+bool node_kind_for_tag(detail::payload_tag tag, detail::node::kind& kind) {
+    switch (tag) {
+        case detail::payload_tag::map: kind = detail::node::kind::map; return true;
+        case detail::payload_tag::list: kind = detail::node::kind::list; return true;
+        case detail::payload_tag::counter: kind = detail::node::kind::counter; return true;
+        case detail::payload_tag::text: kind = detail::node::kind::text; return true;
+        default: return false;
+    }
+}
+
+// One staged mutation in a transaction: what to do, with the
+// arguments as the caller gave them. Totals (counter_inc) and
+// target character ids (text_delete) are recomputed at commit time,
+// never stored — the doc may have changed between staging and
+// commit, so a stored total or target id could be stale. `target`
+// is the path argument: the parent for put/insert, the target for
+// remove/increment/text.
+struct intent {
+    enum class kind : std::uint8_t { put, insert, remove, increment, insert_text, delete_text };
+    kind k = kind::put;
+    path target;
+    std::string key;  // put family
+    std::size_t index = 0;  // insert family / text ops
+    detail::payload data;  // put/insert payload (tag picks counter/map/list/text)
+    std::int64_t delta = 0;  // increment
+    std::string text;  // insert_text run
+    std::size_t length = 0;  // delete_text length
+};
+
 std::string quote_string(const std::string& s) {
     static const char* k_hex = "0123456789abcdef";
     std::string out;
@@ -265,6 +297,25 @@ struct doc::impl {
     detail::flat_map<detail::op_id, detail::node*, detail::op_id_hash> nodes_;
     std::vector<detail::op> pending_;
     std::unordered_set<detail::op_id, detail::op_id_hash> pending_ids_;
+
+    // Groups received in part: group id -> {size, held}. A grouped
+    // op is buffered in pending_ (never applied alone); when held
+    // == size the group is complete and retry_pending() applies it
+    // atomically. `held` counts the members currently in pending_;
+    // members enter the log only atomically with the whole group,
+    // so an incomplete group has no log members. A member whose
+    // group size disagrees with the size already held is malformed
+    // and dropped on arrival (see doc::load).
+    struct group_state {
+        std::uint32_t size = 0;
+        std::uint32_t held = 0;
+    };
+    std::map<detail::op_id, group_state> groups_;
+
+    // True while a transaction is open on this doc (see
+    // doc::begin_transaction). The transaction clears it on commit
+    // or discard; a second begin while it is set fails.
+    bool tx_open_ = false;
 
     // One queued visible-effect patch, in minimal form. The hot
     // path stores ONLY what cannot be recovered at drain time:
@@ -483,6 +534,19 @@ struct doc::impl {
         const detail::op_id id = o.id;
         log_.emplace(id, std::move(o));
         if (id.lamport > clock) clock = id.lamport;
+    }
+
+    // Encode the whole op log (see doc::save). The transaction's
+    // scratch docs are built from this.
+    std::error_code save_to(std::vector<std::uint8_t>& out) const {
+        detail::stream_encoder enc;
+        enc.begin(static_cast<std::uint32_t>(log_.size()));
+        for (const auto& [id, o] : log_) {
+            (void)id;
+            enc.push(o);
+        }
+        out = enc.finish();
+        return std::error_code{};
     }
 
     // Visible count of an element's subtree (itself, if live, plus
@@ -718,6 +782,185 @@ struct doc::impl {
         return std::error_code{};
     }
 
+    // What earlier members of a group being validated have created:
+    // the nodes they created (id -> kind) and the list/text elements
+    // they created (parent id -> element ids). validate_op consults
+    // it after the real tables, so a member may reference a node or
+    // an element an earlier member creates. It is validation-only
+    // state: it never feeds the mutation, which re-resolves
+    // everything against the real tables at apply time.
+    struct group_overlay {
+        detail::flat_map<detail::op_id, detail::node::kind, detail::op_id_hash> nodes;
+        detail::flat_map<detail::op_id,
+                         std::unordered_set<detail::op_id, detail::op_id_hash>,
+                         detail::op_id_hash>
+            elements;
+    };
+
+    // The kind of a node, consulting the real table first and the
+    // group overlay second. False when the node exists nowhere.
+    bool node_kind(const detail::op_id& id, const group_overlay* ov,
+                   detail::node::kind& kind) {
+        if (detail::node* n = find_node(id)) {
+            kind = n->type;
+            return true;
+        }
+        if (ov != nullptr) {
+            const auto* found = ov->nodes.find(id);
+            if (found != nullptr) {
+                kind = *found;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // True when the element exists in the parent's real elements or
+    // in the group overlay (created by an earlier member).
+    bool element_exists(const detail::op_id& parent, const detail::op_id& el,
+                        const group_overlay* ov) {
+        if (detail::node* n = find_node(parent)) {
+            if (n->elements.find(el) != nullptr) return true;
+        }
+        if (ov != nullptr) {
+            const auto* set = ov->elements.find(parent);
+            if (set != nullptr && set->find(el) != set->end()) return true;
+        }
+        return false;
+    }
+
+    // Pure validation: the exact checks apply_op performs before its
+    // first mutation, for one op. `ov` overlays the nodes and
+    // elements created by earlier members of the group being
+    // validated (null for a plain apply). Returns ok when the op
+    // would apply (or is a no-op), not_found when a dependency is
+    // missing, invalid_argument when the op is malformed. This is
+    // the ONLY check implementation: apply_op calls it first, and
+    // group validation calls it per member, so a group and a single
+    // op can never disagree about whether an op is valid.
+    std::error_code validate_op(const detail::op& o, const group_overlay* ov) {
+        switch (o.kind) {
+            case detail::op_kind::map_put:
+            case detail::op_kind::map_remove: {
+                detail::node::kind kind;
+                if (!node_kind(o.parent, ov, kind))
+                    return make_error_code(errc::not_found);
+                if (kind != detail::node::kind::map)
+                    return make_error_code(errc::invalid_argument);
+                return std::error_code{};
+            }
+            case detail::op_kind::list_insert: {
+                detail::node::kind kind;
+                if (!node_kind(o.parent, ov, kind))
+                    return make_error_code(errc::not_found);
+                if (kind != detail::node::kind::list)
+                    return make_error_code(errc::invalid_argument);
+                if (o.after != detail::k_root_id &&
+                    !element_exists(o.parent, o.after, ov))
+                    return make_error_code(errc::not_found);
+                return std::error_code{};
+            }
+            case detail::op_kind::list_remove: {
+                detail::node::kind kind;
+                if (!node_kind(o.parent, ov, kind))
+                    return make_error_code(errc::not_found);
+                if (kind != detail::node::kind::list)
+                    return make_error_code(errc::invalid_argument);
+                if (!element_exists(o.parent, o.target, ov))
+                    return make_error_code(errc::not_found);
+                return std::error_code{};
+            }
+            case detail::op_kind::counter_inc: {
+                detail::node::kind kind;
+                if (!node_kind(o.target, ov, kind))
+                    return make_error_code(errc::not_found);
+                if (kind != detail::node::kind::counter)
+                    return make_error_code(errc::invalid_argument);
+                return std::error_code{};
+            }
+            case detail::op_kind::text_insert: {
+                detail::node::kind kind;
+                if (!node_kind(o.parent, ov, kind))
+                    return make_error_code(errc::not_found);
+                if (kind != detail::node::kind::text)
+                    return make_error_code(errc::invalid_argument);
+                if (o.data.tag != detail::payload_tag::string)
+                    return make_error_code(errc::invalid_argument);
+                const std::string& run =
+                    std::get<std::string>(o.data.scalar);
+                if (!detail::utf8_valid(run))
+                    return make_error_code(errc::invalid_argument);
+                const std::size_t n = detail::utf8_count(run);
+                if (n == 0) return std::error_code{};
+                // The run's characters own the lamports (base,
+                // base+n], and the op's own id is the last
+                // character's. An op whose lamport cannot cover its
+                // run is malformed (hand-crafted bytes).
+                if (o.id.lamport < n)
+                    return make_error_code(errc::invalid_argument);
+                const std::uint64_t base = o.id.lamport - n;
+                if (o.after != detail::k_root_id &&
+                    !element_exists(o.parent, o.after, ov))
+                    return make_error_code(errc::not_found);
+                // Overlapping lamport reservation (two ops claiming
+                // the same character ids) is malformed: legitimate
+                // duplicates are filtered by the log before apply.
+                for (std::size_t i = 0; i < n; ++i) {
+                    if (element_exists(o.parent, {base + 1 + i, o.id.actor}, ov))
+                        return make_error_code(errc::invalid_argument);
+                }
+                return std::error_code{};
+            }
+            case detail::op_kind::text_delete: {
+                detail::node::kind kind;
+                if (!node_kind(o.parent, ov, kind))
+                    return make_error_code(errc::not_found);
+                if (kind != detail::node::kind::text)
+                    return make_error_code(errc::invalid_argument);
+                if (o.targets == nullptr || o.targets->empty())
+                    return make_error_code(errc::invalid_argument);
+                for (const detail::op_id& id : *o.targets) {
+                    if (!element_exists(o.parent, id, ov))
+                        return make_error_code(errc::not_found);
+                }
+                return std::error_code{};
+            }
+        }
+        return make_error_code(errc::invalid_argument);
+    }
+
+    // Record what `o` creates into the overlay, after it validated:
+    // the nodes a map_put/list_insert creates, the list elements a
+    // list_insert creates, and the character ids a text_insert
+    // reserves. Later members validate against it.
+    void overlay_add(group_overlay& ov, const detail::op& o) {
+        switch (o.kind) {
+            case detail::op_kind::map_put: {
+                detail::node::kind kind;
+                if (node_kind_for_tag(o.data.tag, kind)) ov.nodes[o.id] = kind;
+                break;
+            }
+            case detail::op_kind::list_insert: {
+                detail::node::kind kind;
+                if (node_kind_for_tag(o.data.tag, kind)) ov.nodes[o.id] = kind;
+                ov.elements[o.parent].insert(o.id);
+                break;
+            }
+            case detail::op_kind::text_insert: {
+                const std::string& run =
+                    std::get<std::string>(o.data.scalar);
+                const std::size_t n = detail::utf8_count(run);
+                if (n == 0) break;
+                const std::uint64_t base = o.id.lamport - n;
+                for (std::size_t i = 0; i < n; ++i)
+                    ov.elements[o.parent].insert({base + 1 + i, o.id.actor});
+                break;
+            }
+            default:
+                break;
+        }
+    }
+
     // Apply one op. ok = applied; not_found = a dependency is missing
     // (caller buffers the op); invalid_argument = malformed op (caller
     // drops it). The op is NOT recorded in the log here; the caller does
@@ -725,12 +968,10 @@ struct doc::impl {
     // the caller resolved the op's target through the visible tree
     // (local mutations); see record_patch.
     std::error_code apply_op(const detail::op& o, bool known_visible = false) {
+        if (const std::error_code ec = validate_op(o, nullptr); ec) return ec;
         switch (o.kind) {
             case detail::op_kind::map_put: {
                 detail::node* parent = find_node(o.parent);
-                if (parent == nullptr) return make_error_code(errc::not_found);
-                if (parent->type != detail::node::kind::map)
-                    return make_error_code(errc::invalid_argument);
                 // The node exists in the document's history even when this
                 // put loses the LWW race for the visible entry: later ops
                 // may reference it (e.g. inserts into a list this put
@@ -779,9 +1020,6 @@ struct doc::impl {
             }
             case detail::op_kind::map_remove: {
                 detail::node* parent = find_node(o.parent);
-                if (parent == nullptr) return make_error_code(errc::not_found);
-                if (parent->type != detail::node::kind::map)
-                    return make_error_code(errc::invalid_argument);
                 detail::node::map_entry& entry = parent->entries[o.key];
                 if (entry.last_op < o.id) {
                     // A remove only changes the visible tree when the
@@ -798,12 +1036,6 @@ struct doc::impl {
             }
             case detail::op_kind::list_insert: {
                 detail::node* parent = find_node(o.parent);
-                if (parent == nullptr) return make_error_code(errc::not_found);
-                if (parent->type != detail::node::kind::list)
-                    return make_error_code(errc::invalid_argument);
-                if (o.after != detail::k_root_id &&
-                    parent->elements.find(o.after) == nullptr)
-                    return make_error_code(errc::not_found);
                 if (parent->elements.find(o.id) != nullptr)
                     return std::error_code{};
                 detail::node::list_element el;
@@ -842,12 +1074,7 @@ struct doc::impl {
             }
             case detail::op_kind::list_remove: {
                 detail::node* parent = find_node(o.parent);
-                if (parent == nullptr) return make_error_code(errc::not_found);
-                if (parent->type != detail::node::kind::list)
-                    return make_error_code(errc::invalid_argument);
                 auto* found = parent->elements.find(o.target);
-                if (found == nullptr)
-                    return make_error_code(errc::not_found);
                 detail::node::list_element* el = *found;
                 if (!el->tombstoned) {
                     const std::size_t index = remove_visible(parent, el);
@@ -858,9 +1085,6 @@ struct doc::impl {
             }
             case detail::op_kind::counter_inc: {
                 detail::node* node = find_node(o.target);
-                if (node == nullptr) return make_error_code(errc::not_found);
-                if (node->type != detail::node::kind::counter)
-                    return make_error_code(errc::invalid_argument);
                 auto& slot = node->slots[o.id.actor];
                 if (o.id.lamport > slot.first) {
                     // The visible change is the change in the clamped
@@ -885,15 +1109,8 @@ struct doc::impl {
             }
             case detail::op_kind::text_insert: {
                 detail::node* parent = find_node(o.parent);
-                if (parent == nullptr) return make_error_code(errc::not_found);
-                if (parent->type != detail::node::kind::text)
-                    return make_error_code(errc::invalid_argument);
-                if (o.data.tag != detail::payload_tag::string)
-                    return make_error_code(errc::invalid_argument);
                 const std::string& run =
                     std::get<std::string>(o.data.scalar);
-                if (!detail::utf8_valid(run))
-                    return make_error_code(errc::invalid_argument);
                 const std::size_t n = detail::utf8_count(run);
                 if (n == 0) return std::error_code{};
                 // The run's characters own the lamports (base,
@@ -901,24 +1118,10 @@ struct doc::impl {
                 // character's. The reservation is what makes the
                 // character ids derivable on every replica without
                 // sending them: character i has id (base + 1 + i,
-                // actor). An op whose lamport cannot cover its run
-                // is malformed (hand-crafted bytes).
-                if (o.id.lamport < n)
-                    return make_error_code(errc::invalid_argument);
+                // actor). (validate_op already checked the lamport
+                // covers the run, the after element exists, and no
+                // character id overlaps.)
                 const std::uint64_t base = o.id.lamport - n;
-                if (o.after != detail::k_root_id &&
-                    parent->elements.find(o.after) == nullptr)
-                    return make_error_code(errc::not_found);
-                // Overlapping lamport reservation (two ops claiming
-                // the same character ids) is malformed: legitimate
-                // duplicates are filtered by the log before apply,
-                // and a retry never re-applies a half-applied op
-                // (the checks above run before anything is created).
-                for (std::size_t i = 0; i < n; ++i) {
-                    if (parent->elements.find(
-                            {base + 1 + i, o.id.actor}) != nullptr)
-                        return make_error_code(errc::invalid_argument);
-                }
                 // Link the characters one by one, each right after
                 // the previous one. The first character's index is
                 // computed once (add_visible); the rest follow at
@@ -1009,19 +1212,10 @@ struct doc::impl {
             }
             case detail::op_kind::text_delete: {
                 detail::node* parent = find_node(o.parent);
-                if (parent == nullptr) return make_error_code(errc::not_found);
-                if (parent->type != detail::node::kind::text)
-                    return make_error_code(errc::invalid_argument);
-                if (o.targets == nullptr || o.targets->empty())
-                    return make_error_code(errc::invalid_argument);
-                // Atomicity: every target must exist before anything
-                // is tombstoned, so a retry after a partial arrival
-                // applies cleanly (a missing dependency returns
-                // not_found with no side effects).
-                for (const detail::op_id& id : *o.targets) {
-                    if (parent->elements.find(id) == nullptr)
-                        return make_error_code(errc::not_found);
-                }
+                // Atomicity: validate_op already checked every
+                // target exists before anything is tombstoned, so
+                // a retry after a partial arrival applies cleanly
+                // and the tombstoning below cannot fail part-way.
                 // Group the live targets into runs of consecutive
                 // visible indices. A concurrent insert inside the
                 // range splits the runs; already-dead targets
@@ -1099,11 +1293,117 @@ struct doc::impl {
         return make_error_code(errc::invalid_argument);
     }
 
+    // Drop a whole group: erase its members from pending_ (+ ids)
+    // and the map entry. Used when a member is malformed — a group
+    // with a corrupt member can never apply anywhere.
+    void erase_group(const detail::op_id& gid,
+                     const std::vector<std::size_t>& idxs) {
+        for (auto it = idxs.rbegin(); it != idxs.rend(); ++it) {
+            pending_ids_.erase(pending_[*it].id);
+            pending_.erase(pending_.begin() +
+                           static_cast<std::ptrdiff_t>(*it));
+        }
+        groups_.erase(gid);
+    }
+
+    // Try to apply one complete group (held == size). Returns true
+    // when the group left pending_ (applied, or dropped as
+    // malformed). A group whose members are not all valid yet stays
+    // in pending_: not_found on any member means a dependency is
+    // missing, so the whole group waits; invalid_argument on any
+    // member drops the whole group.
+    bool retry_group(const detail::op_id& gid) {
+        auto git = groups_.find(gid);
+        if (git == groups_.end()) return false;
+        const std::uint32_t size = git->second.size;
+        // Gather the members' indices in pending_, in op-id order
+        // (lamport order within one actor = staging order).
+        std::vector<std::size_t> idxs;
+        for (std::size_t i = 0; i < pending_.size(); ++i)
+            if (pending_[i].group == gid) idxs.push_back(i);
+        if (idxs.size() != size) return false;  // not complete (defensive)
+        std::sort(idxs.begin(), idxs.end(), [&](std::size_t a, std::size_t b) {
+            return pending_[a].id < pending_[b].id;
+        });
+        // Validate every member against the state the earlier
+        // members create (the overlay) before anything applies:
+        // a group applies atomically or not at all.
+        group_overlay ov;
+        for (std::size_t i : idxs) {
+            const std::error_code ec = validate_op(pending_[i], &ov);
+            if (ec == make_error_code(errc::not_found)) return false;
+            if (ec) {
+                erase_group(gid, idxs);
+                return true;
+            }
+            overlay_add(ov, pending_[i]);
+        }
+        // All valid: move the members out and apply + record them
+        // in lamport order. apply_op re-validates (it must: the
+        // overlay is validation-only state), and cannot fail here —
+        // the only remaining failure is a bad_alloc, which throws
+        // instead of returning, the same residual as a single op
+        // (see transaction::commit). The defensive branch below
+        // restores the unapplied suffix to pending_ so it is not
+        // lost if validation and apply ever disagree.
+        std::vector<detail::op> members;
+        std::vector<detail::op_id> ids;
+        members.reserve(idxs.size());
+        ids.reserve(idxs.size());
+        for (std::size_t i : idxs) {
+            ids.push_back(pending_[i].id);
+            members.push_back(std::move(pending_[i]));
+        }
+        for (auto it = idxs.rbegin(); it != idxs.rend(); ++it)
+            pending_.erase(pending_.begin() +
+                           static_cast<std::ptrdiff_t>(*it));
+        for (const detail::op_id& id : ids) pending_ids_.erase(id);
+        groups_.erase(gid);
+        for (std::size_t k = 0; k < members.size(); ++k) {
+            if (const std::error_code ec = apply_op(members[k]); ec) {
+                (void)ec;
+                for (std::size_t j = k; j < members.size(); ++j) {
+                    pending_ids_.insert(members[j].id);
+                    pending_.push_back(std::move(members[j]));
+                }
+                // The suffix waits forever: its size is the whole
+                // group's, and its earlier members are already in
+                // the log, so held can never reach size. That is
+                // the honest state for a group that cannot apply.
+                groups_.emplace(gid, group_state{size, static_cast<std::uint32_t>(members.size() - k)});
+                return true;
+            }
+            record(std::move(members[k]));
+        }
+        return true;
+    }
+
     void retry_pending() {
         bool progress = true;
         while (progress) {
             progress = false;
+            // Complete groups first: a group applies atomically,
+            // and only when every member is held.
+            for (auto git = groups_.begin(); git != groups_.end();) {
+                if (git->second.held < git->second.size) {
+                    ++git;
+                    continue;
+                }
+                const detail::op_id gid = git->first;
+                if (retry_group(gid)) {
+                    progress = true;
+                    git = groups_.begin();  // the map changed; restart
+                } else {
+                    ++git;
+                }
+            }
+            // Non-group pending ops, as before — grouped ops are
+            // owned by their group and never applied alone.
             for (auto it = pending_.begin(); it != pending_.end();) {
+                if (it->group != detail::k_root_id) {
+                    ++it;
+                    continue;
+                }
                 if (log_.find(it->id) != log_.end()) {
                     pending_ids_.erase(it->id);
                     it = pending_.erase(it);
@@ -1156,6 +1456,181 @@ struct doc::impl {
         // Local op: the parent was resolved through the visible tree.
         if (const std::error_code ec = apply_op(o, true); ec) return ec;
         record(std::move(o));
+        return std::error_code{};
+    }
+
+    // The text/remove/increment mutations as impl methods, so the
+    // public doc methods and the transaction's apply_intent share
+    // them (put_impl/insert_impl already had this shape). The public
+    // methods below are thin guards over these.
+    std::error_code insert_text_impl(const path& target, std::size_t index,
+                                     std::string_view text) {
+        if (!detail::utf8_valid(text))
+            return make_error_code(errc::invalid_argument);
+        const std::size_t n = detail::utf8_count(text);
+        if (n == 0) return std::error_code{};  // empty insert: no op
+        detail::node* node = nullptr;
+        if (const std::error_code ec = resolve_text(target, node); ec)
+            return ec;
+        if (index > node->visible_.size())
+            return make_error_code(errc::invalid_argument);
+        // Lamport reservation: the run's characters own the
+        // lamports (clock, clock+n], and the op's own id is the
+        // last character's. record() advances the clock to the
+        // op's lamport, so no later op can reuse the range.
+        if (clock > (std::numeric_limits<std::uint64_t>::max)() - n)
+            return make_error_code(errc::invalid_argument);
+        detail::op o;
+        o.kind = detail::op_kind::text_insert;
+        o.id = {clock + n, actor_id};
+        o.parent = node->id;
+        o.after = index == 0
+                      ? detail::k_root_id
+                      : node->visible_[index - 1]->id;
+        o.data.tag = detail::payload_tag::string;
+        o.data.scalar = std::string(text);
+        // Local op: the target was resolved through the visible tree.
+        if (const std::error_code ec = apply_op(o, true); ec) return ec;
+        record(std::move(o));
+        return std::error_code{};
+    }
+
+    std::error_code delete_text_impl(const path& target, std::size_t index,
+                                     std::size_t length) {
+        if (length == 0) return std::error_code{};  // empty delete: no op
+        detail::node* node = nullptr;
+        if (const std::error_code ec = resolve_text(target, node); ec)
+            return ec;
+        if (index > node->visible_.size())
+            return make_error_code(errc::invalid_argument);
+        const std::size_t count =
+            std::min(length, node->visible_.size() - index);
+        auto targets = std::make_unique<std::vector<detail::op_id>>();
+        targets->reserve(count);
+        for (std::size_t i = 0; i < count; ++i)
+            targets->push_back(node->visible_[index + i]->id);
+        detail::op o = new_op(detail::op_kind::text_delete);
+        o.parent = node->id;
+        o.targets = std::move(targets);
+        // Local op: the target was resolved through the visible tree.
+        if (const std::error_code ec = apply_op(o, true); ec) return ec;
+        record(std::move(o));
+        return std::error_code{};
+    }
+
+    std::error_code remove_impl(const path& target) {
+        impl::target t;
+        if (const std::error_code ec = resolve_target(target, t); ec) return ec;
+        detail::op o;
+        if (t.is_key) {
+            o = new_op(detail::op_kind::map_remove);
+            o.parent = t.parent->id;
+            o.key = t.key;
+        } else {
+            o = new_op(detail::op_kind::list_remove);
+            o.parent = t.parent->id;
+            o.target = t.element->id;
+        }
+        // Local op: the target was resolved through the visible tree.
+        if (const std::error_code ec = apply_op(o, true); ec) return ec;
+        record(std::move(o));
+        return std::error_code{};
+    }
+
+    std::error_code increment_impl(const path& target, std::int64_t delta) {
+        impl::target t;
+        if (const std::error_code ec = resolve_target(target, t); ec) return ec;
+        detail::node* counter = nullptr;
+        if (t.is_key) {
+            if (t.entry->child == nullptr) return make_error_code(errc::type_mismatch);
+            counter = t.entry->child;
+        } else {
+            if (t.element->child == nullptr) return make_error_code(errc::type_mismatch);
+            counter = t.element->child;
+        }
+        if (counter->type != detail::node::kind::counter)
+            return make_error_code(errc::type_mismatch);
+        const auto* slot = counter->slots.find(actor_id);
+        const std::int64_t mine = slot == nullptr ? 0 : slot->second;
+        detail::op o = new_op(detail::op_kind::counter_inc);
+        o.target = counter->id;
+        o.delta = delta;
+        o.total = detail::saturating_add(mine, delta);
+        // Local op: the counter was resolved through the visible tree.
+        if (const std::error_code ec = apply_op(o, true); ec) return ec;
+        record(std::move(o));
+        return std::error_code{};
+    }
+
+    // Apply one staged intent to this doc (which must be in the
+    // state the intent was validated against). Returns ok and, when
+    // the intent created an op, its id in `created` ({0,0} when it
+    // created none — an empty insert/delete). The created op's id
+    // is (clock, actor): a new op's lamport is the current clock
+    // (new_op assigns ++clock; a text_insert's op id is the top of
+    // its reservation, and record() advances the clock to it).
+    std::error_code apply_intent(const intent& in, detail::op_id& created) {
+        created = detail::k_root_id;
+        const std::size_t before = log_.size();
+        std::error_code ec;
+        switch (in.k) {
+            case intent::kind::put:
+                ec = put_impl(in.target, in.key, in.data);
+                break;
+            case intent::kind::insert:
+                ec = insert_impl(in.target, in.index, in.data);
+                break;
+            case intent::kind::remove: ec = remove_impl(in.target); break;
+            case intent::kind::increment:
+                ec = increment_impl(in.target, in.delta);
+                break;
+            case intent::kind::insert_text:
+                ec = insert_text_impl(in.target, in.index, in.text);
+                break;
+            case intent::kind::delete_text:
+                ec = delete_text_impl(in.target, in.index, in.length);
+                break;
+        }
+        if (ec) return ec;
+        if (log_.size() > before) created = {clock, actor_id};
+        return std::error_code{};
+    }
+
+    // Apply a staged intent list as ONE atomic group. The intents
+    // must already be validated against this doc's current state
+    // (the caller re-validates on a scratch doc when the state moved
+    // since staging). The first created op's id becomes the group
+    // id, and the group size is the number of ops created (intents
+    // that create no op contribute nothing). Fewer than two created
+    // ops is NOT a group — they stay plain ops. The group tag is
+    // patched into the logged ops after all members applied: the
+    // tag is only read at save/load time, never during apply, so
+    // patching the log is equivalent to tagging at creation and
+    // needs no group context in new_op. Returns the first error;
+    // on failure the doc may be partially modified (see
+    // transaction::commit: the caller only calls this after the
+    // intents validated, so a failure here is a bad_alloc, the same
+    // class as a single-op failure — the structural atomicity is
+    // the caller's).
+    std::error_code apply_intents(const std::vector<intent>& intents) {
+        std::vector<detail::op_id> created;
+        created.reserve(intents.size());
+        for (const intent& in : intents) {
+            detail::op_id id;
+            if (const std::error_code ec = apply_intent(in, id); ec) return ec;
+            if (id != detail::k_root_id) created.push_back(id);
+        }
+        if (created.size() < 2) return std::error_code{};
+        const detail::op_id group = created[0];
+        const std::uint32_t size =
+            static_cast<std::uint32_t>(created.size());
+        for (const detail::op_id& id : created) {
+            const auto found = log_.find(id);
+            if (found == log_.end())
+                return make_error_code(errc::internal_error);
+            found->second.group = group;
+            found->second.group_size = size;
+        }
         return std::error_code{};
     }
 };
@@ -1274,35 +1749,7 @@ std::error_code doc::insert_text(const path& target, std::size_t index,
                                  std::string_view text) {
     return guard([&] {
         if (!impl_) return make_error_code(errc::internal_error);
-        if (!detail::utf8_valid(text))
-            return make_error_code(errc::invalid_argument);
-        const std::size_t n = detail::utf8_count(text);
-        if (n == 0) return std::error_code{};  // empty insert: no op
-        detail::node* node = nullptr;
-        if (const std::error_code ec = impl_->resolve_text(target, node); ec)
-            return ec;
-        if (index > node->visible_.size())
-            return make_error_code(errc::invalid_argument);
-        // Lamport reservation: the run's characters own the
-        // lamports (clock, clock+n], and the op's own id is the
-        // last character's. record() advances the clock to the
-        // op's lamport, so no later op can reuse the range.
-        if (impl_->clock >
-            (std::numeric_limits<std::uint64_t>::max)() - n)
-            return make_error_code(errc::invalid_argument);
-        detail::op o;
-        o.kind = detail::op_kind::text_insert;
-        o.id = {impl_->clock + n, impl_->actor_id};
-        o.parent = node->id;
-        o.after = index == 0
-                      ? detail::k_root_id
-                      : node->visible_[index - 1]->id;
-        o.data.tag = detail::payload_tag::string;
-        o.data.scalar = std::string(text);
-        // Local op: the target was resolved through the visible tree.
-        if (const std::error_code ec = impl_->apply_op(o, true); ec) return ec;
-        impl_->record(std::move(o));
-        return std::error_code{};
+        return impl_->insert_text_impl(target, index, text);
     });
 }
 
@@ -1310,75 +1757,21 @@ std::error_code doc::delete_text(const path& target, std::size_t index,
                                  std::size_t length) {
     return guard([&] {
         if (!impl_) return make_error_code(errc::internal_error);
-        if (length == 0) return std::error_code{};  // empty delete: no op
-        detail::node* node = nullptr;
-        if (const std::error_code ec = impl_->resolve_text(target, node); ec)
-            return ec;
-        if (index > node->visible_.size())
-            return make_error_code(errc::invalid_argument);
-        const std::size_t count =
-            std::min(length, node->visible_.size() - index);
-        auto targets = std::make_unique<std::vector<detail::op_id>>();
-        targets->reserve(count);
-        for (std::size_t i = 0; i < count; ++i)
-            targets->push_back(node->visible_[index + i]->id);
-        detail::op o = impl_->new_op(detail::op_kind::text_delete);
-        o.parent = node->id;
-        o.targets = std::move(targets);
-        // Local op: the target was resolved through the visible tree.
-        if (const std::error_code ec = impl_->apply_op(o, true); ec) return ec;
-        impl_->record(std::move(o));
-        return std::error_code{};
+        return impl_->delete_text_impl(target, index, length);
     });
 }
 
 std::error_code doc::remove(const path& target) {
     return guard([&] {
         if (!impl_) return make_error_code(errc::internal_error);
-        impl::target t;
-        if (const std::error_code ec = impl_->resolve_target(target, t); ec) return ec;
-        detail::op o;
-        if (t.is_key) {
-            o = impl_->new_op(detail::op_kind::map_remove);
-            o.parent = t.parent->id;
-            o.key = t.key;
-        } else {
-            o = impl_->new_op(detail::op_kind::list_remove);
-            o.parent = t.parent->id;
-            o.target = t.element->id;
-        }
-        // Local op: the target was resolved through the visible tree.
-        if (const std::error_code ec = impl_->apply_op(o, true); ec) return ec;
-        impl_->record(std::move(o));
-        return std::error_code{};
+        return impl_->remove_impl(target);
     });
 }
 
 std::error_code doc::increment(const path& target, std::int64_t delta) {
     return guard([&] {
         if (!impl_) return make_error_code(errc::internal_error);
-        impl::target t;
-        if (const std::error_code ec = impl_->resolve_target(target, t); ec) return ec;
-        detail::node* counter = nullptr;
-        if (t.is_key) {
-            if (t.entry->child == nullptr) return make_error_code(errc::type_mismatch);
-            counter = t.entry->child;
-        } else {
-            if (t.element->child == nullptr) return make_error_code(errc::type_mismatch);
-            counter = t.element->child;
-        }
-        if (counter->type != detail::node::kind::counter)
-            return make_error_code(errc::type_mismatch);
-        const auto* slot = counter->slots.find(impl_->actor_id);
-        const std::int64_t mine = slot == nullptr ? 0 : slot->second;
-        detail::op o = impl_->new_op(detail::op_kind::counter_inc);
-        o.target = counter->id;
-        o.delta = delta;
-        o.total = detail::saturating_add(mine, delta);
-        // Local op: the counter was resolved through the visible tree.
-        if (const std::error_code ec = impl_->apply_op(o, true); ec) return ec;
-        impl_->record(std::move(o));
-        return std::error_code{};
+        return impl_->increment_impl(target, delta);
     });
 }
 
@@ -1428,14 +1821,7 @@ std::error_code doc::save(std::vector<std::uint8_t>& out) const {
     return guard([&] {
         if (!impl_) return make_error_code(errc::internal_error);
         // Encode straight from the log: no intermediate op vector.
-        detail::stream_encoder enc;
-        enc.begin(static_cast<std::uint32_t>(impl_->log_.size()));
-        for (const auto& [id, o] : impl_->log_) {
-            (void)id;
-            enc.push(o);
-        }
-        out = enc.finish();
-        return std::error_code{};
+        return impl_->save_to(out);
     });
 }
 
@@ -1469,6 +1855,30 @@ std::error_code doc::load(const std::uint8_t* data, std::size_t size) {
             if (o.id.lamport > impl_->clock) impl_->clock = o.id.lamport;
             if (impl_->log_.find(o.id) != impl_->log_.end()) continue;
             if (impl_->pending_ids_.find(o.id) != impl_->pending_ids_.end()) continue;
+            if (o.group != detail::k_root_id) {
+                // Grouped op: never apply alone. Buffer it and let
+                // retry_pending() apply the group once every member
+                // is held, so a peer that has only part of a group
+                // observes nothing of it. A member whose group size
+                // disagrees with the size already held for the group
+                // is malformed: drop it (the group it claims can
+                // never complete).
+                const detail::op_id gid = o.group;
+                auto git = impl_->groups_.find(gid);
+                if (git != impl_->groups_.end() &&
+                    git->second.size != o.group_size)
+                    continue;
+                if (git == impl_->groups_.end()) {
+                    impl_->groups_.emplace(
+                        gid, impl::group_state{o.group_size, 0});
+                    git = impl_->groups_.find(gid);
+                }
+                ++git->second.held;
+                const detail::op_id id = o.id;
+                impl_->pending_.push_back(std::move(o));
+                impl_->pending_ids_.insert(id);
+                continue;
+            }
             const std::error_code ec = impl_->apply_op(o);
             if (!ec) {
                 impl_->record(std::move(o));
@@ -1623,6 +2033,341 @@ std::error_code doc::take_patches(std::vector<patch>& out) {
         impl_->patch_indices_.clear();
         return std::error_code{};
     });
+}
+
+struct transaction::impl {
+    doc::impl* owner = nullptr;  // the doc's impl; must outlive this transaction
+    std::unique_ptr<doc> scratch;  // validation copy, built lazily on first stage
+    std::vector<intent> intents;  // staged intents, in staging order
+    std::error_code begin_error;  // set when begin failed (nested / no doc)
+    bool closed = false;  // commit() called, or discarded
+    std::uint64_t base_op_count = 0;  // owner's op count when the scratch was built
+
+    // Mark the transaction closed and release the doc's open flag.
+    // Called on commit (success or failure) and on discard.
+    void close() {
+        if (closed) return;
+        closed = true;
+        if (owner != nullptr) owner->tx_open_ = false;
+    }
+
+    // Build the scratch from the owner's current save, if it does
+    // not exist yet. Records the owner's op count: commit's fast
+    // path trusts the staging validation only while that count is
+    // unchanged.
+    std::error_code ensure_scratch() {
+        if (scratch) return std::error_code{};
+        if (owner == nullptr) return make_error_code(errc::internal_error);
+        std::vector<std::uint8_t> bytes;
+        if (const std::error_code ec = owner->save_to(bytes); ec) return ec;
+        auto s = std::make_unique<doc>(owner->actor_id);
+        if (const std::error_code ec = s->load(bytes); ec) return ec;
+        base_op_count = owner->log_.size();
+        scratch = std::move(s);
+        return std::error_code{};
+    }
+
+    // Stage one intent: validate it against the scratch (creating
+    // the scratch if needed) and record it when it creates an op.
+    // `apply` applies the intent's method to a doc. A staging call
+    // that fails, or that creates no op (an empty insert/delete),
+    // records nothing.
+    template <typename F>
+    std::error_code stage(intent&& in, F&& apply) {
+        if (begin_error) return begin_error;
+        if (closed) return make_error_code(errc::invalid_argument);
+        if (const std::error_code ec = ensure_scratch(); ec) return ec;
+        const std::size_t before = scratch->op_count();
+        if (const std::error_code ec = apply(*scratch); ec) return ec;
+        if (scratch->op_count() > before) intents.push_back(std::move(in));
+        return std::error_code{};
+    }
+};
+
+transaction::transaction() = default;
+transaction::transaction(transaction&&) noexcept = default;
+
+transaction& transaction::operator=(transaction&& other) noexcept {
+    if (this != &other) {
+        // A live transaction is discarded by the move (its doc's
+        // open flag is released); the moved-from transaction is dead.
+        if (impl_) impl_->close();
+        impl_ = std::move(other.impl_);
+    }
+    return *this;
+}
+
+transaction::~transaction() {
+    if (impl_) impl_->close();  // discard: no commit, no effect
+}
+
+std::error_code transaction::put(const path& parent, const std::string& key,
+                                const value& scalar) {
+    return guard([&] {
+        if (!impl_) return make_error_code(errc::invalid_argument);
+        if (!scalar.is_scalar()) return make_error_code(errc::invalid_argument);
+        intent in;
+        in.k = intent::kind::put;
+        in.target = parent;
+        in.key = key;
+        in.data = payload_from_value(scalar);
+        return impl_->stage(std::move(in), [&](doc& d) {
+            return d.put(parent, key, scalar);
+        });
+    });
+}
+
+std::error_code transaction::put_counter(const path& parent,
+                                        const std::string& key) {
+    return guard([&] {
+        if (!impl_) return make_error_code(errc::invalid_argument);
+        intent in;
+        in.k = intent::kind::put;
+        in.target = parent;
+        in.key = key;
+        in.data.tag = detail::payload_tag::counter;
+        return impl_->stage(std::move(in),
+                            [&](doc& d) { return d.put_counter(parent, key); });
+    });
+}
+
+std::error_code transaction::make_map(const path& parent,
+                                      const std::string& key) {
+    return guard([&] {
+        if (!impl_) return make_error_code(errc::invalid_argument);
+        intent in;
+        in.k = intent::kind::put;
+        in.target = parent;
+        in.key = key;
+        in.data.tag = detail::payload_tag::map;
+        return impl_->stage(std::move(in),
+                            [&](doc& d) { return d.make_map(parent, key); });
+    });
+}
+
+std::error_code transaction::make_list(const path& parent,
+                                       const std::string& key) {
+    return guard([&] {
+        if (!impl_) return make_error_code(errc::invalid_argument);
+        intent in;
+        in.k = intent::kind::put;
+        in.target = parent;
+        in.key = key;
+        in.data.tag = detail::payload_tag::list;
+        return impl_->stage(std::move(in),
+                            [&](doc& d) { return d.make_list(parent, key); });
+    });
+}
+
+std::error_code transaction::make_text(const path& parent,
+                                       const std::string& key) {
+    return guard([&] {
+        if (!impl_) return make_error_code(errc::invalid_argument);
+        intent in;
+        in.k = intent::kind::put;
+        in.target = parent;
+        in.key = key;
+        in.data.tag = detail::payload_tag::text;
+        return impl_->stage(std::move(in),
+                            [&](doc& d) { return d.make_text(parent, key); });
+    });
+}
+
+std::error_code transaction::insert(const path& parent, std::size_t index,
+                                    const value& scalar) {
+    return guard([&] {
+        if (!impl_) return make_error_code(errc::invalid_argument);
+        if (!scalar.is_scalar()) return make_error_code(errc::invalid_argument);
+        intent in;
+        in.k = intent::kind::insert;
+        in.target = parent;
+        in.index = index;
+        in.data = payload_from_value(scalar);
+        return impl_->stage(std::move(in), [&](doc& d) {
+            return d.insert(parent, index, scalar);
+        });
+    });
+}
+
+std::error_code transaction::insert_counter(const path& parent,
+                                           std::size_t index) {
+    return guard([&] {
+        if (!impl_) return make_error_code(errc::invalid_argument);
+        intent in;
+        in.k = intent::kind::insert;
+        in.target = parent;
+        in.index = index;
+        in.data.tag = detail::payload_tag::counter;
+        return impl_->stage(std::move(in), [&](doc& d) {
+            return d.insert_counter(parent, index);
+        });
+    });
+}
+
+std::error_code transaction::make_map_at(const path& parent,
+                                         std::size_t index) {
+    return guard([&] {
+        if (!impl_) return make_error_code(errc::invalid_argument);
+        intent in;
+        in.k = intent::kind::insert;
+        in.target = parent;
+        in.index = index;
+        in.data.tag = detail::payload_tag::map;
+        return impl_->stage(std::move(in), [&](doc& d) {
+            return d.make_map_at(parent, index);
+        });
+    });
+}
+
+std::error_code transaction::make_list_at(const path& parent,
+                                          std::size_t index) {
+    return guard([&] {
+        if (!impl_) return make_error_code(errc::invalid_argument);
+        intent in;
+        in.k = intent::kind::insert;
+        in.target = parent;
+        in.index = index;
+        in.data.tag = detail::payload_tag::list;
+        return impl_->stage(std::move(in), [&](doc& d) {
+            return d.make_list_at(parent, index);
+        });
+    });
+}
+
+std::error_code transaction::make_text_at(const path& parent,
+                                          std::size_t index) {
+    return guard([&] {
+        if (!impl_) return make_error_code(errc::invalid_argument);
+        intent in;
+        in.k = intent::kind::insert;
+        in.target = parent;
+        in.index = index;
+        in.data.tag = detail::payload_tag::text;
+        return impl_->stage(std::move(in), [&](doc& d) {
+            return d.make_text_at(parent, index);
+        });
+    });
+}
+
+std::error_code transaction::remove(const path& target) {
+    return guard([&] {
+        if (!impl_) return make_error_code(errc::invalid_argument);
+        intent in;
+        in.k = intent::kind::remove;
+        in.target = target;
+        return impl_->stage(std::move(in),
+                            [&](doc& d) { return d.remove(target); });
+    });
+}
+
+std::error_code transaction::increment(const path& target,
+                                       std::int64_t delta) {
+    return guard([&] {
+        if (!impl_) return make_error_code(errc::invalid_argument);
+        intent in;
+        in.k = intent::kind::increment;
+        in.target = target;
+        in.delta = delta;
+        return impl_->stage(std::move(in), [&](doc& d) {
+            return d.increment(target, delta);
+        });
+    });
+}
+
+std::error_code transaction::insert_text(const path& target,
+                                         std::size_t index,
+                                         std::string_view text) {
+    return guard([&] {
+        if (!impl_) return make_error_code(errc::invalid_argument);
+        intent in;
+        in.k = intent::kind::insert_text;
+        in.target = target;
+        in.index = index;
+        in.text = std::string(text);
+        return impl_->stage(std::move(in), [&](doc& d) {
+            return d.insert_text(target, index, text);
+        });
+    });
+}
+
+std::error_code transaction::delete_text(const path& target,
+                                         std::size_t index,
+                                         std::size_t length) {
+    return guard([&] {
+        if (!impl_) return make_error_code(errc::invalid_argument);
+        intent in;
+        in.k = intent::kind::delete_text;
+        in.target = target;
+        in.index = index;
+        in.length = length;
+        return impl_->stage(std::move(in), [&](doc& d) {
+            return d.delete_text(target, index, length);
+        });
+    });
+}
+
+std::error_code transaction::commit() {
+    return guard([&] {
+        if (!impl_) return make_error_code(errc::invalid_argument);
+        if (impl_->begin_error) return impl_->begin_error;
+        if (impl_->closed) return make_error_code(errc::invalid_argument);
+        impl_->close();  // closed whether commit succeeds or fails
+        if (impl_->intents.empty()) return std::error_code{};
+        // Fast path: no direct mutation since the scratch was built.
+        // The log only grows, so the op count is a sound "changed"
+        // watermark — a load that only buffers a pending op advances
+        // the clock but changes no visible state, and the staging
+        // validation is about the visible state, so it stays
+        // current; the ops just get higher lamports.
+        if (impl_->scratch != nullptr &&
+            impl_->owner->log_.size() == impl_->base_op_count) {
+            return impl_->owner->apply_intents(impl_->intents);
+        }
+        // Slow path: re-validate everything against the CURRENT doc
+        // state, on a fresh scratch. Any failure leaves the real
+        // doc untouched.
+        auto probe = std::make_unique<doc>(impl_->owner->actor_id);
+        std::vector<std::uint8_t> bytes;
+        if (const std::error_code ec = impl_->owner->save_to(bytes); ec)
+            return ec;
+        if (const std::error_code ec = probe->load(bytes); ec) return ec;
+        if (const std::error_code ec =
+                probe->impl_->apply_intents(impl_->intents);
+            ec)
+            return ec;
+        // Validated: apply to the real doc. The probe and the real
+        // doc share state and clock, so the same op ids result. A
+        // failure here is a bad_alloc (or an internal bug), not a
+        // validation failure — the doc may be partially modified,
+        // the same residual as a single op's bad_alloc.
+        return impl_->owner->apply_intents(impl_->intents);
+    });
+}
+
+transaction doc::begin_transaction() {
+    transaction tx;
+    try {
+        if (!impl_) {
+            tx.impl_ = std::make_unique<transaction::impl>();
+            tx.impl_->begin_error = make_error_code(errc::internal_error);
+            tx.impl_->closed = true;
+            return tx;
+        }
+        if (impl_->tx_open_) {
+            tx.impl_ = std::make_unique<transaction::impl>();
+            tx.impl_->begin_error = make_error_code(errc::transaction_open);
+            tx.impl_->closed = true;
+            return tx;
+        }
+        tx.impl_ = std::make_unique<transaction::impl>();
+        tx.impl_->owner = impl_.get();
+        impl_->tx_open_ = true;
+        return tx;
+    } catch (const std::bad_alloc&) {
+        // No transaction could be built; return a dead one (no
+        // impl_): its methods return invalid_argument.
+        return transaction{};
+    }
 }
 
 }  // namespace crdt

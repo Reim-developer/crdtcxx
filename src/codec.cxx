@@ -67,6 +67,14 @@ constexpr std::uint8_t k_op_list_remove = 3;
 constexpr std::uint8_t k_op_counter_inc = 4;
 constexpr std::uint8_t k_op_text_insert = 5;
 constexpr std::uint8_t k_op_text_delete = 6;
+// A grouped op (transaction member): this byte stands where the kind
+// byte would be, followed by the group lamport (u64) and the group
+// size (u32), then the real kind byte + kind fields. The group actor
+// is the op's own actor, so it is not re-encoded. A reader from
+// v0.5.0 or earlier rejects kind 7 with bad_data — the whole wire
+// break, with no version bump (the format version stays 1) because
+// no old reader can mistake a grouped op for a plain one.
+constexpr std::uint8_t k_op_grouped = 7;
 
 // Appends to a byte vector. Integers go out little-endian: on a
 // little-endian host that is one memcpy of the native value; on a
@@ -246,6 +254,13 @@ inline constexpr void (*k_op_encoders[])(byte_writer&, const op&) = {
 inline void encode_op(byte_writer& w, const op& o) {
     w.u64(o.id.lamport);
     w.u64(o.id.actor);
+    if (o.group != k_root_id) {
+        // Grouped op: the marker, the group lamport, and the group
+        // size go before the real kind byte. 13 bytes per member.
+        w.u8(k_op_grouped);
+        w.u64(o.group.lamport);
+        w.u32(o.group_size);
+    }
     k_op_encoders[static_cast<std::size_t>(o.kind)](w, o);
 }
 
@@ -542,8 +557,28 @@ std::error_code decode_ops(const std::uint8_t* data, std::size_t size,
         if (!seen.insert(o.id))
             return make_error_code(errc::bad_data);
         std::uint8_t kind = 0;
-        if (!r.u8(kind) || kind > k_op_text_delete)
+        if (!r.u8(kind) || kind > k_op_grouped)
             return make_error_code(errc::bad_data);
+        if (kind == k_op_grouped) {
+            // Grouped op: group lamport + group size, then the real
+            // kind byte. The group actor is the op's own actor.
+            std::uint64_t group_lamport = 0;
+            std::uint32_t group_size = 0;
+            if (!r.u64(group_lamport) || !r.u32(group_size))
+                return make_error_code(errc::bad_data);
+            // A group has at least two members; the group id is the
+            // first member's op id, so the group lamport is <= this
+            // op's lamport and the member index (lamport - group
+            // lamport) is < the size. Anything else is corrupt.
+            if (group_lamport == 0 || group_size < 2 ||
+                group_lamport > o.id.lamport ||
+                o.id.lamport - group_lamport >= group_size)
+                return make_error_code(errc::bad_data);
+            o.group = op_id{group_lamport, o.id.actor};
+            o.group_size = group_size;
+            if (!r.u8(kind) || kind > k_op_text_delete)
+                return make_error_code(errc::bad_data);
+        }
         o.kind = static_cast<op_kind>(kind);
         if (!k_op_decoders[kind](r, o)) return make_error_code(errc::bad_data);
         out.push_back(std::move(o));

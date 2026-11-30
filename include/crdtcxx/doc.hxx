@@ -71,6 +71,75 @@ struct patch {
     bool operator==(const patch&) const = default;
 };
 
+// A multi-op transaction: a group of mutations staged on a doc and
+// applied as ONE atomic group by commit(). Created by
+// doc::begin_transaction(); there is no other way to make one.
+//
+// Staging methods mirror the doc mutations exactly (same arguments,
+// same validation) but stage the op instead of applying it: the doc
+// does not change, and reads on the doc see the PRE-transaction
+// state — a transaction has no read-your-writes. commit() validates
+// every staged op against the doc state at commit time (direct doc
+// mutations may have happened between staging and commit) and applies
+// all of them or none of them: any validation failure fails the whole
+// commit and the doc is unchanged. Lamport timestamps are assigned at
+// commit time, in staging order. An empty transaction commits
+// successfully and creates no op.
+//
+// On a peer, the group is atomic too: a peer that has received only
+// part of a group observes nothing of it — no visible change, no
+// patches — until every member has arrived, then the whole group
+// applies at once. The group's effects drain through take_patches()
+// as individual patches in member order; one drain can contain a
+// whole group, and a UI may apply the drain as one refresh.
+//
+// Destroying a transaction without commit discards it, as does a
+// failed commit. A transaction must not outlive its doc (holding one
+// after the doc is destroyed is a caller bug, same as holding a path
+// after remove). No nested transactions: begin_transaction() while
+// one is open returns a transaction whose every method returns
+// errc::transaction_open.
+class transaction {
+public:
+    transaction(transaction&&) noexcept;
+    transaction& operator=(transaction&&) noexcept;
+    ~transaction();
+
+    transaction(const transaction&) = delete;
+    transaction& operator=(const transaction&) = delete;
+
+    // -- staging: same methods as doc, staging instead of applying --
+    std::error_code put(const path& parent, const std::string& key,
+                        const value& scalar);
+    std::error_code put_counter(const path& parent, const std::string& key);
+    std::error_code make_map(const path& parent, const std::string& key);
+    std::error_code make_list(const path& parent, const std::string& key);
+    std::error_code make_text(const path& parent, const std::string& key);
+    std::error_code insert(const path& parent, std::size_t index,
+                           const value& scalar);
+    std::error_code insert_counter(const path& parent, std::size_t index);
+    std::error_code make_map_at(const path& parent, std::size_t index);
+    std::error_code make_list_at(const path& parent, std::size_t index);
+    std::error_code make_text_at(const path& parent, std::size_t index);
+    std::error_code remove(const path& target);
+    std::error_code increment(const path& target, std::int64_t delta);
+    std::error_code insert_text(const path& target, std::size_t index,
+                                std::string_view text);
+    std::error_code delete_text(const path& target, std::size_t index,
+                                std::size_t length);
+
+    // Apply all staged ops as one atomic group. On any failure nothing
+    // applies and the error is returned. Either way the transaction is
+    // closed afterwards.
+    std::error_code commit();
+
+private:
+    struct impl;
+    std::unique_ptr<impl> impl_;
+    transaction();
+    friend class doc;
+};
+
 // A CRDT document: a JSON-like tree (maps, ordered lists, scalars,
 // counters) replicated by an op log. All replicas that have applied the
 // same set of ops hold the same visible state, regardless of the order
@@ -156,6 +225,12 @@ public:
     // debugging. Deterministic: same state, same bytes.
     std::error_code dump(std::string& out) const;
 
+    // -- transactions --
+    // Begin a multi-op transaction (see `transaction`). While one is
+    // open, a second begin returns a transaction whose every method
+    // returns errc::transaction_open.
+    transaction begin_transaction();
+
     // -- sync & persistence (implemented in the next step) --
     // actor -> highest lamport applied from that actor.
     std::error_code state_vector(
@@ -186,6 +261,7 @@ public:
 private:
     struct impl;
     std::unique_ptr<impl> impl_;
+    friend class transaction;
 };
 
 }  // namespace crdt

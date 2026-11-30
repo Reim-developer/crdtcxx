@@ -14,6 +14,7 @@ enum class errc {
     bad_data = 4,          // malformed serialized bytes
     no_memory = 5,         // allocation failure
     internal_error = 6,    // unexpected internal failure (a bug)
+    transaction_open = 7,  // a transaction is already open on this doc
 };
 
 const std::error_category& error_category() noexcept;

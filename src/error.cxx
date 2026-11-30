@@ -15,6 +15,8 @@ public:
             case errc::bad_data: return "bad data";
             case errc::no_memory: return "out of memory";
             case errc::internal_error: return "internal error";
+            case errc::transaction_open:
+                return "a transaction is already open on this doc";
         }
         return "unknown error";
     }

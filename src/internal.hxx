@@ -165,6 +165,17 @@ enum class op_kind : std::uint8_t {
 struct op {
     op_id id;
     op_kind kind = op_kind::map_put;
+    // Group identity, for transactions (v0.6.0): the id of the first
+    // member op of the group this op belongs to, and the group's size.
+    // Both are {0,0} / 0 for a plain (ungrouped) op. The group id is
+    // the first member's op id, so it needs no new id space and every
+    // replica can derive it from the first member; the member index
+    // is derivable too (member lamports are consecutive), so it is
+    // not stored. group_size sits right after `kind` so it reuses
+    // the padding the kind byte already leaves; the group id is the
+    // 16 bytes the size grows by.
+    std::uint32_t group_size = 0;
+    op_id group{};
     op_id parent{};  // map_put/map_remove/list_insert/list_remove
     std::string key;  // map_put/map_remove
     op_id after{};    // list_insert/text_insert: element to insert after
