@@ -547,7 +547,9 @@ id at or below the pruned frontier is ignored as a duplicate
 (already reflected in the state), never buffered in pending —
 except a member of a group this doc is still holding, or an op
 a pending op depends on, whose effect is provably not in the
-state yet.
+state yet. Compaction does not reduce the live doc's observed
+memory — the arena never shrinks. To reclaim memory, load a
+snapshot into a fresh doc instead; see `docs/performance.md`.
 
 Compaction drops undrained patches for pruned ops: drain with
 `take_patches()` before compacting if you need them. A snapshot

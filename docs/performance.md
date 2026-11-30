@@ -68,9 +68,16 @@ needs — a snapshot is the applied state, not a compression of
 the dump. `compact()` at the full frontier takes 49 ms and
 empties the log (op_count 99,002 → 0); the save after compaction
 is 10 bytes and loads in 0.5 µs. Loading the snapshot into a
-fresh doc takes 6.1 ms, against 45 ms to load the full log —
-7.4x faster, and the doc it produces has an empty log, so its
-next save is 10 bytes too.
+fresh doc takes 6.1 ms, against ~1.3 s to load the full churn
+log on either version — roughly 180x faster — and the doc it
+produces has an empty log, so its next save is 10 bytes too.
+Compaction itself does not shrink the live doc's observed
+memory: the arena never shrinks, and the transient allocations
+during compact peak the allocator, so RSS after compact is
+about the same or higher (~48 MB against ~35 MB for loading
+the full log on the churn doc) unless the app trims. The
+memory win is loading a snapshot into a fresh doc (~8 MB
+against ~35 MB).
 
 ### Regression: the snapshot codec cost save() 2x at -O3
 
