@@ -175,9 +175,9 @@ The empty path is the root map.
   A remove tombstones the element; a remove wins only if it observed
   the element (an op that never saw the element cannot remove it).
 - **Counter**: each actor keeps its own slot (its running total).
-  Merge takes the max per slot; the value is the saturating sum of
-  the slots. Increments from different actors add up; increments from
-  the same actor keep only the latest total.
+  Merge takes the max per slot; the value is the exact sum of the
+  slots, clamped once to the int64 range. Increments from different
+  actors add up; increments from the same actor keep only the latest total.
 
 ## Binary format
 
@@ -189,11 +189,11 @@ byte, or repeated op id is a clean `bad_data` error, never a crash.
 Op ids are unique by construction, so a repeated id means a corrupt
 log.
 
-## Limits (v0.1.0)
+## Limits (v0.2.0)
 
 - No snapshot/compaction: the log only grows. `save` always writes
   the whole log; `save_incremental` is the way to send less.
-- List operations are O(n) in the list size (the visible sequence is
-  rebuilt per call).
+- List operations maintain the visible sequence incrementally
+  (v0.2.0); appends are O(1), middle inserts walk the ancestor chain.
 - No sockets, no threads, no I/O: the caller owns transport, storage,
   and synchronization.
