@@ -1490,14 +1490,14 @@ struct doc::impl {
     // public doc methods and the transaction's apply_intent share
     // them (put_impl/insert_impl already had this shape). The public
     // methods below are thin guards over these.
-    std::error_code insert_text_impl(const path& target, std::size_t index,
+    std::error_code insert_text_impl(const path& target_path, std::size_t index,
                                      std::string_view text) {
         if (!detail::utf8_valid(text))
             return make_error_code(errc::invalid_argument);
         const std::size_t n = detail::utf8_count(text);
         if (n == 0) return std::error_code{};  // empty insert: no op
         detail::node* node = nullptr;
-        if (const std::error_code ec = resolve_text(target, node); ec)
+        if (const std::error_code ec = resolve_text(target_path, node); ec)
             return ec;
         if (index > node->visible_.size())
             return make_error_code(errc::invalid_argument);
@@ -1522,11 +1522,11 @@ struct doc::impl {
         return std::error_code{};
     }
 
-    std::error_code delete_text_impl(const path& target, std::size_t index,
+    std::error_code delete_text_impl(const path& target_path, std::size_t index,
                                      std::size_t length) {
         if (length == 0) return std::error_code{};  // empty delete: no op
         detail::node* node = nullptr;
-        if (const std::error_code ec = resolve_text(target, node); ec)
+        if (const std::error_code ec = resolve_text(target_path, node); ec)
             return ec;
         if (index > node->visible_.size())
             return make_error_code(errc::invalid_argument);
@@ -1545,9 +1545,9 @@ struct doc::impl {
         return std::error_code{};
     }
 
-    std::error_code remove_impl(const path& target) {
+    std::error_code remove_impl(const path& target_path) {
         impl::target t;
-        if (const std::error_code ec = resolve_target(target, t); ec) return ec;
+        if (const std::error_code ec = resolve_target(target_path, t); ec) return ec;
         detail::op o;
         if (t.is_key) {
             o = new_op(detail::op_kind::map_remove);
@@ -1564,9 +1564,9 @@ struct doc::impl {
         return std::error_code{};
     }
 
-    std::error_code increment_impl(const path& target, std::int64_t delta) {
+    std::error_code increment_impl(const path& target_path, std::int64_t delta) {
         impl::target t;
-        if (const std::error_code ec = resolve_target(target, t); ec) return ec;
+        if (const std::error_code ec = resolve_target(target_path, t); ec) return ec;
         detail::node* counter = nullptr;
         if (t.is_key) {
             if (t.entry->child == nullptr) return make_error_code(errc::type_mismatch);
