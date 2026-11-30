@@ -45,18 +45,25 @@ full API and the convergence rules.
 
 ## Performance
 
-v0.2.0 is a performance release: same API, same wire format. List
-operations are 57–1510x faster (the visible sequence is now
-maintained incrementally instead of rebuilt per op), `save()` runs at
-~21M ops/s (~1.1 GiB/s, 2.1x), and load/decode are up ~40%. The
-templated codec (compile-time op-kind/payload-tag dispatch, memcpy
-fast paths, streaming encoder) costs nothing measurable at compile
-time — library-only clean build is 6 s, as in v0.1.0. Three small
-negatives are real and understood: single-key put (-13%) and
-single-counter increment (-12%) cost slightly more under hash tables
-than under a one-node RB tree, and incremental load is ~flat (-7%).
-See [docs/performance.md](docs/performance.md) for the full
-before/after table and the profile evidence per change.
+v0.3.0 is a performance release: same API, same wire format. The
+flat hash map and the arena allocator attack the two costs the
+v0.2.0 profile named — hash probes and per-op allocation — and the
+decoder's duplicate check turned out to be the biggest single win:
+list operations are 22–65% faster, decode is 2.1x (6.00M →
+12.52M ops/s), load is up 12–44%, and `save()` runs at ~29.6M
+ops/s. Two negatives are real and reported honestly: single-key
+put is -13% in the full suite (an isolated check shows ~0% — the
+gap appears only right after `MapPutNew` in the suite, most likely
+heap/cache-state sensitivity), and incremental save is -26%
+(unexplained, most plausibly code layout in the `doc.cxx`
+translation unit — its code path is untouched). The flat map and
+the arena cost nothing measurable at compile time — library-only
+clean build is 6.2 s, vs 6 s in v0.2.0. Memory is +10% RSS on a
+100k-op doc (inline storage with 1.43x slack on a 104-byte map
+entry). See [docs/performance.md](docs/performance.md) for the
+full before/after table, the profile evidence per change, and the
+two things tried and reverted on benchmark evidence (a vector op
+log and an arena-allocated log).
 
 ## License
 
