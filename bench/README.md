@@ -67,11 +67,13 @@ FetchContent), library only 5.7 s.
 Profile reading (by isolation): list ops are ~1000x slower than
 map/counter ops — every insert/remove rebuilds `visible_sequence()`
 (O(n log n), `std::map` + sort + `std::function` DFS). LoadFresh
-(1.13M/s) vs LoadDuplicate (2.28M/s) isolates apply+record at
-~0.5 µs/op against decode at ~0.4 µs/op. MapPutNew is ~3x
-MapPutSame (one RB-tree node allocation per new key). Save is
-already near memcpy speed, so its win must come from removing the
-op copy-out, not from the encoder.
+(1.13M/s) vs LoadDuplicate (2.28M/s) isolates apply+record
+(~0.45 µs/op) against the duplicate-id check (~0.16 µs/op); pure
+decode, measured directly, is ~0.30 µs/op in v0.1.0 (3.32M ops/s),
+so decode is about a quarter of the load path and apply+record
+about three quarters. MapPutNew is ~3x MapPutSame (one RB-tree node
+allocation per new key). Save is already near memcpy speed, so its
+win must come from removing the op copy-out, not from the encoder.
 
 ## v0.2.0 (same machine, same flags, fixed harness)
 
@@ -86,7 +88,7 @@ Median of two full runs (each a median of 5 repetitions):
 | ListInsertMiddle | 4,743 µs | 105k ops/s | 57x |
 | ListRemoveHead | 1,222 µs | 409k ops/s | 168x |
 | CounterInc | 3,422 µs | 5.85M ops/s | -12% |
-| CodecDecode | 61,990 µs | 1.61M ops/s, 84.5 MiB/s | +39% |
+| CodecDecode | 15,839 µs | 6.32M ops/s, 331 MiB/s | +90% * |
 | Save | ~4,900 µs | ~21M ops/s, ~1.1 GiB/s | +109% |
 | LoadFresh | 62,237 µs | 1.61M ops/s, 84.1 MiB/s | +43% |
 | LoadDuplicate | 27,930 µs | 3.58M ops/s | +57% |
@@ -114,6 +116,12 @@ delta is pure map puts, where per-key string hashing roughly cancels
 the faster decode. See `docs/performance.md` for the per-change
 breakdown.
 
+\* `CodecDecode`: the v0.2.0 figure (6.32M ops/s) is true decode,
+median of two runs (6.13M, 6.52M); the v0.1.0 baseline (3.32M) was
+measured the same way on the v0.1.0 tree with the identical
+5,488,986-byte log. The v0.1.0 table above still lists the old
+1.16M figure, which measured load, not decode.
+
 ## What the numbers mean
 
 - `MapPutNew` / `MapPutSame`: put throughput on the root map.
@@ -122,7 +130,11 @@ breakdown.
   throughput into a 2k-element list (500 inserts per iteration).
 - `ListRemoveHead`: remove throughput from the head of a 2k list.
 - `CounterInc`: increment throughput on one counter.
-- `CodecDecode`: decode + apply + record a 100k-op log into a fresh doc.
+- `CodecDecode`: pure decode of a 100k-op log (bytes → ops, no apply,
+  no record). Before 2026-11-30 it loaded the log into a fresh doc —
+  the same workload as `LoadFresh` — so the old 1.16M/1.61M figures
+  were load numbers, not decode. True decode: v0.1.0 3.32M ops/s,
+  v0.2.0 6.32M ops/s (+90%).
 - `LoadDuplicate`: load a 100k-op log the doc already has — decode +
   duplicate check only, no apply.
 - `Save`: serialize a 100k-op doc (copy ops out of the log + encode).

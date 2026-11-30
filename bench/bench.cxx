@@ -30,6 +30,7 @@
 // so SetItemsProcessed(state.iterations() * N) silently records 0.
 
 #include "crdtcxx/crdtcxx.hxx"
+#include "internal.hxx"
 
 #include <benchmark/benchmark.h>
 
@@ -272,17 +273,17 @@ BENCHMARK(BM_CounterInc)->Iterations(5)->Repetitions(3)->Unit(benchmark::kMicros
 
 void BM_CodecDecode(benchmark::State& state) {
     const big_log& log = make_big_log();
+    std::vector<crdt::detail::op> ops;
     std::int64_t done = 0;
     std::int64_t bytes = 0;
-    std::unique_ptr<crdt::doc> prev;
     for (auto _ : state) {
-        state.PauseTiming();
-        prev.reset();
-        auto d = std::make_unique<crdt::doc>(1);
-        state.ResumeTiming();
-        if (d->load(log.bytes)) state.SkipWithError("load failed");
-        prev = std::move(d);
-        done += static_cast<std::int64_t>(log.op_count);
+        // Pure decode: bytes -> ops, no apply, no record. (Before this
+        // fix the benchmark loaded the log into a fresh doc, which is
+        // exactly what LoadFresh measures — the old number was a
+        // duplicate of LoadFresh, not a decode measurement.)
+        if (crdt::detail::decode_ops(log.bytes.data(), log.bytes.size(), ops))
+            state.SkipWithError("decode failed");
+        done += static_cast<std::int64_t>(ops.size());
         bytes += static_cast<std::int64_t>(log.bytes.size());
     }
     state.SetItemsProcessed(done);

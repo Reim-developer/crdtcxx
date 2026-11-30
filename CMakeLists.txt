@@ -97,6 +97,10 @@ if(CRDTCXX_BUILD_BENCHMARKS)
 
     add_executable(crdtcxx_bench bench/bench.cxx)
     target_link_libraries(crdtcxx_bench PRIVATE crdtcxx benchmark::benchmark)
+    # BM_CodecDecode calls the internal decoder directly, so the bench
+    # needs the src/ headers (internal.hxx) like the fuzz targets do.
+    target_include_directories(crdtcxx_bench PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src)
     if(MSVC)
         target_compile_options(crdtcxx_bench PRIVATE /W4 /WX)
     else()

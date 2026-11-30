@@ -20,13 +20,24 @@ double-counted every timed section in the first baseline).
 | ListInsertMiddle (500) | 1.84k ops/s | 105k ops/s | 57x |
 | ListRemoveHead (500) | 2.44k ops/s | 409k ops/s | 168x |
 | CounterInc (20k) | 6.67M ops/s | 5.85M ops/s | -12% |
-| CodecDecode (100k ops) | 1.16M ops/s | 1.61M ops/s | +39% |
+| CodecDecode (100k ops) | 3.32M ops/s | 6.32M ops/s | +90% |
 | Save (100k ops) | 10.03M ops/s | ~21M ops/s | +109% |
 | LoadFresh (100k ops) | 1.13M ops/s | 1.61M ops/s | +43% |
 | LoadDuplicate (100k ops) | 2.28M ops/s | 3.58M ops/s | +57% |
 | IncrementalSave (10k new) | 1.92M ops/s | 2.93M ops/s | +53% |
 | IncrementalLoad (10k new) | 1.21M ops/s | 1.12M ops/s | -7% |
 | Dump (2k list) | 544 µs | 73 µs | 7.5x faster |
+
+CodecDecode correction (2026-11-30): the v0.1.0/v0.2.0 figures
+above for `CodecDecode` are true decode — bytes → ops, no apply,
+no record. The earlier 1.16M → 1.61M (+39%) measured the same
+workload as `LoadFresh` (load a log into a fresh doc), not decode:
+the old `BM_CodecDecode` was a duplicate of `LoadFresh`. The
+benchmark now calls `decode_ops` directly; the v0.1.0 baseline
+(3.32M ops/s) was measured the same way on the v0.1.0 tree, same
+5,488,986-byte log. True decode is 6.32M ops/s in v0.2.0, +90% —
+and it means decode is only ~25% of the load path; apply+record
+is the remaining ~70% (see §2).
 
 Memory (100,002-op doc): peak RSS after build 42,476 → 40,320 KiB;
 log size 5,488,986 bytes (unchanged — the wire format is identical);
@@ -73,8 +84,11 @@ middle inserts, which reads (never writes) cold lines.
 
 Profile: `MapPutNew` was ~3x `MapPutSame` — one RB-tree node
 allocation per new key — and `LoadFresh` vs `LoadDuplicate` isolated
-apply+record (~0.5 µs/op) against decode (~0.4 µs/op), so the lookup
-structures were a real share of the sync path.
+apply+record (~0.45 µs/op) against the duplicate-id check
+(~0.16 µs/op). Pure decode, measured directly (bytes → ops, no
+apply, no record), is ~0.16 µs/op (6.3M ops/s): decode is about a
+quarter of the load path, apply+record about three quarters — so the
+lookup structures were a real share of the sync path.
 
 `nodes_`, map entries, list elements, counter slots, the decoder's
 duplicate-id set, and `load()`'s pending-duplicate check all moved
@@ -90,9 +104,9 @@ Result: `MapPutNew` +38%, `LoadDuplicate` +57%, `LoadFresh` +43%
 
 ### 3. Templated codec: compile-time dispatch + streaming encoder
 
-Profile: decode ran ~0.4 µs/op, and `Save` was already near memcpy
-speed (525 MiB/s), so its win had to come from removing the op
-copy-out, not from the encoder.
+Profile: pure decode ran ~0.16 µs/op (6.3M ops/s), and `Save` was
+already near memcpy speed (525 MiB/s), so its win had to come from
+removing the op copy-out, not from the encoder.
 
 The runtime switches on op kind and payload tag are now template
 specializations selected through `constexpr` tables of function
@@ -106,7 +120,8 @@ writes straight from the log, op by op, with no intermediate
 op-vector copy (the count is a placeholder patched in `finish()`).
 
 Result: `Save` 10.03M → ~21M ops/s (2.1x, ~1.1 GiB/s),
-`IncrementalSave` +53%, `CodecDecode` +39%.
+`IncrementalSave` +53%, `CodecDecode` +90% (true decode; the
+earlier +39% figure measured load, not decode — see below).
 
 Wire format UNCHANGED, verified against a real v0.1.0 build: the
 same 20-op mixed doc saves byte-identical logs (1003 bytes) under
