@@ -254,11 +254,11 @@ inline constexpr void (*k_op_encoders[])(byte_writer&, const op&) = {
 inline void encode_op(byte_writer& w, const op& o) {
     w.u64(o.id.lamport);
     w.u64(o.id.actor);
-    if (o.group != k_root_id) {
+    if (o.group_lamport != 0) {
         // Grouped op: the marker, the group lamport, and the group
         // size go before the real kind byte. 13 bytes per member.
         w.u8(k_op_grouped);
-        w.u64(o.group.lamport);
+        w.u64(o.group_lamport);
         w.u32(o.group_size);
     }
     k_op_encoders[static_cast<std::size_t>(o.kind)](w, o);
@@ -579,7 +579,7 @@ std::error_code decode_ops(const std::uint8_t* data, std::size_t size,
             if (group_lamport == 0 || group_size < 2 ||
                 group_lamport > o.id.lamport)
                 return make_error_code(errc::bad_data);
-            o.group = op_id{group_lamport, o.id.actor};
+            o.group_lamport = group_lamport;
             o.group_size = group_size;
             if (!r.u8(kind) || kind > k_op_text_delete)
                 return make_error_code(errc::bad_data);

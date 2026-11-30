@@ -45,6 +45,7 @@ types.
 | `bad_data` | malformed serialized bytes |
 | `no_memory` | allocation failure |
 | `internal_error` | unexpected internal failure (a bug) |
+| `transaction_open` | a transaction is already open on this doc |
 
 ## `crdt::doc`
 
@@ -262,6 +263,225 @@ are plain UTF-8.) Note the drain covers everything since the doc
 was created — `alice` never drained before — and the concurrent
 inserts appear as two separate `text_insert` patches at the same
 index, in apply order.
+
+### Transactions (atomic multi-op groups)
+
+A single op is already atomic, but a change that spans several ops
+— rename a key and move its value, create a list and fill it,
+bump a counter and write a log line — is not: a peer that has
+received the first op but not the second sees a half-applied
+change, and a local failure halfway leaves the doc inconsistent.
+A transaction stages several mutations and applies them as ONE
+atomic group, locally and on every peer:
+
+```cpp
+// Begin a transaction. The transaction is move-only, like doc;
+// there is no other way to make one.
+crdt::transaction begin_transaction();
+```
+
+The transaction exposes the same fourteen mutation methods as
+`doc` (`put`, `insert`, `remove`, `increment`, `put_counter`,
+`make_map`, `make_list`, `make_text`, `insert_counter`,
+`make_map_at`, `make_list_at`, `make_text_at`, `insert_text`,
+`delete_text`), each returning `std::error_code` and staging the
+op without applying it. `commit()` applies all staged ops as one
+atomic group:
+
+```cpp
+std::error_code commit();  // all staged ops, or none of them
+```
+
+Semantics:
+
+- **Local atomicity.** If any staged op fails validation at commit
+  time, the whole commit fails and the doc is unchanged — a save
+  taken before and after a failed commit is byte-identical.
+  Staging validates cheaply (bad paths, wrong types), but commit
+  re-validates everything against the doc state at commit time,
+  because direct `doc` mutations may have happened between
+  staging and commit. Lamport timestamps are assigned at commit
+  time, in staging order.
+- **No read-your-writes.** Reads (`get`/`dump`) on the doc while a
+  transaction is open see the pre-transaction state. A
+  transaction has no read-your-writes.
+- **Empty commit.** An empty transaction commits successfully and
+  creates no op.
+- **Discard.** Destroying a transaction without commit discards it,
+  as does a failed commit. A transaction must not outlive its doc
+  (holding one after the doc is destroyed is a caller bug, same as
+  holding a path after remove).
+- **No nesting.** `begin_transaction()` while one is open returns a
+  transaction whose every method returns `errc::transaction_open`
+  (value 7).
+- **Peer atomicity.** A peer that has received only part of a group
+  observes nothing of it — no visible change, no patches — until
+  every member has arrived, then the whole group applies at once.
+  This holds for full saves, incremental saves, out-of-order
+  delivery, and duplicate delivery. Group order on a peer is
+  staging order; two concurrent transactions converge
+  deterministically under the same rules as single ops
+  (LWW/RGA/counter).
+- **Patches.** No new `patch_kind` values: a transaction's effects
+  drain through the existing `take_patches()` as individual
+  patches in member order. One drain can contain a whole group —
+  and a UI may apply the drain as one refresh.
+
+Wire: each member op is a normal op plus group identity. The group
+id is the first member's op id — no new id space, and every replica
+can derive it from the first member it sees. On the wire a grouped
+op carries a kind byte `7` (`k_op_grouped`), then the group Lamport
+(`u64`), then the group size (`u32`), then the real kind byte and
+fields: 13 bytes per member op. The format version stays 1, and a
+save containing no transaction is byte-identical to the save the
+previous version would have written — old readers load it fine. A
+save containing a transaction is NOT readable by v0.5.0 or earlier:
+the old decoder rejects the unknown kind byte `7` with a clean
+`bad_data` error and leaves the doc unchanged (empty dump, empty
+state vector) — an honest break, not a silent one. See the Binary
+format section below.
+
+Example (verified against the real binary — the output below is
+what this program prints):
+
+```cpp
+#include "crdtcxx/crdtcxx.hxx"
+
+#include <cstdio>
+#include <string>
+#include <vector>
+
+namespace {
+
+crdt::path k(const char* key) { return {crdt::path_segment::key_of(key)}; }
+
+void show(const char* label, crdt::doc& d) {
+    std::string out;
+    if (d.dump(out)) return;
+    std::printf("%s: %s\n", label, out.c_str());
+}
+
+const char* err_name(const std::error_code& ec) {
+    if (!ec) return "ok";
+    if (ec == crdt::make_error_code(crdt::errc::not_found)) return "not_found";
+    if (ec == crdt::make_error_code(crdt::errc::transaction_open))
+        return "transaction_open";
+    return "error";
+}
+
+void show_patches(const char* label, crdt::doc& d) {
+    std::vector<crdt::patch> patches;
+    if (d.take_patches(patches)) return;
+    std::printf("%s: %zu patch(es)\n", label, patches.size());
+    for (const auto& p : patches) {
+        const char* kind = "?";
+        switch (p.kind) {
+            case crdt::patch_kind::put: kind = "put"; break;
+            case crdt::patch_kind::make_list: kind = "make_list"; break;
+            case crdt::patch_kind::make_counter: kind = "make_counter"; break;
+            case crdt::patch_kind::insert: kind = "insert"; break;
+            case crdt::patch_kind::counter_inc: kind = "counter_inc"; break;
+            default: break;
+        }
+        std::string path;
+        for (const auto& seg : p.target) {
+            if (seg.is_index) {
+                path += "[" + std::to_string(seg.index) + "]";
+            } else {
+                path += "/";
+                path += seg.key;
+            }
+        }
+        std::printf("  %-13s %-12s delta=%lld\n", kind,
+                    path.empty() ? "/" : path.c_str(), (long long)p.delta);
+    }
+}
+
+}  // namespace
+
+int main() {
+    crdt::doc alice(1), bob(2);
+    (void)alice.put({}, "title", crdt::value{"Shopping"});
+    show("alice start", alice);
+
+    // One transaction: five ops, applied as a group or not at all.
+    {
+        auto tx = alice.begin_transaction();
+        (void)tx.put({}, "author", crdt::value{"Reim"});
+        (void)tx.make_list({}, "lines");
+        (void)tx.insert(k("lines"), 0, crdt::value{"milk"});
+        (void)tx.put_counter({}, "views");
+        (void)tx.increment(k("views"), 3);
+        show("alice during tx", alice);  // reads see pre-tx state
+        std::printf("commit: %s\n", err_name(tx.commit()));
+    }
+    show("alice after commit", alice);
+
+    // A peer that has only part of the group sees nothing of it.
+    std::vector<std::uint8_t> suffix;
+    if (alice.save_incremental({{1, 2}}, suffix)) return 1;
+    if (bob.load(suffix)) return 1;
+    std::printf("bob partial: pending=%zu\n", bob.pending_count());
+    show("bob partial", bob);
+    show_patches("bob partial patches", bob);
+    std::vector<std::uint8_t> bytes;
+    if (alice.save(bytes)) return 1;
+    if (bob.load(bytes)) return 1;
+    show("bob after full", bob);
+    show_patches("bob patches", bob);
+
+    // A failed commit changes nothing: the staged remove targets a
+    // key a direct mutation removed first, so the whole commit
+    // fails and the staged put never applies.
+    {
+        auto tx = alice.begin_transaction();
+        (void)tx.put({}, "x", crdt::value{std::int64_t{1}});
+        (void)tx.remove(k("title"));
+        (void)alice.remove(k("title"));  // direct mutation first
+        std::printf("failed commit: %s\n", err_name(tx.commit()));
+    }
+    show("alice after failed commit", alice);
+
+    // No nested transactions: the second begin returns a dead
+    // transaction whose every method reports transaction_open.
+    {
+        auto tx = alice.begin_transaction();
+        auto nested = alice.begin_transaction();
+        std::printf("nested begin: %s\n",
+                    err_name(nested.put({}, "y", crdt::value{std::int64_t{2}})));
+    }
+    show("alice end", alice);
+    return 0;
+}
+```
+
+```
+alice start: {"title":"Shopping"}
+alice during tx: {"title":"Shopping"}
+commit: ok
+alice after commit: {"author":"Reim","lines":["milk"],"title":"Shopping","views":counter(3)}
+bob partial: pending=4
+bob partial: {}
+bob partial patches: 0 patch(es)
+bob after full: {"author":"Reim","lines":["milk"],"title":"Shopping","views":counter(3)}
+bob patches: 6 patch(es)
+  put           /title       delta=0
+  put           /author      delta=0
+  make_list     /lines       delta=0
+  insert        /lines[0]    delta=0
+  make_counter  /views       delta=0
+  counter_inc   /views       delta=3
+failed commit: not_found
+alice after failed commit: {"author":"Reim","lines":["milk"],"views":counter(3)}
+nested begin: transaction_open
+alice end: {"author":"Reim","lines":["milk"],"views":counter(3)}
+```
+
+Note `bob`'s drain is 6 patches, not 5: the single `put` of
+`title` (op 1) plus the group's five patches in member order — a
+drain can mix single ops and a whole group. And the failed commit
+removed nothing the direct mutation had not already removed: the
+staged `put` of `x` never applied, so `x` never appears.
 
 ### Sync and persistence
 
@@ -512,18 +732,22 @@ byte, or repeated op id is a clean `bad_data` error, never a crash.
 Op ids are unique by construction, so a repeated id means a corrupt
 log.
 
-Wire compatibility: the format version stays 1, and a v0.5.0 save
-that contains no text ops is byte-identical to the save v0.4.0
+Wire compatibility: the format version stays 1, and a v0.6.0 save
+that contains no transaction is byte-identical to the save v0.5.0
 would have written for the same ops — old readers load it fine.
-A save that contains text ops (new op kinds 5/6, payload tag 8)
-is NOT readable by v0.4.0 or earlier: the old decoder rejects the
-unknown kind bytes with a clean `bad_data` error and leaves the doc
-unchanged — it never silently drops the text or corrupts state.
+A save that contains a transaction (grouped ops carry kind byte 7,
+then the group Lamport `u64` and the group size `u32`, 13 bytes
+per member op) is NOT readable by v0.5.0 or earlier: the old
+decoder rejects the unknown kind byte with a clean `bad_data`
+error and leaves the doc unchanged (empty dump, empty state
+vector) — it never silently drops the group or corrupts state.
 This is an honest break, not a silent one: if you persist saves
-across versions, a save written by v0.5.0 after any text edit
-requires a v0.5.0+ reader.
+across versions, a save written by v0.6.0 after any transaction
+requires a v0.6.0+ reader. A save that contains text ops (new op
+kinds 5/6, payload tag 8) is likewise NOT readable by v0.4.0 or
+earlier, as in v0.5.0.
 
-## Limits (v0.5.0)
+## Limits (v0.6.0)
 
 - No snapshot/compaction: the log only grows. `save` always writes
   the whole log; `save_incremental` is the way to send less.
@@ -538,3 +762,9 @@ requires a v0.5.0+ reader.
   entries; the run itself is stored once, in the op's payload.
 - No sockets, no threads, no I/O: the caller owns transport, storage,
   and synchronization.
+- A transaction stages its ops on a scratch copy of the doc (built
+  once, on first staging) and re-validates at commit time, so a
+  100-op transaction costs more than 100 single ops (see
+  docs/performance.md) — the price of atomicity. A transaction
+  must not outlive its doc, and there is no read-your-writes:
+  reads inside a transaction see the pre-transaction state.

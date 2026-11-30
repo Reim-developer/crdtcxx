@@ -530,4 +530,57 @@ void BM_TextDelete(benchmark::State& state) {
 }
 BENCHMARK(BM_TextDelete)->Iterations(5)->Repetitions(3)->Unit(benchmark::kMicrosecond);
 
+// One 100-op transaction vs 100 single ops: the same 100 puts, so
+// the comparison is the price of atomicity (staging scratch doc +
+// commit re-validation + group tagging) against 100 separate ops.
+void BM_SingleOps100(benchmark::State& state) {
+    const std::vector<std::string> keys = make_keys(100);
+    std::int64_t done = 0;
+    std::unique_ptr<crdt::doc> prev;
+    for (auto _ : state) {
+        state.PauseTiming();
+        prev.reset();
+        auto d = std::make_unique<crdt::doc>(1);
+        state.ResumeTiming();
+        for (int i = 0; i < 100; ++i) {
+            if (d->put({}, keys[static_cast<std::size_t>(i)],
+                       crdt::value{static_cast<std::int64_t>(i)})) {
+                state.SkipWithError("put failed");
+                break;
+            }
+        }
+        prev = std::move(d);
+        done += 100;
+    }
+    state.SetItemsProcessed(done);
+}
+BENCHMARK(BM_SingleOps100)->Iterations(5)->Repetitions(3)->Unit(benchmark::kMicrosecond);
+
+void BM_Transaction100(benchmark::State& state) {
+    const std::vector<std::string> keys = make_keys(100);
+    std::int64_t done = 0;
+    std::unique_ptr<crdt::doc> prev;
+    for (auto _ : state) {
+        state.PauseTiming();
+        prev.reset();
+        auto d = std::make_unique<crdt::doc>(1);
+        state.ResumeTiming();
+        auto tx = d->begin_transaction();
+        for (int i = 0; i < 100; ++i) {
+            if (tx.put({}, keys[static_cast<std::size_t>(i)],
+                       crdt::value{static_cast<std::int64_t>(i)})) {
+                state.SkipWithError("stage failed");
+                break;
+            }
+        }
+        if (tx.commit()) {
+            state.SkipWithError("commit failed");
+        }
+        prev = std::move(d);
+        done += 100;
+    }
+    state.SetItemsProcessed(done);
+}
+BENCHMARK(BM_Transaction100)->Iterations(5)->Repetitions(3)->Unit(benchmark::kMicrosecond);
+
 BENCHMARK_MAIN();

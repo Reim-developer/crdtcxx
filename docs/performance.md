@@ -1,5 +1,125 @@
 # crdtcxx performance
 
+## v0.6.0
+
+v0.6.0 adds one feature — atomic multi-op transactions
+(`docs/api.md`): several mutations staged and applied as one
+atomic group, locally and on every peer. The performance story
+of this version is the price of atomicity and two regressions
+found by the benchmark suite, measured to their mechanism, and
+fixed. Numbers are medians of 3 interleaved full runs (each run
+is itself the median of 3 repetitions), g++ 13.3.0 Release, this
+machine, same harness as v0.5.0. The v0.5.0 column was
+re-measured in the same session, not copied from the v0.5.0
+section below. The noise floor is the same as v0.5.0's: this VM's
+shared CPU moves single benchmarks by ±10% between runs, so any
+delta inside ±10% is noise unless a focused re-measurement says
+otherwise; the focused numbers are given after the table.
+
+### Before / after
+
+| Benchmark | v0.5.0 | v0.6.0 | Change |
+|---|---|---|---:|
+| MapPutNew (20k new keys) | 3.15M ops/s | 3.26M ops/s | +3% |
+| MapPutSame (20k overwrites) | 6.09M ops/s | 5.86M ops/s | -4% |
+| ListAppend (500, 2k list) | 3.43M ops/s | 3.29M ops/s | -4% |
+| ListInsertHead (500) | 2.08M ops/s | 1.98M ops/s | -5% |
+| ListInsertMiddle (500) | 174k ops/s | 176k ops/s | +2% |
+| ListRemoveHead (500) | 583k ops/s | 586k ops/s | +1% |
+| CounterInc (20k) | 5.86M ops/s | 5.54M ops/s | -6% |
+| CodecDecode (100k ops) | 11.57M ops/s | 11.76M ops/s | +2% |
+| Save (100k ops) | 28.23M ops/s | 26.62M ops/s | -6% |
+| LoadFresh (100k ops) | 1.94M ops/s | 2.09M ops/s | +7% |
+| LoadDuplicate (100k ops) | 4.22M ops/s | 3.95M ops/s | -7% |
+| IncrementalSave (10k new) | 2.90M ops/s | 3.16M ops/s | +8% |
+| IncrementalLoad (10k new) | 1.88M ops/s | 2.09M ops/s | +10% |
+| Dump (2k list) | 77.6 µs | 81.5 µs | -5% |
+| TextInsertRun (100x 100-char) | 14.6 µs/op | 15.0 µs/op | -3% |
+| ListInsertCharPerChar (10k x 1-char) | 340 ns/op | 354 ns/op | -4% |
+| TextInsertLongPaste (1x 10k-char) | 1.13 ms/op | 1.15 ms/op | -2% |
+| TextDelete (100x 100-char) | 54.0 µs/op | 54.4 µs/op | -1% |
+| SingleOps100 (100 puts) | — | 260 ns/op | new |
+| Transaction100 (100 puts, one tx) | — | 655 ns/op | new |
+
+Every non-transactional benchmark is inside the ±10% noise
+band. Two rows looked worse in an earlier full-suite run
+(CounterInc -26%, IncrementalSave -32%) and both turned out to
+be transient VM noise: focused re-measurement (back-to-back
+blocks, reverse order, 10 interleaved rounds) puts CounterInc
+at -4% to -6% and IncrementalSave's distributions overlapping
+with no reliable difference — the same class of full-suite
+misleading median the v0.5.0 section documents.
+
+### The headline: one 100-op transaction vs 100 single ops
+
+The same 100 puts: as 100 single ops, 26.0 µs (260 ns/op,
+3.85M ops/s); as one transaction (stage 100, commit once),
+65.5 µs (655 ns/op, 1.53M ops/s). The transaction is 2.5x
+slower in time for the same 100 ops — the price of atomicity:
+staging builds a scratch copy of the doc (save + load), commit
+re-validates every staged op against the doc state at commit
+time, and the group is applied to the scratch and then to the
+real doc, so the work is roughly doubled plus the scratch
+build. The op count is identical (100 and 100) and the dumps
+are byte-identical; the wire cost is 13 bytes per member op
+(1,300 bytes for the 100-op group: 5,200 bytes for 100 single
+puts, 6,500 for the transaction). A transaction is not a
+faster way to write 100 ops — it is the only way to write 100
+ops atomically.
+
+### Regression 1: the op grew 176 -> 192 bytes, MapPutSame and CounterInc lost ~25%
+
+The first implementation stored the group id as a full `op_id`
+(16 bytes), growing `sizeof(op)` from 176 to 192 bytes.
+MapPutSame slowed 27% (3,331 -> 4,371 µs) and CounterInc 22%
+(3,406 -> 4,390 µs) in 5 interleaved rounds — and removing the
+`validate_op` call from `apply_op` did not recover it, so the
+extra validation was not the cause. A bisection build with a
+dummy 16 bytes added to the v0.5.0 op reproduced the slowdown
+exactly (MapPutSame 4,092 µs, CounterInc 4,262 µs), proving
+the size is the mechanism: the op log is a `std::map`, so each
+recorded op sits in a separately-allocated tree node, and the
+16-byte growth pushes the node from the 240-byte malloc chunk
+into the 256-byte one. The fix stores only the group Lamport
+(`u64`, 8 bytes): a group is created by one actor's
+transaction, so every member shares the actor and the group id
+is `(group_lamport, the op's own actor)` — the same identity
+the wire already carries (the wire sends only the Lamport).
+The op is 184 bytes, the node stays in the 240-byte chunk, and
+a dummy-8-bytes build measures identically to the 176-byte op
+(MapPutSame 3,621 vs 3,611 µs, CounterInc 3,547 vs 3,611 µs).
+The regression test is the benchmark suite itself
+(MapPutSame/CounterInc in the table above); `sizeof(op)` is
+184 bytes, `sizeof(value)` is still 56, and the node is still
+288 bytes.
+
+### Regression 2: validate_op looked the node up three times per op, ListInsertCharPerChar lost 11%
+
+Extracting the checks into `validate_op` (so a group and a
+single op can never disagree about validity) left every op
+paying for its node three times: `validate_op` resolved it
+once for the kind check, `element_exists` resolved it again
+for the `after`/target check, and `apply_op` resolved it a
+third time for the mutation. ListInsertCharPerChar slowed 11%
+(3,411 -> 3,932 µs, distributions clearly separated), while
+the 184-byte dummy build measured identically to v0.5.0
+(3,448 vs 3,546 µs) — so this one was the lookups, not the
+size. The fix resolves the acted node once (`resolve_node`)
+and hands it to the caller: the kind check, the element
+checks, and `apply_op`'s mutation all share the one lookup.
+ListInsertCharPerChar is back to 3,552 µs (-3% vs v0.5.0, in
+noise), MapPutSame to +2% and CounterInc to -3% in the same
+focused re-measurement.
+
+Memory and compile time: the op grew by 8 bytes (the group
+Lamport), `sizeof(value)` is still 56, and the node is still
+288 bytes. The wire format version stays 1; saves without a
+transaction are byte-identical to v0.5.0 (the 17-op crosscheck
+still hashes `8ef6c4743521cf6906c399170b25768f04a5d8424d019e44ce5bf7d683e29ee5`,
+845 bytes) and load on the v0.5.0 binary, while a save
+containing a transaction is rejected by v0.5.0 with a clean
+`bad_data` error and an empty doc — see `docs/api.md`.
+
 ## v0.5.0
 
 v0.5.0 adds one feature — the text type (`docs/api.md`): a text

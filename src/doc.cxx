@@ -798,18 +798,26 @@ struct doc::impl {
             elements;
     };
 
-    // The kind of a node, consulting the real table first and the
-    // group overlay second. False when the node exists nowhere.
-    bool node_kind(const detail::op_id& id, const group_overlay* ov,
-                   detail::node::kind& kind) {
+    // Resolves a node's kind and (when it lives in the real table)
+    // the node itself. Returns false when the node exists nowhere.
+    // When the node exists only in the group overlay, kind is set
+    // but *node is null (there is no real node yet — an earlier
+    // group member will create it). The caller resolves once and
+    // reuses the node for the kind check, the element checks, and
+    // (in apply_op) the mutation, instead of looking it up three
+    // times per op.
+    bool resolve_node(const detail::op_id& id, const group_overlay* ov,
+                      detail::node::kind& kind, detail::node** node) {
         if (detail::node* n = find_node(id)) {
             kind = n->type;
+            *node = n;
             return true;
         }
         if (ov != nullptr) {
             const auto* found = ov->nodes.find(id);
             if (found != nullptr) {
                 kind = *found;
+                *node = nullptr;
                 return true;
             }
         }
@@ -817,14 +825,17 @@ struct doc::impl {
     }
 
     // True when the element exists in the parent's real elements or
-    // in the group overlay (created by an earlier member).
-    bool element_exists(const detail::op_id& parent, const detail::op_id& el,
-                        const group_overlay* ov) {
-        if (detail::node* n = find_node(parent)) {
-            if (n->elements.find(el) != nullptr) return true;
+    // in the group overlay (created by an earlier member). `parent`
+    // is the node resolve_node returned (null when the parent exists
+    // only in the overlay); `parent_id` is used for the overlay
+    // lookup.
+    bool element_exists(detail::node* parent, const detail::op_id& parent_id,
+                        const detail::op_id& el, const group_overlay* ov) {
+        if (parent != nullptr) {
+            if (parent->elements.find(el) != nullptr) return true;
         }
         if (ov != nullptr) {
-            const auto* set = ov->elements.find(parent);
+            const auto* set = ov->elements.find(parent_id);
             if (set != nullptr && set->find(el) != set->end()) return true;
         }
         return false;
@@ -838,51 +849,54 @@ struct doc::impl {
     // missing, invalid_argument when the op is malformed. This is
     // the ONLY check implementation: apply_op calls it first, and
     // group validation calls it per member, so a group and a single
-    // op can never disagree about whether an op is valid.
-    std::error_code validate_op(const detail::op& o, const group_overlay* ov) {
+    // op can never disagree about whether an op is valid. The node
+    // the op acts on (the parent, or the counter itself for
+    // counter_inc) is resolved ONCE here and handed back in
+    // `resolved` when requested, so the kind check, the element
+    // checks, and apply_op's mutation all share one lookup instead
+    // of three. `resolved` is null only when the node exists solely
+    // in the overlay (a group member referencing a node an earlier
+    // member creates); with ov == nullptr a successful validation
+    // always returns a real node.
+    std::error_code validate_op(const detail::op& o, const group_overlay* ov,
+                                detail::node** resolved = nullptr) {
+        // The node this op acts on: the parent for map/list/text
+        // ops, the counter itself for counter_inc.
+        const detail::op_id& acted =
+            o.kind == detail::op_kind::counter_inc ? o.target : o.parent;
+        detail::node::kind kind;
+        detail::node* node = nullptr;
+        if (!resolve_node(acted, ov, kind, &node))
+            return make_error_code(errc::not_found);
+        if (resolved != nullptr) *resolved = node;
         switch (o.kind) {
             case detail::op_kind::map_put:
             case detail::op_kind::map_remove: {
-                detail::node::kind kind;
-                if (!node_kind(o.parent, ov, kind))
-                    return make_error_code(errc::not_found);
                 if (kind != detail::node::kind::map)
                     return make_error_code(errc::invalid_argument);
                 return std::error_code{};
             }
             case detail::op_kind::list_insert: {
-                detail::node::kind kind;
-                if (!node_kind(o.parent, ov, kind))
-                    return make_error_code(errc::not_found);
                 if (kind != detail::node::kind::list)
                     return make_error_code(errc::invalid_argument);
                 if (o.after != detail::k_root_id &&
-                    !element_exists(o.parent, o.after, ov))
+                    !element_exists(node, o.parent, o.after, ov))
                     return make_error_code(errc::not_found);
                 return std::error_code{};
             }
             case detail::op_kind::list_remove: {
-                detail::node::kind kind;
-                if (!node_kind(o.parent, ov, kind))
-                    return make_error_code(errc::not_found);
                 if (kind != detail::node::kind::list)
                     return make_error_code(errc::invalid_argument);
-                if (!element_exists(o.parent, o.target, ov))
+                if (!element_exists(node, o.parent, o.target, ov))
                     return make_error_code(errc::not_found);
                 return std::error_code{};
             }
             case detail::op_kind::counter_inc: {
-                detail::node::kind kind;
-                if (!node_kind(o.target, ov, kind))
-                    return make_error_code(errc::not_found);
                 if (kind != detail::node::kind::counter)
                     return make_error_code(errc::invalid_argument);
                 return std::error_code{};
             }
             case detail::op_kind::text_insert: {
-                detail::node::kind kind;
-                if (!node_kind(o.parent, ov, kind))
-                    return make_error_code(errc::not_found);
                 if (kind != detail::node::kind::text)
                     return make_error_code(errc::invalid_argument);
                 if (o.data.tag != detail::payload_tag::string)
@@ -901,27 +915,25 @@ struct doc::impl {
                     return make_error_code(errc::invalid_argument);
                 const std::uint64_t base = o.id.lamport - n;
                 if (o.after != detail::k_root_id &&
-                    !element_exists(o.parent, o.after, ov))
+                    !element_exists(node, o.parent, o.after, ov))
                     return make_error_code(errc::not_found);
                 // Overlapping lamport reservation (two ops claiming
                 // the same character ids) is malformed: legitimate
                 // duplicates are filtered by the log before apply.
                 for (std::size_t i = 0; i < n; ++i) {
-                    if (element_exists(o.parent, {base + 1 + i, o.id.actor}, ov))
+                    if (element_exists(node, o.parent,
+                                       {base + 1 + i, o.id.actor}, ov))
                         return make_error_code(errc::invalid_argument);
                 }
                 return std::error_code{};
             }
             case detail::op_kind::text_delete: {
-                detail::node::kind kind;
-                if (!node_kind(o.parent, ov, kind))
-                    return make_error_code(errc::not_found);
                 if (kind != detail::node::kind::text)
                     return make_error_code(errc::invalid_argument);
                 if (o.targets == nullptr || o.targets->empty())
                     return make_error_code(errc::invalid_argument);
                 for (const detail::op_id& id : *o.targets) {
-                    if (!element_exists(o.parent, id, ov))
+                    if (!element_exists(node, o.parent, id, ov))
                         return make_error_code(errc::not_found);
                 }
                 return std::error_code{};
@@ -969,10 +981,16 @@ struct doc::impl {
     // the caller resolved the op's target through the visible tree
     // (local mutations); see record_patch.
     std::error_code apply_op(const detail::op& o, bool known_visible = false) {
-        if (const std::error_code ec = validate_op(o, nullptr); ec) return ec;
+        // validate_op resolves the acted node once; the cases below
+        // reuse it instead of looking it up again (with ov ==
+        // nullptr a successful validation always returns a real
+        // node, never an overlay-only one).
+        detail::node* resolved = nullptr;
+        if (const std::error_code ec = validate_op(o, nullptr, &resolved); ec)
+            return ec;
         switch (o.kind) {
             case detail::op_kind::map_put: {
-                detail::node* parent = find_node(o.parent);
+                detail::node* parent = resolved;
                 // The node exists in the document's history even when this
                 // put loses the LWW race for the visible entry: later ops
                 // may reference it (e.g. inserts into a list this put
@@ -1020,7 +1038,7 @@ struct doc::impl {
                 return std::error_code{};
             }
             case detail::op_kind::map_remove: {
-                detail::node* parent = find_node(o.parent);
+                detail::node* parent = resolved;
                 detail::node::map_entry& entry = parent->entries[o.key];
                 if (entry.last_op < o.id) {
                     // A remove only changes the visible tree when the
@@ -1036,7 +1054,7 @@ struct doc::impl {
                 return std::error_code{};
             }
             case detail::op_kind::list_insert: {
-                detail::node* parent = find_node(o.parent);
+                detail::node* parent = resolved;
                 if (parent->elements.find(o.id) != nullptr)
                     return std::error_code{};
                 detail::node::list_element el;
@@ -1074,7 +1092,7 @@ struct doc::impl {
                 return std::error_code{};
             }
             case detail::op_kind::list_remove: {
-                detail::node* parent = find_node(o.parent);
+                detail::node* parent = resolved;
                 auto* found = parent->elements.find(o.target);
                 detail::node::list_element* el = *found;
                 if (!el->tombstoned) {
@@ -1085,7 +1103,7 @@ struct doc::impl {
                 return std::error_code{};
             }
             case detail::op_kind::counter_inc: {
-                detail::node* node = find_node(o.target);
+                detail::node* node = resolved;
                 auto& slot = node->slots[o.id.actor];
                 if (o.id.lamport > slot.first) {
                     // The visible change is the change in the clamped
@@ -1109,7 +1127,7 @@ struct doc::impl {
                 return std::error_code{};
             }
             case detail::op_kind::text_insert: {
-                detail::node* parent = find_node(o.parent);
+                detail::node* parent = resolved;
                 const std::string& run =
                     std::get<std::string>(o.data.scalar);
                 const std::size_t n = detail::utf8_count(run);
@@ -1212,7 +1230,7 @@ struct doc::impl {
                 return std::error_code{};
             }
             case detail::op_kind::text_delete: {
-                detail::node* parent = find_node(o.parent);
+                detail::node* parent = resolved;
                 // Atomicity: validate_op already checked every
                 // target exists before anything is tombstoned, so
                 // a retry after a partial arrival applies cleanly
@@ -1331,7 +1349,7 @@ struct doc::impl {
         // (lamport order within one actor = staging order).
         std::vector<std::size_t> idxs;
         for (std::size_t i = 0; i < pending_.size(); ++i)
-            if (pending_[i].group == gid) idxs.push_back(i);
+            if (detail::group_id(pending_[i]) == gid) idxs.push_back(i);
         if (idxs.size() != size) return false;  // not complete (defensive)
         std::sort(idxs.begin(), idxs.end(), [&](std::size_t a, std::size_t b) {
             return pending_[a].id < pending_[b].id;
@@ -1409,7 +1427,7 @@ struct doc::impl {
             // Non-group pending ops, as before — grouped ops are
             // owned by their group and never applied alone.
             for (auto it = pending_.begin(); it != pending_.end();) {
-                if (it->group != detail::k_root_id) {
+                if (it->group_lamport != 0) {
                     ++it;
                     continue;
                 }
@@ -1630,14 +1648,14 @@ struct doc::impl {
             if (id != detail::k_root_id) created.push_back(id);
         }
         if (created.size() < 2) return std::error_code{};
-        const detail::op_id group = created[0];
+        const std::uint64_t group_lamport = created[0].lamport;
         const std::uint32_t size =
             static_cast<std::uint32_t>(created.size());
         for (const detail::op_id& id : created) {
             const auto found = log_.find(id);
             if (found == log_.end())
                 return make_error_code(errc::internal_error);
-            found->second.group = group;
+            found->second.group_lamport = group_lamport;
             found->second.group_size = size;
         }
         return std::error_code{};
@@ -1864,7 +1882,7 @@ std::error_code doc::load(const std::uint8_t* data, std::size_t size) {
             if (o.id.lamport > impl_->clock) impl_->clock = o.id.lamport;
             if (impl_->log_.find(o.id) != impl_->log_.end()) continue;
             if (impl_->pending_ids_.find(o.id) != impl_->pending_ids_.end()) continue;
-            if (o.group != detail::k_root_id) {
+            if (o.group_lamport != 0) {
                 // Grouped op: never apply alone. Buffer it and let
                 // retry_pending() apply the group once every member
                 // is held, so a peer that has only part of a group
@@ -1872,7 +1890,7 @@ std::error_code doc::load(const std::uint8_t* data, std::size_t size) {
                 // disagrees with the size already held for the group
                 // is malformed: drop it (the group it claims can
                 // never complete).
-                const detail::op_id gid = o.group;
+                const detail::op_id gid = detail::group_id(o);
                 auto git = impl_->groups_.find(gid);
                 if (git != impl_->groups_.end() &&
                     git->second.size != o.group_size)

@@ -712,8 +712,8 @@ void do_random_tx(crdt::doc& d, std::mt19937_64& rng) {
                 const crdt::path& target =
                     s.strings[pick(rng, s.strings.size())];
                 const std::string cur = string_at(d, target);
-                const std::size_t count = crdt_test::utf8_count(cur);
-                ec = tx.insert_text(target, pick(rng, count + 1),
+                const std::size_t nchars = crdt_test::utf8_count(cur);
+                ec = tx.insert_text(target, pick(rng, nchars + 1),
                                     random_text_run(rng));
                 break;
             }
@@ -727,10 +727,10 @@ void do_random_tx(crdt::doc& d, std::mt19937_64& rng) {
                 const crdt::path& target =
                     s.strings[pick(rng, s.strings.size())];
                 const std::string cur = string_at(d, target);
-                const std::size_t count = crdt_test::utf8_count(cur);
-                const std::size_t at = pick(rng, count + 1);
+                const std::size_t nchars = crdt_test::utf8_count(cur);
+                const std::size_t at = pick(rng, nchars + 1);
                 ec = tx.delete_text(target, at,
-                                    pick(rng, count - at + 1));
+                                    pick(rng, nchars - at + 1));
                 break;
             }
         }

@@ -179,3 +179,40 @@ gives MapPutNew +6% and CodecDecode +1% — both inside the noise
 band. See `docs/performance.md` for the full investigation,
 including the two regressions found and fixed in this release
 (the quadratic range delete and the 40 → 56 byte patch record).
+
+## v0.6.0 (medians of 3 full runs, same machine and flags)
+
+| Benchmark | Median | Throughput | vs v0.5.0 |
+|---|---|---|---:|
+| MapPutNew | 6,135 µs | 3.26M ops/s | +3% |
+| MapPutSame | 3,414 µs | 5.86M ops/s | -4% |
+| ListAppend | 152 µs | 3.29M ops/s | -4% |
+| ListInsertHead | 253 µs | 1.98M ops/s | -5% |
+| ListInsertMiddle | 2,838 µs | 176k ops/s | +2% |
+| ListRemoveHead | 853 µs | 586k ops/s | +1% |
+| CounterInc | 3,613 µs | 5.54M ops/s | -6% |
+| CodecDecode | 8,502 µs | 11.76M ops/s | +2% |
+| Save | 3,756 µs | 26.62M ops/s | -6% |
+| LoadFresh | 47,943 µs | 2.09M ops/s | +7% |
+| LoadDuplicate | 25,346 µs | 3.95M ops/s | -7% |
+| IncrementalSave | 3,161 µs | 3.16M ops/s | +8% |
+| IncrementalLoad | 4,789 µs | 2.09M ops/s | +10% |
+| Dump | 82 µs | — | -5% |
+| TextInsertRun | 1,503 µs | 67k ops/s (150 ns/char) | -3% |
+| ListInsertCharPerChar | 3,541 µs | 2.82M ops/s (354 ns/char) | -4% |
+| TextInsertLongPaste | 1,151 µs | 8.7k chars/ms (115 ns/char) | -2% |
+| TextDelete | 5,439 µs | 18k ops/s (54 µs/op) | -1% |
+| SingleOps100 | 26 µs | 3.85M ops/s (260 ns/op) | new |
+| Transaction100 | 66 µs | 1.53M ops/s (655 ns/op) | new |
+
+Every non-transactional benchmark is inside the ±10% noise
+band. Two rows looked worse in an earlier full-suite run
+(CounterInc -26%, IncrementalSave -32%) and both turned out to
+be transient VM noise — focused re-measurement puts them at
+-4% to -6% with overlapping distributions. See
+`docs/performance.md` for the full investigation, including the
+two regressions found and fixed in this release (the op growing
+176 → 192 bytes, which cost MapPutSame and CounterInc ~25%
+until the group id was shrunk to a Lamport, and the triple node
+lookup per op, which cost ListInsertCharPerChar 11% until the
+node was resolved once).

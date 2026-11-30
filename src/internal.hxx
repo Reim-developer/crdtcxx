@@ -165,20 +165,28 @@ enum class op_kind : std::uint8_t {
 struct op {
     op_id id;
     op_kind kind = op_kind::map_put;
-    // Group identity, for transactions (v0.6.0): the id of the first
-    // member op of the group this op belongs to, and the group's size.
-    // Both are {0,0} / 0 for a plain (ungrouped) op. The group id is
-    // the first member's op id, so it needs no new id space and every
-    // replica can derive it from the first member. Member lamports
-    // increase strictly (each member's lamport is above the previous
-    // member's — a text_insert member reserves one lamport per
-    // character, so the gap can be wider than 1), so member order is
-    // lamport order and the member index needs no storage: it is
-    // neither stored nor validated. group_size sits right after
-    // `kind` so it reuses the padding the kind byte already leaves;
-    // the group id is the 16 bytes the size grows by.
+    // Group identity, for transactions (v0.6.0): the Lamport of the
+    // first member op of the group this op belongs to, and the
+    // group's size. Both are 0 for a plain (ungrouped) op. Only the
+    // Lamport is stored: a group is created by one actor's
+    // transaction, so every member shares the actor, and the group
+    // id is (group_lamport, the op's own actor) — derivable by every
+    // replica from the first member, and the same as the wire
+    // identity (the wire carries only the group Lamport). Member
+    // lamports increase strictly (each member's lamport is above the
+    // previous member's — a text_insert member reserves one lamport
+    // per character, so the gap can be wider than 1), so member
+    // order is lamport order and the member index needs no storage:
+    // it is neither stored nor validated. group_size sits right
+    // after `kind` so it reuses the padding the kind byte already
+    // leaves; the group Lamport is the 8 bytes the size grows by.
+    // (A full group op_id would cost 16 bytes and push the op to
+    // 192 bytes, which measurably slows the mutation hot paths —
+    // MapPutSame and CounterInc both lose ~25%, a malloc size-class
+    // effect on the op-log tree nodes; at 184 bytes they are
+    // identical to the 176-byte op.)
     std::uint32_t group_size = 0;
-    op_id group{};
+    std::uint64_t group_lamport = 0;
     op_id parent{};  // map_put/map_remove/list_insert/list_remove
     std::string key;  // map_put/map_remove
     op_id after{};    // list_insert/text_insert: element to insert after
@@ -194,6 +202,10 @@ struct op {
     // copied (see doc::load), so move-only storage is fine.
     std::unique_ptr<std::vector<op_id>> targets;
 };
+
+// The group id of a grouped op: (group_lamport, the op's own actor).
+// Only meaningful when group_lamport != 0.
+inline op_id group_id(const op& o) { return op_id{o.group_lamport, o.id.actor}; }
 
 // One container/counter/text node in the tree. Nodes live in the
 // doc's node table for the doc's lifetime, even after they leave the
