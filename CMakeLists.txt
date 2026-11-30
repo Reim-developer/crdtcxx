@@ -47,6 +47,10 @@ if(CRDTCXX_BUILD_TESTS)
         tests/test_patches.cxx
     )
     target_link_libraries(crdtcxx_tests PRIVATE crdtcxx GTest::gtest_main)
+    # test_patches.cxx / test_text.cxx share the test-only UTF-8
+    # helpers in tests/utf8.hxx (independent of the library's own).
+    target_include_directories(crdtcxx_tests PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/tests)
     if(MSVC)
         target_compile_options(crdtcxx_tests PRIVATE /W4 /WX)
     else()

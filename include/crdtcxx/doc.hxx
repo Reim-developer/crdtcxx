@@ -9,6 +9,7 @@
 #include <map>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace crdt {
@@ -53,16 +54,20 @@ enum class patch_kind {
     make_map,      // a map appeared; new_value is an empty map
     make_list,     // a list appeared; new_value is an empty list
     make_counter,  // a counter appeared; new_value is counter(0)
+    make_text,     // a text node appeared; new_value is an empty string
     insert,        // a scalar was inserted into a list; new_value is it
     remove,        // a map key or list element disappeared
-    counter_inc    // a counter changed; delta is the signed change
+    counter_inc,   // a counter changed; delta is the signed change
+    text_insert,   // text was inserted; new_value is the inserted run
+    text_delete    // text was deleted; length is the code points removed
 };
 
 struct patch {
     patch_kind kind = patch_kind::put;
     path target;  // full path from the root to the changed node
-    value new_value;  // put/insert/make_*: the new value (unused for remove)
+    value new_value;  // put/insert/make_*/text_insert: the new value
     std::int64_t delta = 0;  // counter_inc only: signed change in value
+    std::size_t length = 0;  // text_delete only: code points removed
     bool operator==(const patch&) const = default;
 };
 
@@ -123,6 +128,26 @@ public:
     std::error_code remove(const path& target);
     // Add `delta` to the counter at `target` (may be negative).
     std::error_code increment(const path& target, std::int64_t delta);
+
+    // -- text: a node kind with character-level merging --
+    // A text node reads back as a plain string via get()/dump(); it
+    // is not a value kind. Indices and lengths are Unicode scalar
+    // values (code points) over UTF-8 storage, never byte indices,
+    // so an index can never land inside a multi-byte sequence.
+    // insert_text inserts the whole run as ONE op (concurrent
+    // inserts at different positions both survive); delete_text
+    // deletes a range as ONE op (it tombstones only the characters
+    // that existed when it was created — a concurrent insert inside
+    // the range survives). Invalid UTF-8 is invalid_argument. An
+    // empty insert, or a delete of length 0, succeeds and creates
+    // no op. An index past the end is invalid_argument; a delete
+    // length running past the end is clamped to the end.
+    std::error_code make_text(const path& parent, const std::string& key);
+    std::error_code make_text_at(const path& parent, std::size_t index);
+    std::error_code insert_text(const path& target, std::size_t index,
+                                std::string_view text);
+    std::error_code delete_text(const path& target, std::size_t index,
+                                std::size_t length);
 
     // -- reads --
     // Snapshot of the visible subtree at `target` (empty path = root).

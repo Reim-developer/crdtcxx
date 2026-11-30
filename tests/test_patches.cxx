@@ -4,6 +4,7 @@
 // exactly, over random op sequences, out-of-order delivery, and
 // duplicates.
 #include "crdtcxx/crdtcxx.hxx"
+#include "utf8.hxx"
 
 #include <gtest/gtest.h>
 
@@ -68,7 +69,8 @@ bool apply_patch(crdt::value& root, const crdt::patch& p) {
         case kind::put:
         case kind::make_map:
         case kind::make_list:
-        case kind::make_counter: {
+        case kind::make_counter:
+        case kind::make_text: {
             if (last.is_index) {
                 // A container created inside a list: a NEW element
                 // appears at this index (same as insert, but the
@@ -107,6 +109,30 @@ bool apply_patch(crdt::value& root, const crdt::patch& p) {
                 auto& m = std::get<crdt::value::map>(parent->data);
                 if (m.erase(last.key) == 0) return false;
             }
+            return true;
+        }
+        case kind::text_insert: {
+            // The parent is the text node itself, read as a plain
+            // string; the run goes in at the code-point index.
+            if (last.is_index == false ||
+                parent->type() != crdt::value::kind::string)
+                return false;
+            auto& s = std::get<std::string>(parent->data);
+            if (last.index > crdt_test::utf8_count(s)) return false;
+            if (p.new_value.type() != crdt::value::kind::string)
+                return false;
+            crdt_test::utf8_insert(
+                s, last.index,
+                std::get<std::string>(p.new_value.data));
+            return true;
+        }
+        case kind::text_delete: {
+            if (last.is_index == false ||
+                parent->type() != crdt::value::kind::string)
+                return false;
+            auto& s = std::get<std::string>(parent->data);
+            if (last.index > crdt_test::utf8_count(s)) return false;
+            crdt_test::utf8_erase(s, last.index, p.length);
             return true;
         }
         case kind::counter_inc:

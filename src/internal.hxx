@@ -7,6 +7,7 @@
 #include <limits>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <system_error>
 #include <variant>
 #include <vector>
@@ -57,6 +58,81 @@ struct u64_hash {
 // it is never a real op id (local ops start at lamport 1).
 inline const op_id k_root_id{0, 0};
 
+// UTF-8 helpers (strict). Text indices and lengths in the public API
+// are Unicode scalar values (code points) over UTF-8 storage, never
+// byte indices — so a multi-byte sequence can never be split.
+// utf8_valid rejects overlong encodings, surrogates, values above
+// U+10FFFF, truncated sequences, and stray continuation bytes.
+// utf8_count / utf8_byte_offset / utf8_cp_len take VALID input only
+// (callers validate first); on invalid input their results are
+// unspecified but they never read out of bounds.
+inline bool utf8_valid(std::string_view s) noexcept {
+    std::size_t i = 0;
+    while (i < s.size()) {
+        const unsigned char c = static_cast<unsigned char>(s[i]);
+        if (c < 0x80) {
+            ++i;
+            continue;
+        }
+        std::uint32_t cp = 0;
+        std::size_t len = 0;
+        if ((c & 0xE0) == 0xC0) {
+            cp = c & 0x1F;
+            len = 2;
+            if (cp < 2) return false;  // C0/C1 are overlong
+        } else if ((c & 0xF0) == 0xE0) {
+            cp = c & 0x0F;
+            len = 3;
+        } else if ((c & 0xF8) == 0xF0) {
+            cp = c & 0x07;
+            len = 4;
+            if (cp > 4) return false;  // F5..F7 exceed U+10FFFF
+        } else {
+            return false;
+        }
+        if (i + len > s.size()) return false;
+        for (std::size_t j = 1; j < len; ++j) {
+            const unsigned char cc = static_cast<unsigned char>(s[i + j]);
+            if ((cc & 0xC0) != 0x80) return false;
+            cp = (cp << 6) | (cc & 0x3F);
+        }
+        if (len == 3) {
+            if (cp < 0x800) return false;  // overlong
+            if (cp >= 0xD800 && cp <= 0xDFFF) return false;  // surrogate
+        } else if (len == 4) {
+            if (cp < 0x10000 || cp > 0x10FFFF) return false;
+        }
+        i += len;
+    }
+    return true;
+}
+
+inline std::size_t utf8_count(std::string_view s) noexcept {
+    std::size_t n = 0;
+    for (char ch : s) {
+        if ((static_cast<unsigned char>(ch) & 0xC0) != 0x80) ++n;
+    }
+    return n;
+}
+
+inline std::size_t utf8_cp_len(unsigned char lead) noexcept {
+    if (lead < 0x80) return 1;
+    if ((lead & 0xE0) == 0xC0) return 2;
+    if ((lead & 0xF0) == 0xE0) return 3;
+    return 4;
+}
+
+inline std::size_t utf8_byte_offset(std::string_view s,
+                                    std::size_t cp_index) noexcept {
+    std::size_t byte = 0;
+    std::size_t cp = 0;
+    while (byte < s.size() && cp < cp_index) {
+        byte += utf8_cp_len(static_cast<unsigned char>(s[byte]));
+        ++cp;
+    }
+    return byte;
+}
+
 // The value a put/insert op carries. Containers and counters carry no
 // payload beyond their kind; the op id itself becomes the new node's id.
 enum class payload_tag : std::uint8_t {
@@ -67,7 +143,8 @@ enum class payload_tag : std::uint8_t {
     string,
     map,
     list,
-    counter
+    counter,
+    text
 };
 
 struct payload {
@@ -80,7 +157,9 @@ enum class op_kind : std::uint8_t {
     map_remove,
     list_insert,
     list_remove,
-    counter_inc
+    counter_inc,
+    text_insert,
+    text_delete
 };
 
 struct op {
@@ -88,18 +167,32 @@ struct op {
     op_kind kind = op_kind::map_put;
     op_id parent{};  // map_put/map_remove/list_insert/list_remove
     std::string key;  // map_put/map_remove
-    op_id after{};    // list_insert: element to insert after (k_root_id = head)
+    op_id after{};    // list_insert/text_insert: element to insert after
+                      // (k_root_id = head)
     op_id target{};   // list_remove: element id; counter_inc: counter id
-    payload data;     // map_put/list_insert value
+    payload data;     // map_put/list_insert value; text_insert run
     std::int64_t delta = 0;  // counter_inc
     std::int64_t total = 0;  // counter_inc: creator's running total
+    // text_delete only: the character element ids to tombstone, in
+    // the deleter's visible order. A pointer (null for every other
+    // op) so the other op kinds pay 8 bytes, not a 24-byte vector:
+    // the op log is the memory hot spot. The op is moved, never
+    // copied (see doc::load), so move-only storage is fine.
+    std::unique_ptr<std::vector<op_id>> targets;
 };
 
-// One container/counter node in the tree. Nodes live in the doc's node
-// table for the doc's lifetime, even after they leave the visible tree
-// (a replaced subtree's ops must still apply somewhere deterministic).
+// One container/counter/text node in the tree. Nodes live in the
+// doc's node table for the doc's lifetime, even after they leave the
+// visible tree (a replaced subtree's ops must still apply somewhere
+// deterministic).
 struct node {
-    enum class kind { map, list, counter } type = kind::map;
+    // A text node IS a list node at the storage level: its elements
+    // are the characters (one code point each, as a 1-char string
+    // scalar), ordered by the same RGA, tombstoned the same way.
+    // The kind tag is what makes insert_text/delete_text legal on
+    // it (and put/insert illegal), and what makes snapshot() render
+    // it as one plain string instead of a JSON list.
+    enum class kind { map, list, counter, text } type = kind::map;
     op_id id{};
 
     // Where this node sits in the tree, for visible-path resolution

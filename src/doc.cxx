@@ -74,6 +74,7 @@ value value_from_payload(const detail::payload& p) {
         case detail::payload_tag::counter: return value::counter(0);
         case detail::payload_tag::map: return value{value::map{}};
         case detail::payload_tag::list: return value{value::list{}};
+        case detail::payload_tag::text: return value{std::string{}};
     }
     return value{};
 }
@@ -97,6 +98,7 @@ patch_kind put_kind(detail::payload_tag tag) {
         case detail::payload_tag::map: return patch_kind::make_map;
         case detail::payload_tag::list: return patch_kind::make_list;
         case detail::payload_tag::counter: return patch_kind::make_counter;
+        case detail::payload_tag::text: return patch_kind::make_text;
         default: return patch_kind::put;
     }
 }
@@ -106,6 +108,7 @@ patch_kind insert_kind(detail::payload_tag tag) {
         case detail::payload_tag::map: return patch_kind::make_map;
         case detail::payload_tag::list: return patch_kind::make_list;
         case detail::payload_tag::counter: return patch_kind::make_counter;
+        case detail::payload_tag::text: return patch_kind::make_text;
         default: return patch_kind::insert;
     }
 }
@@ -275,11 +278,22 @@ struct doc::impl {
     //   - list_index: list_insert/list_remove only — the element's
     //     visible index at apply time. Indices shift as the list
     //     changes, so they must be captured now.
+    //   - count: text_delete only — the number of characters this
+    //     record's run actually tombstoned. A delete's targets may
+    //     already be dead (a concurrent delete got there first), so
+    //     the count is not derivable from the op at drain time; it
+    //     has to be captured here, per run (see apply_op).
+    //   - text_begin/text_count: text_insert only — this run's
+    //     slice of the op's run string, as a character offset and
+    //     length. A concurrent insert splits one op's run into
+    //     several patches, and each patch's new_value is only its
+    //     own slice; the slice is recovered at drain time from the
+    //     op's string (see take_patches).
     //   - idx_begin/idx_count: the slice of patch_indices_ holding
     //     the apply-time visible indices of the list-held ancestors
     //     of the changed node, bottom-up. Map-held ancestors need
     //     no entry: their keys come from the op log at drain time.
-    // The record is 40 bytes and trivially copyable. Records live
+    // The record is 56 bytes and trivially copyable. Records live
     // in fixed-size blocks (see patch_blocks_): a record is written
     // once and never moved. A plain vector would reallocate by
     // doubling and move-construct every record on each growth —
@@ -290,8 +304,11 @@ struct doc::impl {
         detail::op_id op;
         std::int64_t delta = 0;
         std::uint64_t list_index = 0;
+        std::uint64_t count = 0;
         std::uint32_t idx_begin = 0;
         std::uint32_t idx_count = 0;
+        std::uint32_t text_begin = 0;
+        std::uint32_t text_count = 0;
     };
     static_assert(std::is_trivially_copyable_v<patch_record>,
                   "patch_record must stay trivially copyable: the "
@@ -339,9 +356,22 @@ struct doc::impl {
     // their target may sit in an orphaned subtree, so the walk
     // verifies every link against the holder's current state and
     // records nothing when the effect is not visible.
+    //
+    // `count` is the text_delete run length (0 for every other
+    // op): the number of characters this record's run actually
+    // tombstoned. One delete op produces one record per contiguous
+    // run (see apply_op), because a concurrent insert inside the
+    // deleted range splits it — a single (index, length) cannot
+    // describe a split range. `text_begin`/`text_count` are the
+    // text_insert run's slice of the op's run string (character
+    // offset and length, 0 otherwise): one insert op also produces
+    // one record per run, and each record's patch carries only its
+    // own slice as new_value.
     void record_patch(detail::node* base, const detail::op& o,
                       std::int64_t delta, std::uint64_t list_index,
-                      bool known_visible) {
+                      bool known_visible, std::uint64_t count = 0,
+                      std::uint32_t text_begin = 0,
+                      std::uint32_t text_count = 0) {
         const std::uint32_t begin =
             static_cast<std::uint32_t>(patch_indices_.size());
         bool visible = true;
@@ -370,7 +400,7 @@ struct doc::impl {
                         visible_index(holder, el->parent, el->id));
                 }
             } else {
-                visible = false;  // a counter cannot hold a node
+                visible = false;  // a counter or text node holds no node
             }
             if (visible) cur = holder;
         }
@@ -378,9 +408,10 @@ struct doc::impl {
             patch_indices_.resize(begin);  // drop the partial indices
             return;
         }
-        const std::uint32_t count = static_cast<std::uint32_t>(
+        const std::uint32_t count32 = static_cast<std::uint32_t>(
             patch_indices_.size() - begin);
-        patch_push(patch_record{o.id, delta, list_index, begin, count});
+        patch_push(patch_record{o.id, delta, list_index, count, begin,
+                                count32, text_begin, text_count});
     }
 
     impl() {
@@ -507,6 +538,35 @@ struct doc::impl {
         return index;
     }
 
+    // Link a freshly created element into the RGA order at a
+    // PRECOMPUTED visible index: sorted children of its parent, an
+    // insert into the cached visible sequence, and a version bump
+    // (which invalidates the lazy subtree-count caches). The caller
+    // guarantees `index` is the element's visible index in the
+    // current sequence. text_insert uses this directly: it inserts
+    // a run of characters one by one, each right after the previous
+    // one, so recomputing the index per character would walk the
+    // ancestor chain N times for one op (O(N^2) on a long paste).
+    void link_element(detail::node* list, detail::node::list_element* el,
+                      std::size_t index) {
+        std::vector<detail::node::list_element*>* siblings =
+            el->parent == nullptr ? &list->root_children : &el->parent->children;
+        std::size_t lo = 0, hi = siblings->size();
+        while (lo < hi) {  // binary search, siblings sorted id-desc
+            const std::size_t mid = (lo + hi) / 2;
+            if (el->id < (*siblings)[mid]->id) {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        siblings->insert(siblings->begin() + static_cast<std::ptrdiff_t>(lo), el);
+        list->visible_.insert(list->visible_.begin() +
+                                  static_cast<std::ptrdiff_t>(index),
+                              el);
+        ++list->version;
+    }
+
     // Link a freshly created element into the RGA order: sorted
     // children of its parent, an insert into the cached visible
     // sequence, and a version bump (which invalidates the lazy
@@ -526,22 +586,7 @@ struct doc::impl {
         } else {
             index = visible_index(list, el->parent, el->id);
         }
-        std::vector<detail::node::list_element*>* siblings =
-            el->parent == nullptr ? &list->root_children : &el->parent->children;
-        std::size_t lo = 0, hi = siblings->size();
-        while (lo < hi) {  // binary search, siblings sorted id-desc
-            const std::size_t mid = (lo + hi) / 2;
-            if (el->id < (*siblings)[mid]->id) {
-                lo = mid + 1;
-            } else {
-                hi = mid;
-            }
-        }
-        siblings->insert(siblings->begin() + static_cast<std::ptrdiff_t>(lo), el);
-        list->visible_.insert(list->visible_.begin() +
-                                  static_cast<std::ptrdiff_t>(index),
-                              el);
-        ++list->version;
+        link_element(list, el, index);
         return index;
     }
 
@@ -639,8 +684,30 @@ struct doc::impl {
             }
             case detail::node::kind::counter:
                 return value::counter(n->counter_value());
+            case detail::node::kind::text: {
+                // A text node reads back as one plain string: the
+                // live characters concatenated, in RGA order. It is
+                // NOT a value kind — get()/dump() see a string.
+                std::string out;
+                for (detail::node::list_element* el : n->visible_) {
+                    out += std::get<std::string>(el->scalar.scalar);
+                }
+                return value{std::move(out)};
+            }
         }
         return value{};
+    }
+
+    // Resolve a path to a text node. Empty path = root (a map, so
+    // never text). resolve_node does the walk; this only adds the
+    // kind check, so the two stay consistent about what resolves.
+    std::error_code resolve_text(const path& p, detail::node*& out) {
+        detail::node* node = nullptr;
+        if (const std::error_code ec = resolve_node(p, node); ec) return ec;
+        if (node->type != detail::node::kind::text)
+            return make_error_code(errc::type_mismatch);
+        out = node;
+        return std::error_code{};
     }
 
     // Apply one op. ok = applied; not_found = a dependency is missing
@@ -670,6 +737,8 @@ struct doc::impl {
                     child = create_node(o.id, detail::node::kind::list);
                 } else if (o.data.tag == detail::payload_tag::counter) {
                     child = create_node(o.id, detail::node::kind::counter);
+                } else if (o.data.tag == detail::payload_tag::text) {
+                    child = create_node(o.id, detail::node::kind::text);
                 }
                 if (child != nullptr) {
                     // Where this node would be visible. The links go
@@ -739,6 +808,8 @@ struct doc::impl {
                     el.child = create_node(o.id, detail::node::kind::list);
                 } else if (o.data.tag == detail::payload_tag::counter) {
                     el.child = create_node(o.id, detail::node::kind::counter);
+                } else if (o.data.tag == detail::payload_tag::text) {
+                    el.child = create_node(o.id, detail::node::kind::text);
                 }
                 // Move-constructed into the arena (the move is
                 // noexcept: payload string moves and vector moves
@@ -798,6 +869,187 @@ struct doc::impl {
                     const std::int64_t after = node->counter_value();
                     const std::int64_t d = clamped_diff(after, before);
                     if (d != 0) record_patch(node, o, d, 0, known_visible);
+                }
+                return std::error_code{};
+            }
+            case detail::op_kind::text_insert: {
+                detail::node* parent = find_node(o.parent);
+                if (parent == nullptr) return make_error_code(errc::not_found);
+                if (parent->type != detail::node::kind::text)
+                    return make_error_code(errc::invalid_argument);
+                if (o.data.tag != detail::payload_tag::string)
+                    return make_error_code(errc::invalid_argument);
+                const std::string& run =
+                    std::get<std::string>(o.data.scalar);
+                if (!detail::utf8_valid(run))
+                    return make_error_code(errc::invalid_argument);
+                const std::size_t n = detail::utf8_count(run);
+                if (n == 0) return std::error_code{};
+                // The run's characters own the lamports (base,
+                // base+n], and the op's own id is the last
+                // character's. The reservation is what makes the
+                // character ids derivable on every replica without
+                // sending them: character i has id (base + 1 + i,
+                // actor). An op whose lamport cannot cover its run
+                // is malformed (hand-crafted bytes).
+                if (o.id.lamport < n)
+                    return make_error_code(errc::invalid_argument);
+                const std::uint64_t base = o.id.lamport - n;
+                if (o.after != detail::k_root_id &&
+                    parent->elements.find(o.after) == nullptr)
+                    return make_error_code(errc::not_found);
+                // Overlapping lamport reservation (two ops claiming
+                // the same character ids) is malformed: legitimate
+                // duplicates are filtered by the log before apply,
+                // and a retry never re-applies a half-applied op
+                // (the checks above run before anything is created).
+                for (std::size_t i = 0; i < n; ++i) {
+                    if (parent->elements.find(
+                            {base + 1 + i, o.id.actor}) != nullptr)
+                        return make_error_code(errc::invalid_argument);
+                }
+                // Link the characters one by one, each right after
+                // the previous one. The first character's index is
+                // computed once (add_visible); the rest follow at
+                // +1 each — recomputing per character would walk
+                // the ancestor chain N times for one op.
+                detail::node::list_element* after_el =
+                    o.after == detail::k_root_id
+                        ? nullptr
+                        : *parent->elements.find(o.after);
+                std::size_t first_index = 0;
+                std::size_t pos = 0;  // byte offset of the next char
+                detail::node::list_element* prev = after_el;
+                for (std::size_t i = 0; i < n; ++i) {
+                    const std::size_t len = detail::utf8_cp_len(
+                        static_cast<unsigned char>(run[pos]));
+                    detail::node::list_element el;
+                    el.id = {base + 1 + i, o.id.actor};
+                    el.after = prev == nullptr ? detail::k_root_id
+                                               : prev->id;
+                    el.scalar.tag = detail::payload_tag::string;
+                    el.scalar.scalar = run.substr(pos, len);
+                    auto* stored = new (arena_.allocate(
+                        sizeof(detail::node::list_element),
+                        alignof(detail::node::list_element)))
+                        detail::node::list_element(std::move(el));
+                    parent->elements.insert(stored->id, stored);
+                    stored->parent = prev;
+                    if (i == 0) {
+                        first_index = add_visible(parent, stored);
+                    } else {
+                        link_element(parent, stored, first_index + i);
+                    }
+                    prev = stored;
+                    pos += len;
+                }
+                // Record one patch per contiguous run of this op's
+                // characters in the final visible sequence. A
+                // concurrent insert that was already here interleaves
+                // inside the run (its id sorts between two of our
+                // characters), splitting it; the mirror applies the
+                // run patches in order, so each run's index is its
+                // position in the final sequence — the same argument
+                // as the list patches. In the common case (no
+                // interleaving) this is exactly one patch.
+                std::size_t found = 0;
+                std::size_t scan = first_index;
+                bool in_run = false;
+                std::size_t run_start = 0;
+                std::size_t run_first = 0;  // first char's offset in the run
+                std::size_t run_len = 0;
+                const auto flush_run = [&](std::size_t start,
+                                           std::size_t first_char,
+                                           std::size_t chars) {
+                    record_patch(parent, o, 0,
+                                 static_cast<std::uint64_t>(start),
+                                 known_visible, 0,
+                                 static_cast<std::uint32_t>(first_char),
+                                 static_cast<std::uint32_t>(chars));
+                };
+                while (found < n && scan < parent->visible_.size()) {
+                    detail::node::list_element* el = parent->visible_[scan];
+                    const bool mine =
+                        el->id.actor == o.id.actor &&
+                        el->id.lamport > base &&
+                        el->id.lamport <= o.id.lamport;
+                    if (mine) {
+                        ++found;
+                        if (in_run && scan == run_start + run_len) {
+                            ++run_len;
+                        } else {
+                            if (in_run)
+                                flush_run(run_start, run_first, run_len);
+                            in_run = true;
+                            run_start = scan;
+                            run_first = static_cast<std::size_t>(
+                                el->id.lamport - base - 1);
+                            run_len = 1;
+                        }
+                    } else if (in_run) {
+                        flush_run(run_start, run_first, run_len);
+                        in_run = false;
+                    }
+                    ++scan;
+                }
+                if (in_run) flush_run(run_start, run_first, run_len);
+                return std::error_code{};
+            }
+            case detail::op_kind::text_delete: {
+                detail::node* parent = find_node(o.parent);
+                if (parent == nullptr) return make_error_code(errc::not_found);
+                if (parent->type != detail::node::kind::text)
+                    return make_error_code(errc::invalid_argument);
+                if (o.targets == nullptr || o.targets->empty())
+                    return make_error_code(errc::invalid_argument);
+                // Atomicity: every target must exist before anything
+                // is tombstoned, so a retry after a partial arrival
+                // applies cleanly (a missing dependency returns
+                // not_found with no side effects).
+                for (const detail::op_id& id : *o.targets) {
+                    if (parent->elements.find(id) == nullptr)
+                        return make_error_code(errc::not_found);
+                }
+                // Group the live targets into runs of consecutive
+                // visible indices. A concurrent insert inside the
+                // range splits the runs; already-dead targets
+                // contribute nothing (they are not in the visible
+                // sequence at all). The indices are all computed
+                // BEFORE anything is tombstoned — they must be in
+                // one coordinate system, or the grouping compares
+                // apples to oranges. Each run becomes one patch,
+                // recorded before the run is tombstoned, with its
+                // index adjusted for the runs already gone —
+                // exactly the coordinates the mirror is in when it
+                // applies that patch.
+                std::vector<std::pair<detail::node::list_element*,
+                                      std::size_t>> live;
+                live.reserve(o.targets->size());
+                for (const detail::op_id& id : *o.targets) {
+                    detail::node::list_element* el =
+                        *parent->elements.find(id);
+                    if (el->tombstoned) continue;
+                    live.emplace_back(
+                        el, visible_index(parent, el->parent, el->id));
+                }
+                std::size_t tombstoned = 0;
+                std::size_t i = 0;
+                while (i < live.size()) {
+                    std::size_t j = i + 1;
+                    while (j < live.size() &&
+                           live[j].second == live[j - 1].second + 1)
+                        ++j;
+                    const std::size_t run_start = live[i].second;
+                    const std::size_t run_len = j - i;
+                    record_patch(parent, o, 0,
+                                 static_cast<std::uint64_t>(run_start -
+                                                            tombstoned),
+                                 known_visible,
+                                 static_cast<std::uint64_t>(run_len));
+                    for (std::size_t k = i; k < j; ++k)
+                        remove_visible(parent, live[k].first);
+                    tombstoned += run_len;
+                    i = j;
                 }
                 return std::error_code{};
             }
@@ -958,6 +1210,86 @@ std::error_code doc::make_list_at(const path& parent, std::size_t index) {
     });
 }
 
+std::error_code doc::make_text(const path& parent, const std::string& key) {
+    return guard([&] {
+        if (!impl_) return make_error_code(errc::internal_error);
+        detail::payload data;
+        data.tag = detail::payload_tag::text;
+        return impl_->put_impl(parent, key, data);
+    });
+}
+
+std::error_code doc::make_text_at(const path& parent, std::size_t index) {
+    return guard([&] {
+        if (!impl_) return make_error_code(errc::internal_error);
+        detail::payload data;
+        data.tag = detail::payload_tag::text;
+        return impl_->insert_impl(parent, index, data);
+    });
+}
+
+std::error_code doc::insert_text(const path& target, std::size_t index,
+                                 std::string_view text) {
+    return guard([&] {
+        if (!impl_) return make_error_code(errc::internal_error);
+        if (!detail::utf8_valid(text))
+            return make_error_code(errc::invalid_argument);
+        const std::size_t n = detail::utf8_count(text);
+        if (n == 0) return std::error_code{};  // empty insert: no op
+        detail::node* node = nullptr;
+        if (const std::error_code ec = impl_->resolve_text(target, node); ec)
+            return ec;
+        if (index > node->visible_.size())
+            return make_error_code(errc::invalid_argument);
+        // Lamport reservation: the run's characters own the
+        // lamports (clock, clock+n], and the op's own id is the
+        // last character's. record() advances the clock to the
+        // op's lamport, so no later op can reuse the range.
+        if (impl_->clock >
+            (std::numeric_limits<std::uint64_t>::max)() - n)
+            return make_error_code(errc::invalid_argument);
+        detail::op o;
+        o.kind = detail::op_kind::text_insert;
+        o.id = {impl_->clock + n, impl_->actor_id};
+        o.parent = node->id;
+        o.after = index == 0
+                      ? detail::k_root_id
+                      : node->visible_[index - 1]->id;
+        o.data.tag = detail::payload_tag::string;
+        o.data.scalar = std::string(text);
+        // Local op: the target was resolved through the visible tree.
+        if (const std::error_code ec = impl_->apply_op(o, true); ec) return ec;
+        impl_->record(std::move(o));
+        return std::error_code{};
+    });
+}
+
+std::error_code doc::delete_text(const path& target, std::size_t index,
+                                 std::size_t length) {
+    return guard([&] {
+        if (!impl_) return make_error_code(errc::internal_error);
+        if (length == 0) return std::error_code{};  // empty delete: no op
+        detail::node* node = nullptr;
+        if (const std::error_code ec = impl_->resolve_text(target, node); ec)
+            return ec;
+        if (index > node->visible_.size())
+            return make_error_code(errc::invalid_argument);
+        const std::size_t count =
+            std::min(length, node->visible_.size() - index);
+        auto targets = std::make_unique<std::vector<detail::op_id>>();
+        targets->reserve(count);
+        for (std::size_t i = 0; i < count; ++i)
+            targets->push_back(node->visible_[index + i]->id);
+        detail::op o = impl_->new_op(detail::op_kind::text_delete);
+        o.parent = node->id;
+        o.targets = std::move(targets);
+        // Local op: the target was resolved through the visible tree.
+        if (const std::error_code ec = impl_->apply_op(o, true); ec) return ec;
+        impl_->record(std::move(o));
+        return std::error_code{};
+    });
+}
+
 std::error_code doc::remove(const path& target) {
     return guard([&] {
         if (!impl_) return make_error_code(errc::internal_error);
@@ -1101,8 +1433,14 @@ std::error_code doc::load(const std::uint8_t* data, std::size_t size) {
             } else if (ec == make_error_code(errc::invalid_argument)) {
                 // Malformed op: drop it. It can never apply anywhere.
             } else {
-                impl_->pending_.push_back(o);
-                impl_->pending_ids_.insert(o.id);
+                // The op is moved, never copied (it holds a
+                // unique_ptr for text_delete targets); capture the
+                // id first — a moved-from op id is still a valid
+                // id, but reading it after the move would be
+                // needlessly obscure.
+                const detail::op_id id = o.id;
+                impl_->pending_.push_back(std::move(o));
+                impl_->pending_ids_.insert(id);
             }
         }
         impl_->retry_pending();
@@ -1207,6 +1545,28 @@ std::error_code doc::take_patches(std::vector<patch>& out) {
                 case detail::op_kind::counter_inc:
                     p.kind = patch_kind::counter_inc;
                     p.delta = rec.delta;
+                    break;
+                case detail::op_kind::text_insert: {
+                    // One record per run; new_value is only this
+                    // run's slice of the op's run string (a
+                    // concurrent insert may have split it).
+                    p.kind = patch_kind::text_insert;
+                    p.target.push_back(path_segment::index_of(
+                        static_cast<std::size_t>(rec.list_index)));
+                    const std::string& run =
+                        std::get<std::string>(o.data.scalar);
+                    const std::size_t begin = detail::utf8_byte_offset(
+                        run, rec.text_begin);
+                    const std::size_t end = detail::utf8_byte_offset(
+                        run, rec.text_begin + rec.text_count);
+                    p.new_value = value{run.substr(begin, end - begin)};
+                    break;
+                }
+                case detail::op_kind::text_delete:
+                    p.kind = patch_kind::text_delete;
+                    p.target.push_back(path_segment::index_of(
+                        static_cast<std::size_t>(rec.list_index)));
+                    p.length = static_cast<std::size_t>(rec.count);
                     break;
             }
             tmp.push_back(std::move(p));

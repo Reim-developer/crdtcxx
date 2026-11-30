@@ -22,9 +22,19 @@
 //     list_insert: parent id, after id, value
 //     list_remove: parent id, target id
 //     counter_inc: target id, delta i64, total i64
+//     text_insert: parent id, after id, value (string run)
+//     text_delete: parent id, count u32, count x target id
 //   value: tag u8 (0 null, 1 bool, 2 int, 3 double, 4 string, 5 map,
-//   6 list, 7 counter) + payload (bool u8, int i64, double u64 bits,
-//   string u32 len + bytes; containers/counter carry no payload).
+//   6 list, 7 counter, 8 text) + payload (bool u8, int i64, double
+//   u64 bits, string u32 len + bytes; containers/counter/text carry
+//   no payload).
+//
+// Wire compatibility: the version stays 1. The new kinds are the
+// extension point — a v0.4.0 reader rejects any op whose kind byte
+// it does not know (kind > 4) with a clean bad_data, so a save that
+// contains text ops fails loudly on old readers instead of silently
+// corrupting or dropping. A save with no text ops is byte-identical
+// to what v0.4.0 would have written and loads on old readers.
 
 #include "internal.hxx"
 
@@ -48,12 +58,15 @@ constexpr std::uint8_t k_tag_string = 4;
 constexpr std::uint8_t k_tag_map = 5;
 constexpr std::uint8_t k_tag_list = 6;
 constexpr std::uint8_t k_tag_counter = 7;
+constexpr std::uint8_t k_tag_text = 8;
 
 constexpr std::uint8_t k_op_map_put = 0;
 constexpr std::uint8_t k_op_map_remove = 1;
 constexpr std::uint8_t k_op_list_insert = 2;
 constexpr std::uint8_t k_op_list_remove = 3;
 constexpr std::uint8_t k_op_counter_inc = 4;
+constexpr std::uint8_t k_op_text_insert = 5;
+constexpr std::uint8_t k_op_text_delete = 6;
 
 // Appends to a byte vector. Integers go out little-endian: on a
 // little-endian host that is one memcpy of the native value; on a
@@ -141,8 +154,12 @@ template <>
 void encode_payload_typed<payload_tag::counter>(byte_writer& w, const payload&) {
     w.u8(k_tag_counter);
 }
+template <>
+void encode_payload_typed<payload_tag::text>(byte_writer& w, const payload&) {
+    w.u8(k_tag_text);
+}
 
-// Table order matches payload_tag (null..counter = 0..7).
+// Table order matches payload_tag (null..text = 0..8).
 inline constexpr void (*k_payload_encoders[])(byte_writer&, const payload&) = {
     encode_payload_typed<payload_tag::null>,
     encode_payload_typed<payload_tag::boolean>,
@@ -152,6 +169,7 @@ inline constexpr void (*k_payload_encoders[])(byte_writer&, const payload&) = {
     encode_payload_typed<payload_tag::map>,
     encode_payload_typed<payload_tag::list>,
     encode_payload_typed<payload_tag::counter>,
+    encode_payload_typed<payload_tag::text>,
 };
 
 inline void encode_payload(byte_writer& w, const payload& p) {
@@ -194,14 +212,35 @@ void encode_op_typed<op_kind::counter_inc>(byte_writer& w, const op& o) {
     w.i64(o.delta);
     w.i64(o.total);
 }
+template <>
+void encode_op_typed<op_kind::text_insert>(byte_writer& w, const op& o) {
+    w.u8(k_op_text_insert);
+    w.id(o.parent);
+    w.id(o.after);
+    encode_payload(w, o.data);
+}
+template <>
+void encode_op_typed<op_kind::text_delete>(byte_writer& w, const op& o) {
+    w.u8(k_op_text_delete);
+    w.id(o.parent);
+    const std::uint32_t count =
+        o.targets == nullptr
+            ? 0
+            : static_cast<std::uint32_t>(o.targets->size());
+    w.u32(count);
+    if (o.targets != nullptr)
+        for (const op_id& id : *o.targets) w.id(id);
+}
 
-// Table order matches op_kind (map_put..counter_inc = 0..4).
+// Table order matches op_kind (map_put..text_delete = 0..6).
 inline constexpr void (*k_op_encoders[])(byte_writer&, const op&) = {
     encode_op_typed<op_kind::map_put>,
     encode_op_typed<op_kind::map_remove>,
     encode_op_typed<op_kind::list_insert>,
     encode_op_typed<op_kind::list_remove>,
     encode_op_typed<op_kind::counter_inc>,
+    encode_op_typed<op_kind::text_insert>,
+    encode_op_typed<op_kind::text_delete>,
 };
 
 inline void encode_op(byte_writer& w, const op& o) {
@@ -340,18 +379,24 @@ bool decode_payload_typed<k_tag_counter>(reader&, payload& out) {
     out.tag = payload_tag::counter;
     return true;
 }
+template <>
+bool decode_payload_typed<k_tag_text>(reader&, payload& out) {
+    out.tag = payload_tag::text;
+    return true;
+}
 
-// Table order matches the wire tag (null..counter = 0..7).
+// Table order matches the wire tag (null..text = 0..8).
 inline constexpr bool (*k_payload_decoders[])(reader&, payload&) = {
     decode_payload_typed<k_tag_null>,   decode_payload_typed<k_tag_bool>,
     decode_payload_typed<k_tag_int>,    decode_payload_typed<k_tag_double>,
     decode_payload_typed<k_tag_string>, decode_payload_typed<k_tag_map>,
     decode_payload_typed<k_tag_list>,   decode_payload_typed<k_tag_counter>,
+    decode_payload_typed<k_tag_text>,
 };
 
 bool read_payload(reader& r, payload& out) {
     std::uint8_t tag = 0;
-    if (!r.u8(tag) || tag > k_tag_counter) return false;
+    if (!r.u8(tag) || tag > k_tag_text) return false;
     return k_payload_decoders[tag](r, out);
 }
 
@@ -378,14 +423,41 @@ template <>
 bool decode_op_typed<op_kind::counter_inc>(reader& r, op& o) {
     return r.id(o.target) && r.i64(o.delta) && r.i64(o.total);
 }
+template <>
+bool decode_op_typed<op_kind::text_insert>(reader& r, op& o) {
+    return r.id(o.parent) && r.id(o.after) && r.payload(o.data);
+}
+template <>
+bool decode_op_typed<op_kind::text_delete>(reader& r, op& o) {
+    if (!r.id(o.parent)) return false;
+    std::uint32_t count = 0;
+    if (!r.u32(count)) return false;
+    // A delete with no targets is meaningless (the API never emits
+    // one), and the count is bounded by the remaining input: each
+    // target is 16 bytes, so a larger count cannot be real. This
+    // also bounds the allocation below by the input size.
+    if (count == 0 || static_cast<std::size_t>(count) * 16 > r.n)
+        return false;
+    auto targets = std::make_unique<std::vector<op_id>>();
+    targets->reserve(count);
+    for (std::uint32_t i = 0; i < count; ++i) {
+        op_id id;
+        if (!r.id(id)) return false;
+        targets->push_back(id);
+    }
+    o.targets = std::move(targets);
+    return true;
+}
 
-// Table order matches op_kind (map_put..counter_inc = 0..4).
+// Table order matches op_kind (map_put..text_delete = 0..6).
 inline constexpr bool (*k_op_decoders[])(reader&, op&) = {
     decode_op_typed<op_kind::map_put>,
     decode_op_typed<op_kind::map_remove>,
     decode_op_typed<op_kind::list_insert>,
     decode_op_typed<op_kind::list_remove>,
     decode_op_typed<op_kind::counter_inc>,
+    decode_op_typed<op_kind::text_insert>,
+    decode_op_typed<op_kind::text_delete>,
 };
 
 }  // namespace
@@ -470,7 +542,7 @@ std::error_code decode_ops(const std::uint8_t* data, std::size_t size,
         if (!seen.insert(o.id))
             return make_error_code(errc::bad_data);
         std::uint8_t kind = 0;
-        if (!r.u8(kind) || kind > k_op_counter_inc)
+        if (!r.u8(kind) || kind > k_op_text_delete)
             return make_error_code(errc::bad_data);
         o.kind = static_cast<op_kind>(kind);
         if (!k_op_decoders[kind](r, o)) return make_error_code(errc::bad_data);
