@@ -89,8 +89,28 @@ struct node {
         bool tombstoned = false;
         payload scalar;  // valid when child == nullptr
         node* child = nullptr;
+        // RGA order maintenance (see doc.cpp): this element's children,
+        // sorted by id descending (the RGA sibling order), and the
+        // number of visible elements in this element's subtree
+        // (itself, if live, plus visible descendants). Both are kept
+        // up to date by apply_op on every list insert/remove, so the
+        // visible sequence never needs a full rebuild. `parent` is the
+        // element this one was inserted after (nullptr for root
+        // children): the ancestor walks in doc.cpp chase pointers,
+        // never map lookups, so they stay cheap even on a 100k-deep
+        // append chain.
+        list_element* parent = nullptr;
+        std::vector<list_element*> children;
+        std::size_t visible_subtree = 1;
     };
     std::map<op_id, list_element> elements;  // list
+
+    // The visible sequence (live elements in RGA order), maintained
+    // incrementally by apply_op. Pointers stay valid: elements live in
+    // a node-based map and are never moved. The root's children, sorted
+    // by id descending, back the same order computation.
+    std::vector<list_element*> visible_;
+    std::vector<list_element*> root_children;
 
     // counter: actor -> (lamport of that actor's latest inc, its total)
     std::map<std::uint64_t, std::pair<std::uint64_t, std::int64_t>> slots;

@@ -3,9 +3,7 @@
 #include "crdtcxx/value.h"
 #include "internal.h"
 
-#include <algorithm>
 #include <charconv>
-#include <functional>
 #include <limits>
 #include <random>
 
@@ -210,35 +208,76 @@ struct doc::impl {
         if (o.id.lamport > clock) clock = o.id.lamport;
     }
 
-    // Visible list elements in RGA order (tombstones excluded). The
-    // list is a tree: each element's parent is the element it was
-    // inserted after, siblings ordered by id descending; the sequence
-    // is a pre-order traversal.
-    std::vector<detail::node::list_element*> visible_sequence(detail::node* list) {
-        std::map<detail::op_id, std::vector<detail::node::list_element*>> children;
-        for (auto& [id, el] : list->elements) {
-            (void)id;
-            children[el.after].push_back(&el);
-        }
-        for (auto& [after, vec] : children) {
-            (void)after;
-            std::sort(vec.begin(), vec.end(),
-                      [](const detail::node::list_element* a,
-                         const detail::node::list_element* b) {
-                          return b->id < a->id;  // siblings: higher id first
-                      });
-        }
-        std::vector<detail::node::list_element*> out;
-        std::function<void(const detail::op_id&)> dfs = [&](const detail::op_id& parent) {
-            const auto it = children.find(parent);
-            if (it == children.end()) return;
-            for (detail::node::list_element* el : it->second) {
-                if (!el->tombstoned) out.push_back(el);
-                dfs(el->id);
+    // Visible index of a child under `parent`: the position in the
+    // list's visible sequence where an element with id `child`,
+    // inserted after `parent`, belongs (for a new element) or sits
+    // (for an existing one). RGA order is a pre-order traversal with
+    // siblings by id descending, so the index is the count of visible
+    // elements that precede it: at each level, the visible subtrees
+    // of higher-id siblings plus 1 for each visible ancestor.
+    // The walk chases parent pointers (O(depth), no map lookups).
+    // `bump` folds the ancestor visible-subtree maintenance into the
+    // same pass: an ancestor's own count is never summed on its own
+    // level (the scan stops at the child on the path), so bumping it
+    // mid-walk cannot change the index. +1 inserts, -1 removes.
+    std::size_t visible_index(detail::node* list, detail::node::list_element* parent,
+                              const detail::op_id& child, int bump) {
+        std::size_t index = 0;
+        detail::op_id child_id = child;
+        detail::node::list_element* cur = parent;
+        while (true) {
+            const std::vector<detail::node::list_element*>* siblings =
+                cur == nullptr ? &list->root_children : &cur->children;
+            for (detail::node::list_element* s : *siblings) {
+                if (!(child_id < s->id)) break;  // siblings sorted id-desc
+                index += s->visible_subtree;
             }
-        };
-        dfs(detail::k_root_id);
-        return out;
+            if (cur == nullptr) break;
+            if (!cur->tombstoned) index += 1;
+            if (bump > 0) {
+                cur->visible_subtree += 1;
+            } else if (bump < 0) {
+                cur->visible_subtree -= 1;
+            }
+            child_id = cur->id;
+            cur = cur->parent;
+        }
+        return index;
+    }
+
+    // Link a freshly created element into the RGA order: sorted
+    // children of its parent, +1 to every ancestor's visible-subtree
+    // count, and an insert into the cached visible sequence. The
+    // index is computed before linking, so the walk never sees the
+    // new element itself.
+    void add_visible(detail::node* list, detail::node::list_element* el) {
+        const std::size_t index = visible_index(list, el->parent, el->id, +1);
+        std::vector<detail::node::list_element*>* siblings =
+            el->parent == nullptr ? &list->root_children : &el->parent->children;
+        std::size_t lo = 0, hi = siblings->size();
+        while (lo < hi) {  // binary search, siblings sorted id-desc
+            const std::size_t mid = (lo + hi) / 2;
+            if (el->id < (*siblings)[mid]->id) {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        siblings->insert(siblings->begin() + static_cast<std::ptrdiff_t>(lo), el);
+        list->visible_.insert(list->visible_.begin() +
+                                  static_cast<std::ptrdiff_t>(index),
+                              el);
+    }
+
+    // Tombstone a visible element: drop it from the cached visible
+    // sequence and -1 from every ancestor's visible-subtree count.
+    // The element itself keeps its subtree (its children stay live).
+    void remove_visible(detail::node* list, detail::node::list_element* el) {
+        const std::size_t index = visible_index(list, el->parent, el->id, -1);
+        list->visible_.erase(list->visible_.begin() +
+                             static_cast<std::ptrdiff_t>(index));
+        el->visible_subtree -= 1;
+        el->tombstoned = true;
     }
 
     // Resolve a path to a container node. Empty path = root.
@@ -257,11 +296,10 @@ struct doc::impl {
             } else {
                 if (cur->type != detail::node::kind::list)
                     return make_error_code(errc::type_mismatch);
-                std::vector<detail::node::list_element*> seq = visible_sequence(cur);
-                if (seg.index >= seq.size()) return make_error_code(errc::not_found);
-                if (seq[seg.index]->child == nullptr)
+                if (seg.index >= cur->visible_.size()) return make_error_code(errc::not_found);
+                if (cur->visible_[seg.index]->child == nullptr)
                     return make_error_code(errc::type_mismatch);
-                cur = seq[seg.index]->child;
+                cur = cur->visible_[seg.index]->child;
             }
         }
         out = cur;
@@ -297,10 +335,9 @@ struct doc::impl {
         }
         if (parent->type != detail::node::kind::list)
             return make_error_code(errc::type_mismatch);
-        std::vector<detail::node::list_element*> seq = visible_sequence(parent);
-        if (last.index >= seq.size()) return make_error_code(errc::not_found);
+        if (last.index >= parent->visible_.size()) return make_error_code(errc::not_found);
         out.is_key = false;
-        out.element = seq[last.index];
+        out.element = parent->visible_[last.index];
         return std::error_code{};
     }
 
@@ -316,7 +353,7 @@ struct doc::impl {
             }
             case detail::node::kind::list: {
                 value::list l;
-                for (detail::node::list_element* el : visible_sequence(n)) {
+                for (detail::node::list_element* el : n->visible_) {
                     l.push_back(el->child ? snapshot(el->child)
                                           : value_from_payload(el->scalar));
                 }
@@ -396,7 +433,12 @@ struct doc::impl {
                 } else if (o.data.tag == detail::payload_tag::counter) {
                     el.child = create_node(o.id, detail::node::kind::counter);
                 }
-                parent->elements.emplace(o.id, std::move(el));
+                detail::node::list_element& stored =
+                    parent->elements.emplace(o.id, std::move(el)).first->second;
+                stored.parent = o.after == detail::k_root_id
+                                    ? nullptr
+                                    : &parent->elements.find(o.after)->second;
+                add_visible(parent, &stored);
                 return std::error_code{};
             }
             case detail::op_kind::list_remove: {
@@ -407,7 +449,7 @@ struct doc::impl {
                 const auto it = parent->elements.find(o.target);
                 if (it == parent->elements.end())
                     return make_error_code(errc::not_found);
-                it->second.tombstoned = true;
+                if (!it->second.tombstoned) remove_visible(parent, &it->second);
                 return std::error_code{};
             }
             case detail::op_kind::counter_inc: {
@@ -467,7 +509,7 @@ struct doc::impl {
         if (const std::error_code ec = resolve_node(parent, p); ec) return ec;
         if (p->type != detail::node::kind::list)
             return make_error_code(errc::type_mismatch);
-        std::vector<detail::node::list_element*> seq = visible_sequence(p);
+        std::vector<detail::node::list_element*>& seq = p->visible_;
         if (index > seq.size()) return make_error_code(errc::invalid_argument);
         detail::op o = new_op(detail::op_kind::list_insert);
         o.parent = p->id;
