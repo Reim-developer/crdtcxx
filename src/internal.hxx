@@ -8,7 +8,6 @@
 #include <memory>
 #include <string>
 #include <system_error>
-#include <unordered_map>
 #include <variant>
 #include <vector>
 
@@ -137,7 +136,12 @@ struct node {
         // version; max() never equals a real version.
         std::uint64_t count_version = (std::numeric_limits<std::uint64_t>::max)();
     };
-    std::unordered_map<op_id, list_element, op_id_hash> elements;  // list
+    // list: the elements live in the doc's arena (see doc.cxx) and
+    // the table holds pointers — a rehash moves the pointers, never
+    // the elements, so visible_/root_children/children/parent stay
+    // valid. ~node() destroys the pointees (their children vectors
+    // and payloads) before the arena's blocks are released.
+    flat_map<op_id, list_element*, op_id_hash> elements;
 
     // The visible sequence (live elements in RGA order), maintained
     // incrementally by apply_op. Pointers stay valid: elements live in
@@ -151,6 +155,13 @@ struct node {
 
     // counter: actor -> (lamport of that actor's latest inc, its total)
     flat_map<std::uint64_t, std::pair<std::uint64_t, std::int64_t>, u64_hash> slots;
+
+    ~node() {
+        for (auto& [id, e] : elements) {
+            (void)id;
+            e->~list_element();
+        }
+    }
     std::int64_t counter_value() const;  // exact sum of slot totals,
                                          // clamped once to the int64 range
 };

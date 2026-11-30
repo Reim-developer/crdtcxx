@@ -111,6 +111,33 @@ TEST(Sync, OutOfOrderDeliveryBuffers) {
     EXPECT_EQ(dump(c), dump(b));
 }
 
+// Regression (v0.3.0 arena): a list_remove whose target element has
+// not arrived yet must buffer in pending, not crash. The elements
+// table changed from unordered_map (find returns an iterator, checked
+// against end()) to flat_map (find returns a pointer, nullptr when
+// absent); the first version dereferenced the pointer before the
+// null check and segfaulted on this exact shape (also covered by
+// fuzz/corpus/shuffled.hex in corpus_replay).
+TEST(Sync, RemoveForMissingElementBuffers) {
+    crdt::doc a(1), b(2), c(3);
+    EXPECT_FALSE(a.make_list({}, "l"));
+    sync_all(a, c);  // c has the list node, no elements yet
+    EXPECT_FALSE(a.insert(k("l"), 0, crdt::value{"x"}));
+    sync_all(a, b);  // b has the list and the element
+    EXPECT_FALSE(b.remove(at("l", 0)));
+    // c receives ONLY b's remove (actor 2's op): the list node is
+    // there, but the element it targets has never arrived.
+    std::vector<std::uint8_t> only_remove;
+    EXPECT_FALSE(b.save_incremental({{1, 2}, {2, 0}}, only_remove));
+    EXPECT_FALSE(c.load(only_remove));
+    EXPECT_EQ(c.pending_count(), 1u);  // remove waits for the element
+    EXPECT_EQ(c.op_count(), 1u);       // only the make_list applied
+    // The insert arrives; the buffered remove applies after it.
+    EXPECT_FALSE(c.load(save(a)));
+    EXPECT_EQ(c.pending_count(), 0u);
+    EXPECT_EQ(dump(c), dump(b));
+}
+
 TEST(Sync, ConcurrentMapPutLww) {
     crdt::doc a(1), b(2);
     EXPECT_FALSE(a.put({}, "k", crdt::value{"a"}));

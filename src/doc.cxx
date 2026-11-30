@@ -524,9 +524,9 @@ struct doc::impl {
                 if (parent->type != detail::node::kind::list)
                     return make_error_code(errc::invalid_argument);
                 if (o.after != detail::k_root_id &&
-                    parent->elements.find(o.after) == parent->elements.end())
+                    parent->elements.find(o.after) == nullptr)
                     return make_error_code(errc::not_found);
-                if (parent->elements.find(o.id) != parent->elements.end())
+                if (parent->elements.find(o.id) != nullptr)
                     return std::error_code{};
                 detail::node::list_element el;
                 el.id = o.id;
@@ -539,12 +539,19 @@ struct doc::impl {
                 } else if (o.data.tag == detail::payload_tag::counter) {
                     el.child = create_node(o.id, detail::node::kind::counter);
                 }
-                detail::node::list_element& stored =
-                    parent->elements.emplace(o.id, std::move(el)).first->second;
-                stored.parent = o.after == detail::k_root_id
-                                    ? nullptr
-                                    : &parent->elements.find(o.after)->second;
-                add_visible(parent, &stored);
+                // Move-constructed into the arena (the move is
+                // noexcept: payload string moves and vector moves
+                // never throw), so a failed arena allocation leaves
+                // the stack local `el` to clean itself up.
+                auto* stored = new (arena_.allocate(
+                    sizeof(detail::node::list_element),
+                    alignof(detail::node::list_element)))
+                    detail::node::list_element(std::move(el));
+                parent->elements.insert(o.id, stored);
+                stored->parent = o.after == detail::k_root_id
+                                     ? nullptr
+                                     : *parent->elements.find(o.after);
+                add_visible(parent, stored);
                 return std::error_code{};
             }
             case detail::op_kind::list_remove: {
@@ -552,10 +559,11 @@ struct doc::impl {
                 if (parent == nullptr) return make_error_code(errc::not_found);
                 if (parent->type != detail::node::kind::list)
                     return make_error_code(errc::invalid_argument);
-                const auto it = parent->elements.find(o.target);
-                if (it == parent->elements.end())
+                auto* found = parent->elements.find(o.target);
+                if (found == nullptr)
                     return make_error_code(errc::not_found);
-                if (!it->second.tombstoned) remove_visible(parent, &it->second);
+                detail::node::list_element* el = *found;
+                if (!el->tombstoned) remove_visible(parent, el);
                 return std::error_code{};
             }
             case detail::op_kind::counter_inc: {
