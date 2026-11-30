@@ -274,6 +274,12 @@ std::error_code decode_snapshot(const std::uint8_t* data, std::size_t size,
                     } else {
                         if (!read_scalar(r, e.scalar))
                             return make_error_code(errc::bad_data);
+                        // A scalar slot holds a scalar: a container
+                        // tag here is a state no real doc can be in
+                        // (a container payload always creates a child
+                        // node instead).
+                        if (e.scalar.tag > payload_tag::string)
+                            return make_error_code(errc::bad_data);
                     }
                     n.entries.push_back(std::move(e));
                 }
@@ -301,6 +307,13 @@ std::error_code decode_snapshot(const std::uint8_t* data, std::size_t size,
                     if (!r.u8(has_child) || has_child > 1)
                         return make_error_code(errc::bad_data);
                     e.tombstoned = tombstoned != 0;
+                    // A text element is one character, never a child
+                    // node: the reader renders it with
+                    // std::get<std::string>, so a child or a
+                    // non-string scalar is a corrupt snapshot, not a
+                    // state a real doc can be in.
+                    if (n.kind == node::kind::text && has_child != 0)
+                        return make_error_code(errc::bad_data);
                     if (has_child != 0) {
                         if (!r.id(e.child))
                             return make_error_code(errc::bad_data);
@@ -309,6 +322,25 @@ std::error_code decode_snapshot(const std::uint8_t* data, std::size_t size,
                     } else {
                         if (!read_scalar(r, e.scalar))
                             return make_error_code(errc::bad_data);
+                        // A scalar slot holds a scalar: a container
+                        // tag here is a state no real doc can be in
+                        // (a container payload always creates a child
+                        // node instead). A live text element holds
+                        // exactly one Unicode scalar; a tombstoned
+                        // one's payload is freed by compaction, so its
+                        // scalar is unread and unchecked — only the
+                        // live elements are ever rendered.
+                        if (n.kind == node::kind::text &&
+                            !e.tombstoned) {
+                            if (e.scalar.tag != payload_tag::string)
+                                return make_error_code(errc::bad_data);
+                            const std::string& ch =
+                                std::get<std::string>(e.scalar.scalar);
+                            if (!utf8_valid(ch) || utf8_count(ch) != 1)
+                                return make_error_code(errc::bad_data);
+                        } else if (e.scalar.tag > payload_tag::string) {
+                            return make_error_code(errc::bad_data);
+                        }
                     }
                     if (e.id.lamport == 0 || e.id.actor == 0)
                         return make_error_code(errc::bad_data);
