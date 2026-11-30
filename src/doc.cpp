@@ -751,13 +751,14 @@ std::error_code doc::state_vector(
 std::error_code doc::save(std::vector<std::uint8_t>& out) const {
     return guard([&] {
         if (!impl_) return make_error_code(errc::internal_error);
-        std::vector<detail::op> ops;
-        ops.reserve(impl_->log_.size());
+        // Encode straight from the log: no intermediate op vector.
+        detail::stream_encoder enc;
+        enc.begin(static_cast<std::uint32_t>(impl_->log_.size()));
         for (const auto& [id, o] : impl_->log_) {
             (void)id;
-            ops.push_back(o);
+            enc.push(o);
         }
-        out = detail::encode_ops(ops);
+        out = enc.finish();
         return std::error_code{};
     });
 }
@@ -767,14 +768,15 @@ std::error_code doc::save_incremental(
     std::vector<std::uint8_t>& out) const {
     return guard([&] {
         if (!impl_) return make_error_code(errc::internal_error);
-        std::vector<detail::op> ops;
+        detail::stream_encoder enc;
+        enc.begin(static_cast<std::uint32_t>(impl_->log_.size()));
         for (const auto& [id, o] : impl_->log_) {
             (void)o;
             const auto it = since.find(id.actor);
             const std::uint64_t have = it == since.end() ? 0 : it->second;
-            if (id.lamport > have) ops.push_back(o);
+            if (id.lamport > have) enc.push(o);
         }
-        out = detail::encode_ops(ops);
+        out = enc.finish();
         return std::error_code{};
     });
 }

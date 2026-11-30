@@ -148,6 +148,18 @@ std::int64_t saturating_add(std::int64_t a, std::int64_t b) noexcept;
 
 // Binary op-log codec (src/codec.cpp). encode_ops emits ops in the
 // order given (callers pass log order, which is causal order).
+// Streaming op-log encoder (src/codec.cpp): lets save() encode
+// straight from the log, op by op, with no intermediate op vector.
+// begin() writes the header with a placeholder count (patched by
+// finish()); push() encodes one op; finish() returns the bytes.
+struct stream_encoder {
+    std::vector<std::uint8_t> out;
+    std::uint32_t count = 0;
+    void begin(std::uint32_t expected_ops);
+    void push(const op& o);
+    std::vector<std::uint8_t> finish();
+};
+
 std::vector<std::uint8_t> encode_ops(const std::vector<op>& ops);
 std::error_code decode_ops(const std::uint8_t* data, std::size_t size,
                            std::vector<op>& out);
