@@ -45,25 +45,23 @@ full API and the convergence rules.
 
 ## Performance
 
-v0.3.0 is a performance release: same API, same wire format. The
-flat hash map and the arena allocator attack the two costs the
-v0.2.0 profile named — hash probes and per-op allocation — and the
-decoder's duplicate check turned out to be the biggest single win:
-list operations are 22–65% faster, decode is 2.1x (6.00M →
-12.52M ops/s), load is up 12–44%, and `save()` runs at ~29.6M
-ops/s. Two negatives are real and reported honestly: single-key
-put is -13% in the full suite (an isolated check shows ~0% — the
-gap appears only right after `MapPutNew` in the suite, most likely
-heap/cache-state sensitivity), and incremental save is -26%
-(unexplained, most plausibly code layout in the `doc.cxx`
-translation unit — its code path is untouched). The flat map and
-the arena cost nothing measurable at compile time — library-only
-clean build is 6.2 s, vs 6 s in v0.2.0. Memory is +10% RSS on a
-100k-op doc (inline storage with 1.43x slack on a 104-byte map
-entry). See [docs/performance.md](docs/performance.md) for the
-full before/after table, the profile evidence per change, and the
-two things tried and reverted on benchmark evidence (a vector op
-log and an arena-allocated log).
+v0.4.0 adds the `take_patches()` change-observation API with no
+wire format change. The first implementation of patch collection
+slowed the mutation hot paths by 45–89% (a `std::vector` of
+96-byte string/variant records, reallocated on every doubling);
+the shipped design stores a 40-byte trivially-copyable record
+(op id + apply-time list indices + clamped counter delta, path
+and payload recovered from the op log at drain time) in
+fixed-size blocks, and the hot paths measure 0–9% slower in
+focused re-runs (map puts ~0%, counter increments ~-2%, list
+appends ~-9%). Compile time is 5.65 s → 6.50 s library-only.
+Memory is +8% RSS on a 100k-op doc (the node grew 224 → 288
+bytes: holder links plus the counter's running sum). See
+[docs/performance.md](docs/performance.md) for the full
+before/after table, the regression investigation, and the two
+things tried and reverted on benchmark evidence (the blob-encoded
+record and a `since.find` hoist for IncrementalSave, whose -26%
+does not reproduce in a dedicated timing driver).
 
 ## License
 

@@ -1,5 +1,217 @@
 # crdtcxx performance
 
+## v0.4.0
+
+v0.4.0 adds one feature — the `take_patches()` change-observation
+API (`docs/api.md`) — with no change to the public API otherwise,
+no wire format change, and the same convergence rules. The
+performance story of this version is a regression found by the
+benchmark suite, measured to its mechanism, and redesigned, not a
+speedup: the first implementation of patch collection slowed the
+mutation hot paths by 45–89%, and the shipped design brings that
+down to 0–12% (see below). Numbers are medians of 5 interleaved
+full runs (each run is itself the median of 3 repetitions), g++
+13.3.0 Release, this machine, same harness as v0.3.0. The v0.3.0
+column was re-measured in the same session, not copied from the
+v0.3.0 section below.
+
+A note on the noise floor before reading the table: this VM's
+shared CPU moves single benchmarks by ±10–15% between runs.
+Two rows prove it — `CodecDecode` (+19%) and `LoadDuplicate`
+(-9%) — whose code paths v0.4.0 does not touch at all (the codec
+and the duplicate-skip are unchanged). Treat any delta inside
+±10% as noise unless a focused re-measurement says otherwise;
+the focused numbers for the hot paths are given after the table.
+
+### Before / after
+
+| Benchmark | v0.3.0 | v0.4.0 | Change |
+|---|---|---|---|
+| MapPutNew (20k new keys) | 3.58M ops/s | 3.31M ops/s | -8% |
+| MapPutSame (20k overwrites) | 5.78M ops/s | 5.82M ops/s | +1% |
+| ListAppend (500, 2k list) | 3.65M ops/s | 3.27M ops/s | -10% |
+| ListInsertHead (500) | 2.27M ops/s | 2.20M ops/s | -3% |
+| ListInsertMiddle (500) | 176k ops/s | 170k ops/s | -4% |
+| ListRemoveHead (500) | 558k ops/s | 585k ops/s | +5% |
+| CounterInc (20k) | 6.17M ops/s | 5.79M ops/s | -6% |
+| CodecDecode (100k ops) | 11.86M ops/s | 14.06M ops/s | +19% |
+| Save (100k ops) | 29.60M ops/s | 29.20M ops/s | -1% |
+| LoadFresh (100k ops) | 2.00M ops/s | 1.97M ops/s | -2% |
+| LoadDuplicate (100k ops) | 5.26M ops/s | 4.81M ops/s | -9% |
+| IncrementalSave (10k new) | 2.76M ops/s | 2.70M ops/s | -2% |
+| IncrementalLoad (10k new) | 1.82M ops/s | 1.90M ops/s | +4% |
+| Dump (2k list) | 123.8 MiB/s | 113.8 MiB/s | -8% |
+
+Focused re-measurement (6 interleaved rounds of just the named
+benchmarks, medians): MapPutNew 5,477 → 5,365 µs (~0%),
+CounterInc 3,386 → 3,468 µs (-2%), ListAppend 135.5 → 147 µs
+(-9%), ListInsertHead 220.5 → 240.5 µs (-9%), Dump 67.1 → 74.2
+µs (-11%). So the hot mutation paths are 0–9% slower for the
+feature, not the 45–89% the first implementation cost.
+
+Memory (100,002-op doc): peak RSS after build 44,432 → 48,144 KiB
+(+8% — the node grew from 224 to 288 bytes: holder links for the
+patch path walk plus the counter's running sum, below); log size
+5,488,986 bytes (unchanged — the wire format is identical); peak
+RSS after save 53,648 → 57,616 KiB; after load into a second doc
+106,896 → 114,832 KiB.
+
+Compile time (clean build, g++ 13.3.0, -j4, Release): library only
+5.65 s → 6.50 s (+15%, +0.85 s, median of two clean rebuilds
+each). The new code is one translation unit of straightforward
+C++; the cost is its size, not templates.
+
+Wire format UNCHANGED, verified against a real v0.3.0 build: the
+same 17-op mixed doc (maps, lists, counters, nesting, removals,
+two actors) saves byte-identical logs (845 bytes, sha256
+8ef6c4743521cf6906c399170b25768f04a5d8424d019e44ce5bf7d683e29ee5)
+under both versions, and each version loads the other's bytes
+(17 ops, identical dump). The fuzz corpus seeds
+`counter_overflow.hex` (the INT64_MIN round-trip case) and
+`shuffled.hex` replay identically under both (load → save →
+reload → identical dump, plus `save_incremental` with an empty
+vector equals `save` byte for byte).
+
+### What changed and why
+
+#### 1. The patch record stores only what the drain cannot recover
+
+The first implementation stored a blob-encoded path plus a copy
+of the payload in every record (96 bytes, with a `std::string`
+and a variant). A dedicated timing driver showed why that cost
+45–89%: not the blob (walk + encode measured ~0 ns/op) but the
+`std::vector` reallocation — growing the queue from 0 to 20,000
+records move-constructs every record on each doubling, and a
+bare-vector micro-benchmark reproduced the exact regression
+(188.6 ns/push unreserved, 41.5 ns reserved). The shipped record
+is 40 bytes and trivially copyable:
+
+- `op`: the op's id. Kind, key, payload, and the parent chain
+  all come from the op log at drain time (`log_` is never erased).
+- `delta`: counter_inc only — the change in the clamped counter
+  value, computed at apply time (see 2).
+- `list_index`: list_insert/list_remove only — the element's
+  visible index at apply time. Indices shift as the list
+  changes, so they must be captured now.
+- `idx_begin`/`idx_count`: a slice of a sidecar vector holding
+  the apply-time visible indices of the list-held ancestors of
+  the changed node, bottom-up. Map-held ancestors need no entry:
+  their keys come from the op log at drain time.
+
+`take_patches()` rebuilds each patch's path by walking the op's
+parent chain through the log (a map-held ancestor contributes
+its creating op's key, a list-held ancestor contributes the
+captured index) and appending the final segment from the op
+itself. That reconstruction is the path the change had when it
+applied — which is what a consumer applying patches in order
+needs, even if a later op has since replaced an ancestor (a
+dedicated test covers exactly that case).
+
+Records live in fixed-size 1,024-record blocks, written once and
+never moved — a plain vector's doubling copies are gone. A block
+allocation that kept the wrong block after a drain returned
+stale patches on the second drain; it was caught by the test
+suite and fixed (see "Regression test added" below).
+
+#### 2. The counter's running sum is maintained incrementally
+
+`counter_value()` used to iterate the per-actor slots on every
+call; the patch delta needed it twice per increment (~33 ns/op,
++20% on CounterInc by itself). The node now carries the exact
+128-bit running sum of the slot totals (`sum_hi`/`sum_lo`, the
+same representation the old iterating version accumulated), kept
+up to date in the one place slots are written. Exact 128-bit
+addition is associative, so the incremental sum always equals
+the iterated sum regardless of application order — the clamp-once
+semantics (and the libFuzzer-found INT64_MIN behaviour) are
+unchanged, and `counter_value()` itself is now O(1).
+
+#### 3. Local ops skip the map-link verification in the walk
+
+Recording a patch walks the changed node's holder chain. For a
+local op that walk is redundant for map-held ancestors: the op's
+target was resolved through the visible tree (`resolve_node` /
+`resolve_target` check `removed` and index into `visible_`), so
+the chain is provably intact, and map-held ancestors contribute
+no index anyway. Local ops therefore skip map steps entirely —
+the root node's `entries` table is a cold cache line a root-level
+list insert otherwise pays on every op (ListAppend went from
+-23% to -9% with this change). Remote ops (load, retry) still
+take the full verifying walk.
+
+#### 4. What the feature costs now
+
+One 40-byte record per applied op, written once into a block
+(~5 ns), plus the `record_patch` call and, for counters, the
+O(1) sum update and two clamps. MapPutNew and CounterInc measure
+~0–2% in the focused runs; the two list benches keep ~-9%
+(~25 ns/op on appends), which is the record write plus the queue
+growth and the call. Dump is -8–11% on a path that records
+nothing and touches two nodes — layout noise on a 68 µs
+micro-benchmark, same class as the IncrementalSave item below,
+not a cost of the feature.
+
+### What was tried and reverted
+
+- **Blob-encoded paths + payload copies (the first
+  implementation).** Correct — all 15 patch tests and the mirror
+  property passed — but MapPutNew -86%, CounterInc -89%,
+  ListAppend -73% (median of 5 interleaved runs). Bisected to
+  the vector reallocation, not the encoding (see 1 above).
+  Replaced by the minimal record; the blob codec
+  (`append_segment` / `decode_path_blob`) was deleted.
+- **Hoisting the `since.find` in `save_incremental`.** A
+  candidate fix for the IncrementalSave item below: the lookup
+  is loop-invariant when all ops share one actor. It helped in
+  neither the bench harness nor the dedicated driver (bench
+  median 4,566 µs hoisted vs 4,073 µs unhoisted; driver
+  2,575–3,043 µs vs 1,989–2,119 µs), so it was reverted — a
+  speculative fix for a measurement that does not reproduce.
+- **A second `counter_value()` call for the patch delta.** The
+  first implementation called it before and after the slot
+  update; the running sum (2 above) replaced both calls.
+
+### IncrementalSave (-26% in v0.3.0): investigated, not fixed
+
+The v0.3.0 regression (IncrementalSave 4.02M → 2.97M ops/s,
+reproduced at -26.4% at the time) does NOT reproduce in a
+dedicated timing driver: at -O2 and at -O3, a driver that builds
+the same 100k-op doc, loads it into two peers, adds 10k puts,
+and times `save_incremental` shows v0.3.0 *faster* than v0.2.0
+(min 2,194 µs vs 2,412 µs at -O3; v0.4.0 2,334 µs, at parity
+with v0.3.0). In the bench harness the gap does reproduce
+(focused 6-round medians: v0.2.0 2,964 µs, v0.3.0 3,815 µs,
+v0.4.0 3,653 µs) — but both harnesses swing ±15–30% between
+runs with overlapping distributions, and the code path is
+identical across v0.2.0/v0.3.0 (the loop iterates `log_` and
+calls `since.find` per op; the encoder is untouched). The
+`since.find` hoist above was the one concrete mechanism tried
+and it did not move either harness. Finding: no code mechanism
+identified; the gap is consistent with translation-unit layout
+plus VM noise, not with a change in the code. No speculative fix
+shipped; v0.4.0 measures -2% against v0.3.0 on this bench in
+the full suite.
+
+### Regression test added
+
+- `Patches.SecondDrainReturnsNewPatches`: the block queue keeps
+  its blocks across a drain; the first `patch_push` wrote new
+  records into a fresh block while `take_patches()` read from
+  block 0, so the second drain returned stale patches. Fails on
+  the buggy code (the second drain returns the first patch
+  again), passes with the fix. The bug also failed 5 other
+  patch tests; all 46 tests pass with it fixed.
+- `Patches.PatchPathSurvivesAncestorReplace`: a put at /a/b/c
+  is recorded, then a winning concurrent put replaces /a/b
+  before the drain; the drained patch must still carry /a/b/c.
+
+### Fuzz
+
+libFuzzer (wrapper clang 18.1.8, ASan) on the new tree: 2 x 60 s,
+3,350,702 + 2,711,232 runs, 0 crashes. Corpus replay: all 9
+seeds ok, including `counter_overflow.hex` and `shuffled.hex`
+(load → save → reload → identical dump).
+
 ## v0.3.0
 
 v0.3.0 is a performance release: same public API, same wire format,

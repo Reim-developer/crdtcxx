@@ -129,6 +129,160 @@ never arrive stay pending; they do not block the ops that can apply.
 Persistence is the same mechanism: `save` writes the whole log,
 `load` restores it. There is no snapshot or compaction in v0.1.0.
 
+### Change observation (`take_patches`)
+
+`load()` returns only an error code, so after syncing an app has no
+idea what changed — it would have to dump the whole doc and diff it
+itself. `take_patches()` reports what the visible tree actually
+changed, as a drain:
+
+```cpp
+enum class patch_kind {
+    put,           // map key set to a scalar; new_value is the scalar
+    make_map,      // a map appeared; new_value is an empty map
+    make_list,     // a list appeared; new_value is an empty list
+    make_counter,  // a counter appeared; new_value is counter(0)
+    insert,        // a scalar was inserted into a list; new_value is it
+    remove,        // a map key or list element disappeared
+    counter_inc    // a counter changed; delta is the signed change
+};
+
+struct patch {
+    patch_kind kind = patch_kind::put;
+    path target;  // full path from the root to the changed node
+    value new_value;  // put/insert/make_*: the new value (unused for remove)
+    std::int64_t delta = 0;  // counter_inc only: signed change in value
+    bool operator==(const patch&) const = default;
+};
+
+// Drain the visible-effect patches accumulated since the last drain,
+// in apply order.
+std::error_code take_patches(std::vector<patch>& out);
+```
+
+Patches are visible-effect only, not op echoes: a losing LWW put,
+a remove of a missing or already-removed element, a duplicate op,
+an increment that leaves the counter's clamped value unchanged, and
+any op landing in an orphaned subtree produce NO patch. A winning
+put carrying a scalar identical to the one already visible is also
+silent. Both local mutations and remote ops applied by `load()` are
+reported through this one drain, and only here — a patch is never
+reported twice. Draining clears the queue; a second drain with no
+intervening change returns an empty vector. Undrained patches are
+retained (one small record per applied op), so drain regularly in a
+long-lived process.
+
+List indices are the visible indices at the moment the change
+applied, so a consumer that applies the patches in order to its own
+view of the tree — starting from the state before the drained batch
+— reproduces the document's visible state exactly. `make_*` at a
+list-index target means "insert a new empty container/counter at
+this index", not replace. `counter_inc` carries the signed change
+in the clamped counter value (`delta`), not the op's raw increment:
+an increment that saturates at `INT64_MAX` reports only the change
+that actually happened, and one that changes nothing reports no
+patch at all.
+
+Example (verified against the real binary — the output below is
+what this program prints):
+
+```cpp
+#include "crdtcxx/crdtcxx.hxx"
+
+#include <cstdio>
+#include <string>
+#include <vector>
+
+namespace {
+
+const char* kind_name(crdt::patch_kind k) {
+    switch (k) {
+        case crdt::patch_kind::put: return "put";
+        case crdt::patch_kind::make_map: return "make_map";
+        case crdt::patch_kind::make_list: return "make_list";
+        case crdt::patch_kind::make_counter: return "make_counter";
+        case crdt::patch_kind::insert: return "insert";
+        case crdt::patch_kind::remove: return "remove";
+        case crdt::patch_kind::counter_inc: return "counter_inc";
+    }
+    return "?";
+}
+
+std::string show_path(const crdt::path& p) {
+    std::string out;
+    for (const auto& seg : p) {
+        if (seg.is_index) {
+            out += "[" + std::to_string(seg.index) + "]";
+        } else {
+            out += "/";
+            out += seg.key;
+        }
+    }
+    return out.empty() ? "/" : out;
+}
+
+void show(const char* label, const std::vector<crdt::patch>& patches) {
+    std::printf("%s: %zu patch(es)\n", label, patches.size());
+    for (const auto& p : patches)
+        std::printf("  %-13s %-12s delta=%lld\n", kind_name(p.kind),
+                    show_path(p.target).c_str(), (long long)p.delta);
+}
+
+}  // namespace
+
+int main() {
+    crdt::doc alice(1), bob(2);
+    std::vector<crdt::patch> patches;
+
+    (void)alice.put({}, "title", crdt::value{"Shopping"});
+    (void)alice.make_list({}, "lines");
+    const crdt::path lines = {crdt::path_segment::key_of("lines")};
+    (void)alice.insert(lines, 0, crdt::value{"milk"});
+    (void)alice.put_counter({}, "views");
+    (void)alice.increment({crdt::path_segment::key_of("views")}, 3);
+    (void)alice.put({}, "title", crdt::value{"Shopping"});  // same value: silent
+    if (alice.take_patches(patches)) return 1;
+    show("alice local", patches);
+
+    if (alice.take_patches(patches)) return 1;
+    show("alice second drain", patches);
+
+    std::vector<std::uint8_t> bytes;
+    if (alice.save(bytes)) return 1;
+    if (bob.load(bytes)) return 1;
+    if (bob.take_patches(patches)) return 1;
+    show("bob remote", patches);
+
+    (void)alice.remove({crdt::path_segment::key_of("title")});
+    if (alice.take_patches(patches)) return 1;
+    show("alice remove", patches);
+    return 0;
+}
+```
+
+```
+alice local: 5 patch(es)
+  put           /title       delta=0
+  make_list     /lines       delta=0
+  insert        /lines[0]    delta=0
+  make_counter  /views       delta=0
+  counter_inc   /views       delta=3
+alice second drain: 0 patch(es)
+bob remote: 5 patch(es)
+  put           /title       delta=0
+  make_list     /lines       delta=0
+  insert        /lines[0]    delta=0
+  make_counter  /views       delta=0
+  counter_inc   /views       delta=3
+alice remove: 1 patch(es)
+  remove        /title       delta=0
+```
+
+Note the second `put` of `"Shopping"` produced no patch: the
+visible tree did not change. And `bob` reports exactly the patches
+`alice` reported — the same visible changes, seen from the remote
+side.
+
 ## `crdt::value` and `crdt::path`
 
 ```cpp
