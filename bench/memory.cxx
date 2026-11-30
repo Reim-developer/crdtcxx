@@ -5,8 +5,8 @@
 #include "crdtcxx/crdtcxx.hxx"
 
 #ifdef _WIN32
-#include <psapi.h>
 #include <windows.h>
+#include <psapi.h>  // after windows.h: it needs BOOL/WINAPI/DWORD
 #else
 #include <sys/resource.h>
 #endif
