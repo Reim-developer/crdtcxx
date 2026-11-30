@@ -32,7 +32,6 @@
 
 #include <bit>
 #include <cstring>
-#include <unordered_set>
 #include <utility>
 
 namespace crdt::detail {
@@ -457,7 +456,10 @@ std::error_code decode_ops(const std::uint8_t* data, std::size_t size,
     // without this check, two different ops sharing an id would confuse
     // load()'s duplicate/pending bookkeeping and break idempotency (the
     // same bytes would apply a different number of ops on a second load).
-    std::unordered_set<op_id, op_id_hash> seen;
+    // A flat set: decode inserts one id per op, and the unordered
+    // set's per-op node malloc showed up on the load path. The set
+    // is local to this call and discarded with the frame.
+    detail::flat_set<op_id, op_id_hash> seen;
     seen.reserve(count);
     for (std::uint32_t i = 0; i < count; ++i) {
         op o;
@@ -465,7 +467,7 @@ std::error_code decode_ops(const std::uint8_t* data, std::size_t size,
             return make_error_code(errc::bad_data);
         if (o.id.lamport == 0 || o.id.actor == 0)
             return make_error_code(errc::bad_data);
-        if (!seen.insert(o.id).second)
+        if (!seen.insert(o.id))
             return make_error_code(errc::bad_data);
         std::uint8_t kind = 0;
         if (!r.u8(kind) || kind > k_op_counter_inc)
