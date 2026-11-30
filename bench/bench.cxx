@@ -421,6 +421,154 @@ BENCHMARK(BM_Dump)->Iterations(20)->Repetitions(3)->Unit(benchmark::kMicrosecond
 
 // ---------------------------------------------------------------- text --
 
+// A ~100k-op churn log: the log dwarfs the state. 50,000 puts
+// overwrite the same 100 keys, 20,000 list appends are followed by
+// 19,000 head removes (1,000 elements survive), and 10,000 counter
+// increments collapse into one slot. The final state is ~100 keys +
+// 1,000 list elements + 1 counter, so the snapshot is far smaller
+// than the full save — the point of the snapshot benches below.
+struct churn_log {
+    std::vector<std::uint8_t> bytes;
+    std::size_t op_count = 0;
+    std::map<std::uint64_t, std::uint64_t> frontier;
+};
+
+const churn_log& make_churn_log() {
+    static const churn_log log = [] {
+        crdt::doc d(1);
+        for (int i = 0; i < 50'000; ++i) {
+            (void)d.put({}, "key_" + std::to_string(i % 100),
+                        crdt::value{static_cast<std::int64_t>(i)});
+        }
+        (void)d.make_list({}, "items");
+        const crdt::path items = k("items");
+        for (int i = 0; i < 20'000; ++i) {
+            (void)d.insert(items, static_cast<std::size_t>(i),
+                           crdt::value{static_cast<std::int64_t>(i)});
+        }
+        for (int i = 0; i < 19'000; ++i) {
+            (void)d.remove({items[0], path_segment::index_of(0)});
+        }
+        (void)d.put_counter({}, "views");
+        for (int i = 0; i < 10'000; ++i) (void)d.increment(k("views"), 1);
+        churn_log out;
+        out.op_count = d.op_count();
+        (void)d.save(out.bytes);
+        (void)d.state_vector(out.frontier);
+        return out;
+    }();
+    return log;
+}
+
+// The churn doc's save after a full-frontier compact (the log is
+// empty; only the frontier survives), and its snapshot bytes.
+const std::vector<std::uint8_t>& make_compacted_bytes() {
+    static const std::vector<std::uint8_t> bytes = [] {
+        const churn_log& log = make_churn_log();
+        crdt::doc d(1);
+        (void)d.load(log.bytes);
+        (void)d.compact(log.frontier);
+        std::vector<std::uint8_t> out;
+        (void)d.save(out);
+        return out;
+    }();
+    return bytes;
+}
+
+const std::vector<std::uint8_t>& make_snapshot_bytes() {
+    static const std::vector<std::uint8_t> bytes = [] {
+        const churn_log& log = make_churn_log();
+        crdt::doc d(1);
+        (void)d.load(log.bytes);
+        std::vector<std::uint8_t> out;
+        (void)d.snapshot(out);
+        return out;
+    }();
+    return bytes;
+}
+
+// ------------------------------------------------- snapshots / compaction --
+
+// snapshot() is const, so one doc serves every iteration.
+void BM_Snapshot(benchmark::State& state) {
+    const churn_log& log = make_churn_log();
+    crdt::doc d(1);
+    (void)d.load(log.bytes);
+    std::vector<std::uint8_t> out;
+    std::int64_t bytes = 0;
+    for (auto _ : state) {
+        if (d.snapshot(out)) state.SkipWithError("snapshot failed");
+        bytes += static_cast<std::int64_t>(out.size());
+    }
+    state.SetBytesProcessed(bytes);
+}
+BENCHMARK(BM_Snapshot)->Iterations(10)->Repetitions(3)->Unit(benchmark::kMicrosecond);
+
+// Compact mutates the doc, so each iteration loads a fresh copy
+// (paused) and times only the prune.
+void BM_Compact(benchmark::State& state) {
+    const churn_log& log = make_churn_log();
+    std::unique_ptr<crdt::doc> prev;
+    for (auto _ : state) {
+        state.PauseTiming();
+        prev.reset();
+        auto d = std::make_unique<crdt::doc>(1);
+        (void)d->load(log.bytes);
+        state.ResumeTiming();
+        if (d->compact(log.frontier)) state.SkipWithError("compact failed");
+        prev = std::move(d);
+    }
+}
+BENCHMARK(BM_Compact)->Iterations(10)->Repetitions(3)->Unit(benchmark::kMicrosecond);
+
+// Save after a full-frontier compact: the pruned log only.
+void BM_SaveCompacted(benchmark::State& state) {
+    const churn_log& log = make_churn_log();
+    crdt::doc d(1);
+    (void)d.load(log.bytes);
+    (void)d.compact(log.frontier);
+    std::vector<std::uint8_t> out;
+    std::int64_t bytes = 0;
+    for (auto _ : state) {
+        if (d.save(out)) state.SkipWithError("save failed");
+        bytes += static_cast<std::int64_t>(out.size());
+    }
+    state.SetBytesProcessed(bytes);
+}
+BENCHMARK(BM_SaveCompacted)->Iterations(10)->Repetitions(3)->Unit(benchmark::kMicrosecond);
+
+// Load the compacted save (compare with BM_LoadFresh).
+void BM_LoadCompacted(benchmark::State& state) {
+    const std::vector<std::uint8_t>& bytes = make_compacted_bytes();
+    std::unique_ptr<crdt::doc> prev;
+    for (auto _ : state) {
+        state.PauseTiming();
+        prev.reset();
+        auto d = std::make_unique<crdt::doc>(1);
+        state.ResumeTiming();
+        if (d->load(bytes)) state.SkipWithError("load failed");
+        prev = std::move(d);
+    }
+}
+BENCHMARK(BM_LoadCompacted)->Iterations(10)->Repetitions(3)->Unit(benchmark::kMicrosecond);
+
+// Load a snapshot into a fresh doc (compare with BM_LoadFresh).
+void BM_SnapshotLoad(benchmark::State& state) {
+    const std::vector<std::uint8_t>& bytes = make_snapshot_bytes();
+    std::unique_ptr<crdt::doc> prev;
+    for (auto _ : state) {
+        state.PauseTiming();
+        prev.reset();
+        auto d = std::make_unique<crdt::doc>(1);
+        state.ResumeTiming();
+        if (d->load_snapshot(bytes)) state.SkipWithError("load_snapshot failed");
+        prev = std::move(d);
+    }
+}
+BENCHMARK(BM_SnapshotLoad)->Iterations(10)->Repetitions(3)->Unit(benchmark::kMicrosecond);
+
+// ---------------------------------------------------------------- text --
+
 // Text: inserting a run as ONE op. 100 inserts of a 100-char run at
 // the tail — 10,000 characters, 100 ops. Compare with
 // BM_ListInsertCharPerChar, which builds the same 10,000 characters

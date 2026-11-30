@@ -1,5 +1,110 @@
 # crdtcxx performance
 
+## v0.7.0
+
+v0.7.0 adds snapshots and compaction (`docs/api.md`): a snapshot
+materializes the applied state into a compact byte form, and
+`compact()` prunes the op log and tombstoned nodes below a
+stable frontier, so a long-lived doc's log stops growing. The
+performance story of this version is the snapshot's size against
+the log's, and a regression the benchmark suite found in the
+first implementation and fixed. Numbers are medians of 3
+interleaved full runs (each run is itself the median of 3
+repetitions), g++ 13.3.0 Release, this machine, same harness as
+v0.6.0. The v0.6.0 column was re-measured in the same session,
+not copied from the v0.6.0 section below. The noise floor is the
+same as v0.6.0's: this VM's shared CPU moves single benchmarks
+by ±10% between runs, so any delta inside ±10% is noise unless a
+focused re-measurement says otherwise.
+
+### Before / after
+
+| Benchmark | v0.6.0 | v0.7.0 | Change |
+|---|---|---|---:|
+| MapPutNew (20k new keys) | 3.35M ops/s | 3.08M ops/s | -8% |
+| MapPutSame (20k overwrites) | 5.72M ops/s | 5.61M ops/s | -2% |
+| ListAppend (500, 2k list) | 3.38M ops/s | 3.29M ops/s | -3% |
+| ListInsertHead (500) | 2.02M ops/s | 2.14M ops/s | +6% |
+| ListInsertMiddle (500) | 179k ops/s | 172k ops/s | -3% |
+| ListRemoveHead (500) | 590k ops/s | 580k ops/s | -1% |
+| CounterInc (20k) | 5.56M ops/s | 5.76M ops/s | +4% |
+| CodecDecode (100k ops) | 10.45M ops/s | 11.24M ops/s | +7% |
+| Save (100k ops) | 27.88M ops/s | 28.84M ops/s | +3% |
+| LoadFresh (100k ops) | 2.11M ops/s | 2.20M ops/s | +4% |
+| LoadDuplicate (100k ops) | 4.23M ops/s | 4.17M ops/s | -2% |
+| IncrementalSave (10k new) | 2.93M ops/s | 3.27M ops/s | +12% |
+| IncrementalLoad (10k new) | 2.09M ops/s | 2.08M ops/s | 0% |
+| Dump (2k list) | 81.2 µs | 91.0 µs | -12% * |
+| TextInsertRun (100x 100-char) | 15.3 µs/op | 15.5 µs/op | -2% |
+| ListInsertCharPerChar (10k x 1-char) | 350 ns/op | 357 ns/op | -2% |
+| TextInsertLongPaste (1x 10k-char) | 1.17 ms/op | 1.20 ms/op | -3% |
+| TextDelete (100x 100-char) | 55.4 µs/op | 54.7 µs/op | +1% |
+| SingleOps100 (100 puts) | 246 ns/op | 269 ns/op | -8% |
+| Transaction100 (100 puts, one tx) | 629 ns/op | 649 ns/op | -3% |
+| Snapshot (churn doc) | — | 7.0 ms | new |
+| Compact (churn doc) | — | 49 ms | new |
+| SaveCompacted (churn doc) | — | 0.9 µs | new |
+| LoadCompacted (churn doc) | — | 0.5 µs | new |
+| SnapshotLoad (churn doc) | — | 6.1 ms | new |
+
+\* Dump is a 90 µs micro-benchmark on two nodes; -12% is the
+full-suite median, not a focused measurement. Focused
+re-measurement (back-to-back blocks of just Dump, 3 rounds)
+gives v0.6.0 medians of 127–155 µs and v0.7.0 of 137–147 µs —
+the distributions overlap, no reliable difference. Every other
+non-snapshot row is inside ±10%.
+
+### The headline: the snapshot is 6x smaller than the log, and compaction empties it
+
+The churn doc is the shape snapshots exist for: 99,002 ops
+whose visible state is small — 50,000 puts overwriting the same
+100 keys, 20,000 list appends followed by 19,000 head removes
+(1,000 elements survive), 10,000 counter increments collapsing
+into one slot. Its full save is 5,176,096 bytes; its snapshot is
+864,011 bytes, 6.0x smaller. The snapshot is not the visible
+state (the dump is 7,524 bytes): it carries the tombstoned list
+elements and the losing map puts' nodes, which convergence still
+needs — a snapshot is the applied state, not a compression of
+the dump. `compact()` at the full frontier takes 49 ms and
+empties the log (op_count 99,002 → 0); the save after compaction
+is 10 bytes and loads in 0.5 µs. Loading the snapshot into a
+fresh doc takes 6.1 ms, against 45 ms to load the full log —
+7.4x faster, and the doc it produces has an empty log, so its
+next save is 10 bytes too.
+
+### Regression: the snapshot codec cost save() 2x at -O3
+
+The first implementation put the snapshot codec in the same
+translation unit as the op-log codec (`src/codec.cxx`). `Save`
+slowed from 3.3 ms to 6.9 ms on the 100k-op log — a 2x regression
+on a path the release does not touch — while a standalone driver
+at -O2 measured both versions identically (7.5 ms). A bisection
+build with the snapshot functions stubbed out recovered the
+3.3 ms, and a hybrid build (v0.6.0 `doc.cxx` + v0.7.0
+`codec.cxx`) stayed slow, so the regression is in the codec
+unit, not the doc. The mechanism is inlining: in v0.6.0 the
+per-kind op encoders compile to ~1.9 KB each (the payload
+dispatch and the byte writer fully inlined); with the snapshot
+encoder in the same unit they compile to ~0.5 KB each (outline
+calls through the dispatch tables). The snapshot encoder calls
+the shared payload encoder, which changes the inliner's call-site
+accounting for the hot path. The fix splits the snapshot codec
+into its own unit (`src/snapshot_codec.cxx`), sharing only the
+byte writer/reader and the payload tag constants through
+`src/codec_util.hxx`, and encodes snapshot scalars with local
+helpers so the op codec's payload encoder keeps its call sites.
+`Save` is back to 3.3 ms (+3% vs v0.6.0 in the table above) and
+every other non-snapshot benchmark is inside the noise band.
+
+Memory and compile time: `sizeof(value)` is still 56,
+`sizeof(op)` is still 184, and the node is still 288 bytes. The
+op-log wire format version stays 1; saves are byte-identical to
+v0.6.0 (the 17-op crosscheck still hashes
+`8ef6c4743521cf6906c399170b25768f04a5d8424d019e44ce5bf7d683e29ee5`,
+845 bytes) and load on the v0.6.0 binary, while a v0.6.0 binary
+rejects snapshot bytes with a clean `bad_data` — see
+`docs/api.md`.
+
 ## v0.6.0
 
 v0.6.0 adds one feature — atomic multi-op transactions
