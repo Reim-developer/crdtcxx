@@ -566,13 +566,18 @@ std::error_code decode_ops(const std::uint8_t* data, std::size_t size,
             std::uint32_t group_size = 0;
             if (!r.u64(group_lamport) || !r.u32(group_size))
                 return make_error_code(errc::bad_data);
-            // A group has at least two members; the group id is the
-            // first member's op id, so the group lamport is <= this
-            // op's lamport and the member index (lamport - group
-            // lamport) is < the size. Anything else is corrupt.
+            // A group has at least two members, and the group id is
+            // the first member's op id, so the group lamport is <=
+            // this op's lamport. The member index is NOT bounded by
+            // the size: a text_insert member reserves one lamport
+            // per character, so a later member's lamport can sit far
+            // above the group lamport (a 5-char insert makes the
+            // next member's lamport jump by 5). The index is not
+            // needed anywhere — member order is lamport order, and
+            // completeness is held == size — so it is neither stored
+            // nor validated. Anything else is corrupt.
             if (group_lamport == 0 || group_size < 2 ||
-                group_lamport > o.id.lamport ||
-                o.id.lamport - group_lamport >= group_size)
+                group_lamport > o.id.lamport)
                 return make_error_code(errc::bad_data);
             o.group = op_id{group_lamport, o.id.actor};
             o.group_size = group_size;

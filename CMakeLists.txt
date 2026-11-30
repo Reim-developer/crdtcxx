@@ -46,6 +46,7 @@ if(CRDTCXX_BUILD_TESTS)
         tests/test_malformed.cxx
         tests/test_patches.cxx
         tests/test_text.cxx
+        tests/test_transaction.cxx
     )
     target_link_libraries(crdtcxx_tests PRIVATE crdtcxx GTest::gtest_main)
     # test_patches.cxx / test_text.cxx share the test-only UTF-8

@@ -169,11 +169,14 @@ struct op {
     // member op of the group this op belongs to, and the group's size.
     // Both are {0,0} / 0 for a plain (ungrouped) op. The group id is
     // the first member's op id, so it needs no new id space and every
-    // replica can derive it from the first member; the member index
-    // is derivable too (member lamports are consecutive), so it is
-    // not stored. group_size sits right after `kind` so it reuses
-    // the padding the kind byte already leaves; the group id is the
-    // 16 bytes the size grows by.
+    // replica can derive it from the first member. Member lamports
+    // increase strictly (each member's lamport is above the previous
+    // member's — a text_insert member reserves one lamport per
+    // character, so the gap can be wider than 1), so member order is
+    // lamport order and the member index needs no storage: it is
+    // neither stored nor validated. group_size sits right after
+    // `kind` so it reuses the padding the kind byte already leaves;
+    // the group id is the 16 bytes the size grows by.
     std::uint32_t group_size = 0;
     op_id group{};
     op_id parent{};  // map_put/map_remove/list_insert/list_remove

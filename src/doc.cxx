@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <charconv>
+#include <functional>
 #include <limits>
 #include <map>
 #include <new>
@@ -1296,13 +1297,23 @@ struct doc::impl {
     // Drop a whole group: erase its members from pending_ (+ ids)
     // and the map entry. Used when a member is malformed — a group
     // with a corrupt member can never apply anywhere.
+    // Erase pending_ entries by index, highest first. The index
+    // list may be in any order — retry_group sorts its indices by
+    // op id (lamport order) for processing, NOT by index — so
+    // sort a copy numerically: erasing a low index first shifts
+    // the higher ones, and the erase would remove the wrong
+    // elements (a member of another group, or past the end).
+    void erase_pending_indices(std::vector<std::size_t> idxs) {
+        std::sort(idxs.begin(), idxs.end(), std::greater<std::size_t>());
+        for (std::size_t i : idxs)
+            pending_.erase(pending_.begin() +
+                           static_cast<std::ptrdiff_t>(i));
+    }
+
     void erase_group(const detail::op_id& gid,
                      const std::vector<std::size_t>& idxs) {
-        for (auto it = idxs.rbegin(); it != idxs.rend(); ++it) {
-            pending_ids_.erase(pending_[*it].id);
-            pending_.erase(pending_.begin() +
-                           static_cast<std::ptrdiff_t>(*it));
-        }
+        for (std::size_t i : idxs) pending_ids_.erase(pending_[i].id);
+        erase_pending_indices(idxs);
         groups_.erase(gid);
     }
 
@@ -1354,9 +1365,7 @@ struct doc::impl {
             ids.push_back(pending_[i].id);
             members.push_back(std::move(pending_[i]));
         }
-        for (auto it = idxs.rbegin(); it != idxs.rend(); ++it)
-            pending_.erase(pending_.begin() +
-                           static_cast<std::ptrdiff_t>(*it));
+        erase_pending_indices(idxs);
         for (const detail::op_id& id : ids) pending_ids_.erase(id);
         groups_.erase(gid);
         for (std::size_t k = 0; k < members.size(); ++k) {

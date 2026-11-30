@@ -631,6 +631,116 @@ std::string string_at(crdt::doc& d, const crdt::path& p) {
     return std::get<std::string>(v.data);
 }
 
+void do_random_tx(crdt::doc& d, std::mt19937_64& rng) {
+    // Stage 2-4 random mutations into a transaction and commit it
+    // as one group. Staging failures are expected — a staged op may
+    // invalidate a later staged op's target (the slots were
+    // collected from the doc before the transaction, and the scratch
+    // moves under them) — and are skipped, not asserted; the op
+    // simply does not join the transaction. The commit itself must
+    // succeed: the staged intents were validated against the
+    // scratch, and nothing mutates the doc between staging and
+    // commit. This is the transaction extension of the mirror
+    // property: concurrent transactions, transactions interleaved
+    // with single ops, and groups split across the shuffled slices
+    // in the sync phase.
+    crdt::value root;
+    ASSERT_FALSE(d.get({}, root));
+    slots s;
+    collect(root, {}, s);
+    auto tx = d.begin_transaction();
+    const int count = 2 + static_cast<int>(rng() % 3);  // 2..4
+    for (int i = 0; i < count; ++i) {
+        const int action = static_cast<int>(rng() % 8);
+        std::error_code ec;
+        switch (action) {
+            case 0:
+            case 1: {
+                const crdt::path& parent = s.maps[pick(rng, s.maps.size())];
+                ec = tx.put(parent, random_key(rng), random_scalar(rng));
+                break;
+            }
+            case 2: {
+                const crdt::path& parent = s.maps[pick(rng, s.maps.size())];
+                const int which = static_cast<int>(rng() % 3);
+                if (which == 0) ec = tx.make_map(parent, random_key(rng));
+                else if (which == 1) ec = tx.make_list(parent, random_key(rng));
+                else ec = tx.put_counter(parent, random_key(rng));
+                break;
+            }
+            case 3: {
+                if (s.lists.empty()) {
+                    ec = tx.put({}, random_key(rng), random_scalar(rng));
+                    break;
+                }
+                const crdt::path& parent = s.lists[pick(rng, s.lists.size())];
+                crdt::value list_v;
+                if (d.get(parent, list_v)) break;  // parent gone: skip
+                const std::size_t size =
+                    std::get<crdt::value::list>(list_v.data).size();
+                ec = tx.insert(parent, pick(rng, size + 1),
+                               random_scalar(rng));
+                break;
+            }
+            case 4: {
+                if (s.counters.empty()) {
+                    ec = tx.put_counter({}, random_key(rng));
+                    break;
+                }
+                ec = tx.increment(s.counters[pick(rng, s.counters.size())],
+                                  static_cast<std::int64_t>(rng() % 7) - 3);
+                break;
+            }
+            case 5: {
+                if (s.removable.empty()) {
+                    ec = tx.put({}, random_key(rng), random_scalar(rng));
+                    break;
+                }
+                ec = tx.remove(s.removable[pick(rng, s.removable.size())]);
+                break;
+            }
+            case 6: {
+                // Type into a text node (or create one). On a plain
+                // scalar this is a type error — the op just does not
+                // join the transaction.
+                if (s.strings.empty()) {
+                    const crdt::path& parent =
+                        s.maps[pick(rng, s.maps.size())];
+                    ec = tx.make_text(parent, random_key(rng));
+                    break;
+                }
+                const crdt::path& target =
+                    s.strings[pick(rng, s.strings.size())];
+                const std::string cur = string_at(d, target);
+                const std::size_t count = crdt_test::utf8_count(cur);
+                ec = tx.insert_text(target, pick(rng, count + 1),
+                                    random_text_run(rng));
+                break;
+            }
+            default: {
+                if (s.strings.empty()) {
+                    const crdt::path& parent =
+                        s.maps[pick(rng, s.maps.size())];
+                    ec = tx.make_text(parent, random_key(rng));
+                    break;
+                }
+                const crdt::path& target =
+                    s.strings[pick(rng, s.strings.size())];
+                const std::string cur = string_at(d, target);
+                const std::size_t count = crdt_test::utf8_count(cur);
+                const std::size_t at = pick(rng, count + 1);
+                ec = tx.delete_text(target, at,
+                                    pick(rng, count - at + 1));
+                break;
+            }
+        }
+        // A staging failure just means this op does not join the
+        // transaction; the rest still stage.
+        (void)ec;
+    }
+    ASSERT_FALSE(tx.commit());
+}
+
 void do_random_op(crdt::doc& d, std::mt19937_64& rng) {
     crdt::value root;
     ASSERT_FALSE(d.get({}, root));
@@ -695,6 +805,12 @@ void do_random_op(crdt::doc& d, std::mt19937_64& rng) {
                 ec = d.put_counter(parent, random_key(rng));
             }
             break;
+        }
+        case 9: {
+            // A transaction: 2-4 staged mutations, committed as one
+            // group (see do_random_tx).
+            do_random_tx(d, rng);
+            return;
         }
         case 10: {
             // Create a text node in a random map.
