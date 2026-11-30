@@ -102,6 +102,20 @@ struct node {
     enum class kind { map, list, counter } type = kind::map;
     op_id id{};
 
+    // Where this node sits in the tree, for visible-path resolution
+    // (see doc.cxx node_path): the container that holds it, and the
+    // key (when the holder is a map) or the list element (when the
+    // holder is a list) that holds it. The root has holder_node ==
+    // nullptr. The links go STALE when the node leaves the visible
+    // tree (a lost LWW race, a remove, a tombstoned ancestor) — the
+    // walk verifies every link against the holder's current state
+    // and reports "not visible" instead of trusting them, so a stale
+    // link can never produce a wrong path.
+    struct list_element;  // defined below
+    node* holder_node = nullptr;
+    std::string holder_key;  // map-held: the key
+    list_element* holder_element = nullptr;  // list-held: the element
+
     struct map_entry {
         op_id last_op{};  // winning op for this key (LWW)
         bool removed = false;
@@ -155,6 +169,18 @@ struct node {
 
     // counter: actor -> (lamport of that actor's latest inc, its total)
     flat_map<std::uint64_t, std::pair<std::uint64_t, std::int64_t>, u64_hash> slots;
+
+    // The exact 128-bit running sum of the slot totals, maintained
+    // incrementally by apply_op (the only writer of slots) — see
+    // counter_value(). The (hi, lo) representation is the one the
+    // old slot-iterating counter_value() accumulated: the sum is
+    // hi * 2^64 + lo. Keeping it here makes counter_value() O(1)
+    // and the counter-increment patch delta O(1) instead of two
+    // full slot iterations on the mutation hot path. Exact 128-bit
+    // addition is associative, so the incremental sum always equals
+    // the iterated sum regardless of application order.
+    std::int64_t sum_hi = 0;
+    std::uint64_t sum_lo = 0;
 
     ~node() {
         for (auto& [key, e] : elements) {

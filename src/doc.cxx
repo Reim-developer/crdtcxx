@@ -4,11 +4,13 @@
 #include "arena.hxx"
 #include "internal.hxx"
 
+#include <algorithm>
 #include <charconv>
 #include <limits>
 #include <map>
 #include <new>
 #include <random>
+#include <type_traits>
 #include <unordered_set>
 
 namespace crdt {
@@ -74,6 +76,38 @@ value value_from_payload(const detail::payload& p) {
         case detail::payload_tag::list: return value{value::list{}};
     }
     return value{};
+}
+
+// Difference of two clamped counter values, without signed overflow:
+// the mathematical result always fits in int64 (a single op moves the
+// sum by at most its own delta), but the subtraction itself must not
+// overflow, so do it in unsigned arithmetic and convert back.
+std::int64_t clamped_diff(std::int64_t after, std::int64_t before) noexcept {
+    const std::uint64_t diff = static_cast<std::uint64_t>(after) -
+                               static_cast<std::uint64_t>(before);
+    if (diff == (std::uint64_t{1} << 63))
+        return (std::numeric_limits<std::int64_t>::min)();
+    if (diff < (std::uint64_t{1} << 63))
+        return static_cast<std::int64_t>(diff);
+    return -static_cast<std::int64_t>((~diff) + 1);
+}
+
+patch_kind put_kind(detail::payload_tag tag) {
+    switch (tag) {
+        case detail::payload_tag::map: return patch_kind::make_map;
+        case detail::payload_tag::list: return patch_kind::make_list;
+        case detail::payload_tag::counter: return patch_kind::make_counter;
+        default: return patch_kind::put;
+    }
+}
+
+patch_kind insert_kind(detail::payload_tag tag) {
+    switch (tag) {
+        case detail::payload_tag::map: return patch_kind::make_map;
+        case detail::payload_tag::list: return patch_kind::make_list;
+        case detail::payload_tag::counter: return patch_kind::make_counter;
+        default: return patch_kind::insert;
+    }
 }
 
 std::string quote_string(const std::string& s) {
@@ -156,30 +190,20 @@ std::int64_t saturating_add(std::int64_t a, std::int64_t b) noexcept {
     return a + b;
 }
 
-std::int64_t node::counter_value() const {
-    // The counter's value is the sum of its per-actor slot totals,
-    // clamped once to the int64 range. It must NOT be a pairwise
-    // saturating fold: saturating addition is not associative, so
-    // folding it over the hash table's iteration order made the value
-    // depend on the order ops were applied — a doc loaded from the
-    // wire (ops in wire order) and the same doc reloaded from its own
-    // save (ops in log order, sorted by op id) disagreed on a counter
-    // whose true sum overflows int64 (found by libFuzzer: the true
-    // sum is below INT64_MIN, but the fold reported INT64_MIN + 5,
-    // then INT64_MIN + 3 after a reload). Accumulate the exact sum in
-    // a 128-bit (hi, lo) pair instead — portable, no __int128, which
-    // MSVC lacks — and clamp once at the end. The result is a pure
-    // function of the op set, independent of application order.
-    std::int64_t hi = 0;
-    std::uint64_t lo = 0;
-    for (const auto& [actor, slot] : slots) {
-        (void)actor;
-        const std::int64_t v = slot.second;
-        const std::uint64_t uv = static_cast<std::uint64_t>(v);
-        const std::uint64_t next_lo = lo + uv;
-        hi += (v < 0 ? -1 : 0) + (next_lo < lo ? 1 : 0);
-        lo = next_lo;
-    }
+// Clamp the exact 128-bit sum (hi * 2^64 + lo) once to the int64
+// range. The clamp happens once, after an exact accumulation, and
+// never as a saturating fold: saturating addition is not
+// associative, so folding it over the hash table's iteration order
+// made the value depend on the order ops were applied — a doc
+// loaded from the wire (ops in wire order) and the same doc
+// reloaded from its own save (ops in log order, sorted by op id)
+// disagreed on a counter whose true sum overflows int64 (found by
+// libFuzzer: the true sum is below INT64_MIN, but the fold reported
+// INT64_MIN + 5, then INT64_MIN + 3 after a reload). Accumulate
+// the exact sum — now incrementally in the node's sum_hi/sum_lo,
+// which exact 128-bit addition keeps equal to the iterated sum
+// regardless of order — and clamp once at the end.
+std::int64_t clamp_128(std::int64_t hi, std::uint64_t lo) noexcept {
     const std::int64_t max = (std::numeric_limits<std::int64_t>::max)();
     const std::int64_t min = (std::numeric_limits<std::int64_t>::min)();
     if (hi > 0) return max;
@@ -193,6 +217,29 @@ std::int64_t node::counter_value() const {
         return static_cast<std::int64_t>(lo);
     }
     return min;  // hi < -1: the sum is below INT64_MIN
+}
+
+// Add/subtract a signed 64-bit value to/from the exact 128-bit
+// (hi, lo) accumulator. Both are exact — no overflow, no rounding
+// — so the running sum in a counter node always equals the sum the
+// old slot-iterating counter_value() computed. Portable, no
+// __int128, which MSVC lacks.
+void add_i64_to_128(std::int64_t& hi, std::uint64_t& lo, std::int64_t v) noexcept {
+    const std::uint64_t uv = static_cast<std::uint64_t>(v);
+    const std::uint64_t next_lo = lo + uv;
+    hi += (v < 0 ? -1 : 0) + (next_lo < lo ? 1 : 0);
+    lo = next_lo;
+}
+
+void sub_i64_from_128(std::int64_t& hi, std::uint64_t& lo, std::int64_t v) noexcept {
+    const std::uint64_t uv = static_cast<std::uint64_t>(v);
+    const std::uint64_t next_lo = lo - uv;
+    hi -= (v < 0 ? -1 : 0) + (next_lo > lo ? 1 : 0);
+    lo = next_lo;
+}
+
+std::int64_t node::counter_value() const {
+    return clamp_128(sum_hi, sum_lo);
 }
 
 }  // namespace detail
@@ -215,6 +262,126 @@ struct doc::impl {
     detail::flat_map<detail::op_id, detail::node*, detail::op_id_hash> nodes_;
     std::vector<detail::op> pending_;
     std::unordered_set<detail::op_id, detail::op_id_hash> pending_ids_;
+
+    // One queued visible-effect patch, in minimal form. The hot
+    // path stores ONLY what cannot be recovered at drain time:
+    //   - op: the op's id. Its kind, key, payload and parent chain
+    //     all come from the op log (log_ is never erased) when
+    //     take_patches() converts the record.
+    //   - delta: counter_inc only — the change in the clamped
+    //     counter value, computed at apply time from the counter's
+    //     running sum (O(1)); it cannot be recovered at drain time
+    //     without replaying the counter's history.
+    //   - list_index: list_insert/list_remove only — the element's
+    //     visible index at apply time. Indices shift as the list
+    //     changes, so they must be captured now.
+    //   - idx_begin/idx_count: the slice of patch_indices_ holding
+    //     the apply-time visible indices of the list-held ancestors
+    //     of the changed node, bottom-up. Map-held ancestors need
+    //     no entry: their keys come from the op log at drain time.
+    // The record is 40 bytes and trivially copyable. Records live
+    // in fixed-size blocks (see patch_blocks_): a record is written
+    // once and never moved. A plain vector would reallocate by
+    // doubling and move-construct every record on each growth —
+    // measured 2026-11-30 at ~190 ns per push for the old 96-byte
+    // string/variant record, and still ~2x40 bytes copied per
+    // record amortised for a trivially copyable one.
+    struct patch_record {
+        detail::op_id op;
+        std::int64_t delta = 0;
+        std::uint64_t list_index = 0;
+        std::uint32_t idx_begin = 0;
+        std::uint32_t idx_count = 0;
+    };
+    static_assert(std::is_trivially_copyable_v<patch_record>,
+                  "patch_record must stay trivially copyable: the "
+                  "mutation hot path pays for every copy");
+    static constexpr std::size_t kPatchBlockSize = 1024;
+    std::vector<std::unique_ptr<patch_record[]>> patch_blocks_;
+    std::size_t patch_count_ = 0;  // records across all blocks
+
+    std::size_t patch_size() const noexcept { return patch_count_; }
+
+    void patch_push(patch_record rec) {
+        // Allocate a block only when the write position runs past
+        // the blocks kept by patch_clear(); a cleared queue reuses
+        // its blocks from index 0, so the read order in
+        // take_patches() always matches the write order.
+        const std::size_t block = patch_count_ / kPatchBlockSize;
+        if (block >= patch_blocks_.size())
+            patch_blocks_.push_back(
+                std::make_unique<patch_record[]>(kPatchBlockSize));
+        patch_blocks_[block][patch_count_ % kPatchBlockSize] = rec;
+        ++patch_count_;
+    }
+
+    void patch_clear() noexcept { patch_count_ = 0; }  // blocks kept, as vector::clear keeps capacity
+    std::vector<std::uint64_t> patch_indices_;
+
+    // Record one visible-effect patch for a change caused by `o`
+    // at `base` (the container/counter the op acted on). `delta`
+    // is the clamped counter delta (counter_inc only, 0 otherwise);
+    // `list_index` is the apply-time visible index of the inserted
+    // or removed element (list ops only, 0 otherwise).
+    //
+    // `known_visible` is true only for local ops: every local
+    // mutation resolves its target through the visible tree
+    // (resolve_node/resolve_target check `removed` and index into
+    // `visible_`), so the base node is provably visible and its
+    // holder chain is intact. For those ops the walk only has to
+    // COLLECT the list indices the drain cannot recover — a
+    // map-held ancestor contributes no index (its key comes from
+    // the op log at drain time), so map steps are skipped entirely
+    // instead of touching the holder's entries table. That touch
+    // is the cold cache line a root-level list insert otherwise
+    // pays on every op (measured 2026-11-30: ListAppend -23%
+    // without it). Remote ops (load, retry_pending) pass false:
+    // their target may sit in an orphaned subtree, so the walk
+    // verifies every link against the holder's current state and
+    // records nothing when the effect is not visible.
+    void record_patch(detail::node* base, const detail::op& o,
+                      std::int64_t delta, std::uint64_t list_index,
+                      bool known_visible) {
+        const std::uint32_t begin =
+            static_cast<std::uint32_t>(patch_indices_.size());
+        bool visible = true;
+        detail::node* cur = base;
+        // The root is the only node with no holder; the loop ends
+        // there without a root() lookup on the hot path.
+        while (visible && cur->holder_node != nullptr) {
+            detail::node* holder = cur->holder_node;
+            if (holder->type == detail::node::kind::map) {
+                if (!known_visible) {
+                    const auto* entry =
+                        holder->entries.find(cur->holder_key);
+                    if (entry == nullptr || entry->removed ||
+                        entry->child != cur)
+                        visible = false;
+                }
+            } else if (holder->type == detail::node::kind::list) {
+                detail::node::list_element* el = cur->holder_element;
+                if (el == nullptr) {
+                    visible = false;
+                } else if (!known_visible &&
+                           (el->child != cur || el->tombstoned)) {
+                    visible = false;
+                } else {
+                    patch_indices_.push_back(
+                        visible_index(holder, el->parent, el->id));
+                }
+            } else {
+                visible = false;  // a counter cannot hold a node
+            }
+            if (visible) cur = holder;
+        }
+        if (!visible) {
+            patch_indices_.resize(begin);  // drop the partial indices
+            return;
+        }
+        const std::uint32_t count = static_cast<std::uint32_t>(
+            patch_indices_.size() - begin);
+        patch_push(patch_record{o.id, delta, list_index, begin, count});
+    }
 
     impl() {
         auto* root = new (arena_.allocate(sizeof(detail::node),
@@ -349,7 +516,9 @@ struct doc::impl {
     // at the end — the parent has no visible descendants (any would
     // come after it), and no visible child of the parent can precede
     // it (a visible child would be such a descendant) — so no walk.
-    void add_visible(detail::node* list, detail::node::list_element* el) {
+    // Returns the element's visible index after linking (for the
+    // patch record: the index is only correct at apply time).
+    std::size_t add_visible(detail::node* list, detail::node::list_element* el) {
         std::size_t index = 0;
         if (el->parent != nullptr && !list->visible_.empty() &&
             el->parent == list->visible_.back()) {
@@ -373,17 +542,20 @@ struct doc::impl {
                                   static_cast<std::ptrdiff_t>(index),
                               el);
         ++list->version;
+        return index;
     }
 
     // Tombstone a visible element: drop it from the cached visible
     // sequence and bump the version (lazy counts go stale).
     // The element itself keeps its subtree (its children stay live).
-    void remove_visible(detail::node* list, detail::node::list_element* el) {
+    // Returns the element's visible index before removal.
+    std::size_t remove_visible(detail::node* list, detail::node::list_element* el) {
         const std::size_t index = visible_index(list, el->parent, el->id);
         list->visible_.erase(list->visible_.begin() +
                              static_cast<std::ptrdiff_t>(index));
         el->tombstoned = true;
         ++list->version;
+        return index;
     }
 
     // Resolve a path to a container node. Empty path = root.
@@ -474,8 +646,10 @@ struct doc::impl {
     // Apply one op. ok = applied; not_found = a dependency is missing
     // (caller buffers the op); invalid_argument = malformed op (caller
     // drops it). The op is NOT recorded in the log here; the caller does
-    // that after a successful apply.
-    std::error_code apply_op(const detail::op& o) {
+    // that after a successful apply. `known_visible` is true only when
+    // the caller resolved the op's target through the visible tree
+    // (local mutations); see record_patch.
+    std::error_code apply_op(const detail::op& o, bool known_visible = false) {
         switch (o.kind) {
             case detail::op_kind::map_put: {
                 detail::node* parent = find_node(o.parent);
@@ -497,12 +671,32 @@ struct doc::impl {
                 } else if (o.data.tag == detail::payload_tag::counter) {
                     child = create_node(o.id, detail::node::kind::counter);
                 }
+                if (child != nullptr) {
+                    // Where this node would be visible. The links go
+                    // stale if the put loses the LWW race; record_patch
+                    // verifies them, so a stale link never yields a
+                    // patch for an orphaned subtree.
+                    child->holder_node = parent;
+                    child->holder_key = o.key;
+                    child->holder_element = nullptr;
+                }
                 detail::node::map_entry& entry = parent->entries[o.key];
                 if (entry.last_op < o.id) {
+                    // Capture the visible "before" state: a winning
+                    // put carrying a scalar identical to the one
+                    // already visible changes nothing.
+                    const bool was_visible =
+                        entry.last_op.lamport != 0 && !entry.removed;
+                    const bool same_scalar =
+                        was_visible && child == nullptr &&
+                        entry.child == nullptr &&
+                        entry.scalar.tag == o.data.tag &&
+                        entry.scalar.scalar == o.data.scalar;
                     entry.last_op = o.id;
                     entry.removed = false;
                     entry.child = child;
                     if (child == nullptr) entry.scalar = o.data;
+                    if (!same_scalar) record_patch(parent, o, 0, 0, known_visible);
                 }
                 return std::error_code{};
             }
@@ -513,8 +707,15 @@ struct doc::impl {
                     return make_error_code(errc::invalid_argument);
                 detail::node::map_entry& entry = parent->entries[o.key];
                 if (entry.last_op < o.id) {
+                    // A remove only changes the visible tree when the
+                    // key was visible: removing a never-set or
+                    // already-removed key is a no-op (the entry is
+                    // default-constructed with last_op {0,0}).
+                    const bool was_visible =
+                        entry.last_op.lamport != 0 && !entry.removed;
                     entry.last_op = o.id;
                     entry.removed = true;
+                    if (was_visible) record_patch(parent, o, 0, 0, known_visible);
                 }
                 return std::error_code{};
             }
@@ -551,7 +752,13 @@ struct doc::impl {
                 stored->parent = o.after == detail::k_root_id
                                      ? nullptr
                                      : *parent->elements.find(o.after);
-                add_visible(parent, stored);
+                if (stored->child != nullptr) {
+                    stored->child->holder_node = parent;
+                    stored->child->holder_element = stored;
+                }
+                const std::size_t index = add_visible(parent, stored);
+                record_patch(parent, o, 0, static_cast<std::uint64_t>(index),
+                             known_visible);
                 return std::error_code{};
             }
             case detail::op_kind::list_remove: {
@@ -563,7 +770,11 @@ struct doc::impl {
                 if (found == nullptr)
                     return make_error_code(errc::not_found);
                 detail::node::list_element* el = *found;
-                if (!el->tombstoned) remove_visible(parent, el);
+                if (!el->tombstoned) {
+                    const std::size_t index = remove_visible(parent, el);
+                    record_patch(parent, o, 0, static_cast<std::uint64_t>(index),
+                                 known_visible);
+                }
                 return std::error_code{};
             }
             case detail::op_kind::counter_inc: {
@@ -572,7 +783,22 @@ struct doc::impl {
                 if (node->type != detail::node::kind::counter)
                     return make_error_code(errc::invalid_argument);
                 auto& slot = node->slots[o.id.actor];
-                if (o.id.lamport > slot.first) slot = {o.id.lamport, o.total};
+                if (o.id.lamport > slot.first) {
+                    // The visible change is the change in the clamped
+                    // value, not the op's delta: an older total for
+                    // this actor, or a saturating total, may leave
+                    // the visible value unchanged. Both clamps read
+                    // the counter's running sum (O(1)): no slot
+                    // iteration on the hot path.
+                    const std::int64_t before = node->counter_value();
+                    const std::int64_t old_total = slot.second;
+                    slot = {o.id.lamport, o.total};
+                    detail::sub_i64_from_128(node->sum_hi, node->sum_lo, old_total);
+                    detail::add_i64_to_128(node->sum_hi, node->sum_lo, o.total);
+                    const std::int64_t after = node->counter_value();
+                    const std::int64_t d = clamped_diff(after, before);
+                    if (d != 0) record_patch(node, o, d, 0, known_visible);
+                }
                 return std::error_code{};
             }
         }
@@ -615,7 +841,8 @@ struct doc::impl {
         o.parent = p->id;
         o.key = key;
         o.data = data;
-        if (const std::error_code ec = apply_op(o); ec) return ec;
+        // Local op: the parent was resolved through the visible tree.
+        if (const std::error_code ec = apply_op(o, true); ec) return ec;
         record(std::move(o));
         return std::error_code{};
     }
@@ -632,7 +859,8 @@ struct doc::impl {
         o.parent = p->id;
         o.after = index == 0 ? detail::k_root_id : seq[index - 1]->id;
         o.data = data;
-        if (const std::error_code ec = apply_op(o); ec) return ec;
+        // Local op: the parent was resolved through the visible tree.
+        if (const std::error_code ec = apply_op(o, true); ec) return ec;
         record(std::move(o));
         return std::error_code{};
     }
@@ -745,7 +973,8 @@ std::error_code doc::remove(const path& target) {
             o.parent = t.parent->id;
             o.target = t.element->id;
         }
-        if (const std::error_code ec = impl_->apply_op(o); ec) return ec;
+        // Local op: the target was resolved through the visible tree.
+        if (const std::error_code ec = impl_->apply_op(o, true); ec) return ec;
         impl_->record(std::move(o));
         return std::error_code{};
     });
@@ -772,7 +1001,8 @@ std::error_code doc::increment(const path& target, std::int64_t delta) {
         o.target = counter->id;
         o.delta = delta;
         o.total = detail::saturating_add(mine, delta);
-        if (const std::error_code ec = impl_->apply_op(o); ec) return ec;
+        // Local op: the counter was resolved through the visible tree.
+        if (const std::error_code ec = impl_->apply_op(o, true); ec) return ec;
         impl_->record(std::move(o));
         return std::error_code{};
     });
@@ -882,6 +1112,111 @@ std::error_code doc::load(const std::uint8_t* data, std::size_t size) {
 
 std::error_code doc::load(const std::vector<std::uint8_t>& bytes) {
     return load(bytes.data(), bytes.size());
+}
+
+std::error_code doc::take_patches(std::vector<patch>& out) {
+    return guard([&] {
+        if (!impl_) return make_error_code(errc::internal_error);
+        // Convert into a local vector first: if an allocation fails
+        // mid-conversion, out is untouched and the queue is intact
+        // for a later drain.
+        std::vector<patch> tmp;
+        tmp.reserve(impl_->patch_size());
+        for (std::size_t base = 0; base < impl_->patch_count_;
+             base += impl::kPatchBlockSize) {
+            const std::size_t block = base / impl::kPatchBlockSize;
+            const std::size_t n =
+                std::min(impl::kPatchBlockSize, impl_->patch_count_ - base);
+            for (std::size_t i = 0; i < n; ++i) {
+                const impl::patch_record& rec = impl_->patch_blocks_[block][i];
+            // The op lives in the log (log_ is never erased, and the
+            // op was recorded after it applied); it carries the kind,
+            // key and payload the record deliberately does not copy
+            // on the hot path.
+            const auto found = impl_->log_.find(rec.op);
+            if (found == impl_->log_.end())
+                return make_error_code(errc::internal_error);
+            const detail::op& o = found->second;
+            patch p;
+            // Rebuild the path from the op's parent chain. Segments
+            // are collected bottom-up, then reversed: a map-held
+            // ancestor contributes its creating op's key, a
+            // list-held ancestor contributes the apply-time index
+            // the record captured (indices shift, so they cannot be
+            // recomputed here). The chain follows the ops that
+            // created the containers, which is the path the change
+            // had when it applied — the mirror applies patches in
+            // order, so that is the path it needs even if a later op
+            // has since replaced an ancestor. Each step moves to a
+            // strictly smaller Lamport timestamp (a child op's parent
+            // is always created first), so the walk terminates; the
+            // step bound below is defence against a corrupt log.
+            path prefix;
+            std::size_t consumed = 0;
+            std::size_t steps = 0;
+            detail::op_id cur =
+                o.kind == detail::op_kind::counter_inc ? o.target : o.parent;
+            while (cur != detail::k_root_id) {
+                if (++steps > impl_->log_.size())
+                    return make_error_code(errc::internal_error);
+                const auto parent_found = impl_->log_.find(cur);
+                if (parent_found == impl_->log_.end())
+                    return make_error_code(errc::internal_error);
+                const detail::op& pop = parent_found->second;
+                if (pop.kind == detail::op_kind::map_put) {
+                    prefix.push_back(path_segment::key_of(pop.key));
+                    cur = pop.parent;
+                } else if (pop.kind == detail::op_kind::list_insert) {
+                    if (consumed >= rec.idx_count)
+                        return make_error_code(errc::internal_error);
+                    prefix.push_back(path_segment::index_of(
+                        static_cast<std::size_t>(
+                            impl_->patch_indices_[rec.idx_begin + consumed])));
+                    ++consumed;
+                    cur = pop.parent;
+                } else {
+                    // A node is only ever created by a map_put or a
+                    // list_insert; anything else means a corrupt log.
+                    return make_error_code(errc::internal_error);
+                }
+            }
+            if (consumed != rec.idx_count)
+                return make_error_code(errc::internal_error);
+            p.target.assign(prefix.rbegin(), prefix.rend());
+            switch (o.kind) {
+                case detail::op_kind::map_put:
+                    p.kind = put_kind(o.data.tag);
+                    p.target.push_back(path_segment::key_of(o.key));
+                    p.new_value = value_from_payload(o.data);
+                    break;
+                case detail::op_kind::map_remove:
+                    p.kind = patch_kind::remove;
+                    p.target.push_back(path_segment::key_of(o.key));
+                    break;
+                case detail::op_kind::list_insert:
+                    p.kind = insert_kind(o.data.tag);
+                    p.target.push_back(path_segment::index_of(
+                        static_cast<std::size_t>(rec.list_index)));
+                    p.new_value = value_from_payload(o.data);
+                    break;
+                case detail::op_kind::list_remove:
+                    p.kind = patch_kind::remove;
+                    p.target.push_back(path_segment::index_of(
+                        static_cast<std::size_t>(rec.list_index)));
+                    break;
+                case detail::op_kind::counter_inc:
+                    p.kind = patch_kind::counter_inc;
+                    p.delta = rec.delta;
+                    break;
+            }
+            tmp.push_back(std::move(p));
+            }
+        }
+        out = std::move(tmp);
+        impl_->patch_clear();
+        impl_->patch_indices_.clear();
+        return std::error_code{};
+    });
 }
 
 }  // namespace crdt

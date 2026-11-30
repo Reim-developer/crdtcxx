@@ -39,6 +39,33 @@ struct path_segment {
 // Indices address the *visible* list (tombstoned elements excluded).
 using path = std::vector<path_segment>;
 
+// One visible change to the tree, as reported by doc::take_patches().
+// A patch describes what the VISIBLE tree actually changed: a losing
+// LWW put, a remove of a missing element, a duplicate op, or an
+// increment that leaves the counter's clamped value unchanged
+// produces no patch. Patches are reported in apply order; list
+// indices are the visible indices at the moment the change applied,
+// so a consumer that applies them in order to its own view of the
+// tree (starting from the state before the drained batch) reproduces
+// the document's visible state exactly.
+enum class patch_kind {
+    put,           // map key set to a scalar; new_value is the scalar
+    make_map,      // a map appeared; new_value is an empty map
+    make_list,     // a list appeared; new_value is an empty list
+    make_counter,  // a counter appeared; new_value is counter(0)
+    insert,        // a scalar was inserted into a list; new_value is it
+    remove,        // a map key or list element disappeared
+    counter_inc    // a counter changed; delta is the signed change
+};
+
+struct patch {
+    patch_kind kind = patch_kind::put;
+    path target;  // full path from the root to the changed node
+    value new_value;  // put/insert/make_*: the new value (unused for remove)
+    std::int64_t delta = 0;  // counter_inc only: signed change in value
+    bool operator==(const patch&) const = default;
+};
+
 // A CRDT document: a JSON-like tree (maps, ordered lists, scalars,
 // counters) replicated by an op log. All replicas that have applied the
 // same set of ops hold the same visible state, regardless of the order
@@ -119,6 +146,17 @@ public:
     // the next load(). Malformed bytes are a clean bad_data error.
     std::error_code load(const std::uint8_t* data, std::size_t size);
     std::error_code load(const std::vector<std::uint8_t>& bytes);
+
+    // -- change observation --
+    // Drain the visible-effect patches accumulated since the last
+    // drain, in apply order. Both local mutations and remote ops
+    // applied by load() are reported here, and only here, so a patch
+    // is never reported twice. Draining clears the queue; a second
+    // drain with no intervening change returns an empty vector.
+    // Undrained patches are retained (one record per applied op, the
+    // same order of magnitude as the op log itself), so drain
+    // regularly in a long-lived process.
+    std::error_code take_patches(std::vector<patch>& out);
 
 private:
     struct impl;
