@@ -110,25 +110,34 @@ struct node {
         // RGA order maintenance (see doc.cpp): this element's children,
         // sorted by id descending (the RGA sibling order), and the
         // number of visible elements in this element's subtree
-        // (itself, if live, plus visible descendants). Both are kept
-        // up to date by apply_op on every list insert/remove, so the
-        // visible sequence never needs a full rebuild. `parent` is the
-        // element this one was inserted after (nullptr for root
-        // children): the ancestor walks in doc.cpp chase pointers,
-        // never map lookups, so they stay cheap even on a 100k-deep
-        // append chain.
+        // (itself, if live, plus visible descendants). The count is
+        // LAZY: `count_cache` is valid only when `count_version`
+        // equals the list node's version, which apply_op bumps on
+        // every insert/remove. A walk only ever reads counts at branch
+        // points (a chain's single child is always the child on the
+        // path, so its count is never summed), so lazy counts cost
+        // nothing on append chains — the shape that eager counts made
+        // 26x slower to load. `parent` is the element this one was
+        // inserted after (nullptr for root children): the ancestor
+        // walks chase pointers, never map lookups.
         list_element* parent = nullptr;
         std::vector<list_element*> children;
-        std::size_t visible_subtree = 1;
+        std::size_t count_cache = 0;
+        // Invalid until a count is computed for the list's current
+        // version; max() never equals a real version.
+        std::uint64_t count_version = (std::numeric_limits<std::uint64_t>::max)();
     };
     std::unordered_map<op_id, list_element, op_id_hash> elements;  // list
 
     // The visible sequence (live elements in RGA order), maintained
     // incrementally by apply_op. Pointers stay valid: elements live in
     // a node-based map and are never moved. The root's children, sorted
-    // by id descending, back the same order computation.
+    // by id descending, back the same order computation. `version` is
+    // the list's mutation clock: it bumps on every insert/remove and
+    // stamps the lazy subtree-count caches (see doc.cpp).
     std::vector<list_element*> visible_;
     std::vector<list_element*> root_children;
+    std::uint64_t version = 0;
 
     // counter: actor -> (lamport of that actor's latest inc, its total)
     std::unordered_map<std::uint64_t, std::pair<std::uint64_t, std::int64_t>> slots;

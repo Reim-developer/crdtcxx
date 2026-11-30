@@ -215,20 +215,49 @@ struct doc::impl {
         if (o.id.lamport > clock) clock = o.id.lamport;
     }
 
+    // Visible count of an element's subtree (itself, if live, plus
+    // visible descendants), memoized per list version. Computed
+    // iteratively (post-order over an explicit stack, so a 100k-deep
+    // chain cannot overflow the call stack) and cached: within one
+    // version each element's count is computed at most once, and a
+    // chain's counts are never read at all (see visible_index), so
+    // this costs nothing on append workloads.
+    std::vector<detail::node::list_element*> count_scratch_;
+    std::size_t subtree_count(detail::node* list, detail::node::list_element* el) {
+        if (el->count_version == list->version) return el->count_cache;
+        count_scratch_.clear();
+        count_scratch_.push_back(el);
+        for (std::size_t head = 0; head < count_scratch_.size(); ++head) {
+            detail::node::list_element* cur = count_scratch_[head];
+            for (detail::node::list_element* c : cur->children) {
+                if (c->count_version != list->version) count_scratch_.push_back(c);
+            }
+        }
+        // Pre-order above, so reverse is children-before-parents.
+        for (auto it = count_scratch_.rbegin(); it != count_scratch_.rend(); ++it) {
+            detail::node::list_element* cur = *it;
+            if (cur->count_version == list->version) continue;
+            std::size_t n = cur->tombstoned ? 0 : 1;
+            for (detail::node::list_element* c : cur->children) n += c->count_cache;
+            cur->count_cache = n;
+            cur->count_version = list->version;
+        }
+        return el->count_cache;
+    }
+
     // Visible index of a child under `parent`: the position in the
     // list's visible sequence where an element with id `child`,
     // inserted after `parent`, belongs (for a new element) or sits
     // (for an existing one). RGA order is a pre-order traversal with
     // siblings by id descending, so the index is the count of visible
     // elements that precede it: at each level, the visible subtrees
-    // of higher-id siblings plus 1 for each visible ancestor.
-    // The walk chases parent pointers (O(depth), no map lookups).
-    // `bump` folds the ancestor visible-subtree maintenance into the
-    // same pass: an ancestor's own count is never summed on its own
-    // level (the scan stops at the child on the path), so bumping it
-    // mid-walk cannot change the index. +1 inserts, -1 removes.
+    // of higher-id siblings plus 1 for each visible ancestor. The
+    // walk chases parent pointers (O(depth), no map lookups) and
+    // reads a subtree count only at a branch point: a chain's single
+    // child is always the child on the path, so the scan breaks
+    // before summing anything.
     std::size_t visible_index(detail::node* list, detail::node::list_element* parent,
-                              const detail::op_id& child, int bump) {
+                              const detail::op_id& child) {
         std::size_t index = 0;
         detail::op_id child_id = child;
         detail::node::list_element* cur = parent;
@@ -237,15 +266,10 @@ struct doc::impl {
                 cur == nullptr ? &list->root_children : &cur->children;
             for (detail::node::list_element* s : *siblings) {
                 if (!(child_id < s->id)) break;  // siblings sorted id-desc
-                index += s->visible_subtree;
+                index += subtree_count(list, s);
             }
             if (cur == nullptr) break;
             if (!cur->tombstoned) index += 1;
-            if (bump > 0) {
-                cur->visible_subtree += 1;
-            } else if (bump < 0) {
-                cur->visible_subtree -= 1;
-            }
             child_id = cur->id;
             cur = cur->parent;
         }
@@ -253,12 +277,22 @@ struct doc::impl {
     }
 
     // Link a freshly created element into the RGA order: sorted
-    // children of its parent, +1 to every ancestor's visible-subtree
-    // count, and an insert into the cached visible sequence. The
-    // index is computed before linking, so the walk never sees the
-    // new element itself.
+    // children of its parent, an insert into the cached visible
+    // sequence, and a version bump (which invalidates the lazy
+    // subtree-count caches). The index is computed before linking,
+    // so the walk never sees the new element itself. Fast path: when
+    // the parent is the last visible element, the new element goes
+    // at the end — the parent has no visible descendants (any would
+    // come after it), and no visible child of the parent can precede
+    // it (a visible child would be such a descendant) — so no walk.
     void add_visible(detail::node* list, detail::node::list_element* el) {
-        const std::size_t index = visible_index(list, el->parent, el->id, +1);
+        std::size_t index = 0;
+        if (el->parent != nullptr && !list->visible_.empty() &&
+            el->parent == list->visible_.back()) {
+            index = list->visible_.size();
+        } else {
+            index = visible_index(list, el->parent, el->id);
+        }
         std::vector<detail::node::list_element*>* siblings =
             el->parent == nullptr ? &list->root_children : &el->parent->children;
         std::size_t lo = 0, hi = siblings->size();
@@ -274,17 +308,18 @@ struct doc::impl {
         list->visible_.insert(list->visible_.begin() +
                                   static_cast<std::ptrdiff_t>(index),
                               el);
+        ++list->version;
     }
 
     // Tombstone a visible element: drop it from the cached visible
-    // sequence and -1 from every ancestor's visible-subtree count.
+    // sequence and bump the version (lazy counts go stale).
     // The element itself keeps its subtree (its children stay live).
     void remove_visible(detail::node* list, detail::node::list_element* el) {
-        const std::size_t index = visible_index(list, el->parent, el->id, -1);
+        const std::size_t index = visible_index(list, el->parent, el->id);
         list->visible_.erase(list->visible_.begin() +
                              static_cast<std::ptrdiff_t>(index));
-        el->visible_subtree -= 1;
         el->tombstoned = true;
+        ++list->version;
     }
 
     // Resolve a path to a container node. Empty path = root.
