@@ -4,7 +4,12 @@
 //   /tmp/crdt-bench/crdtcxx_memory
 #include "crdtcxx/crdtcxx.hxx"
 
+#ifdef _WIN32
+#include <psapi.h>
+#include <windows.h>
+#else
 #include <sys/resource.h>
+#endif
 
 #include <cstdio>
 #include <cstdint>
@@ -18,9 +23,19 @@ using crdt::path_segment;
 crdt::path k(const char* a) { return {path_segment::key_of(a)}; }
 
 long peak_rss_kb() {
+#ifdef _WIN32
+    // Windows: PeakWorkingSetSize is in bytes.
+    PROCESS_MEMORY_COUNTERS counters{};
+    if (!GetProcessMemoryInfo(GetCurrentProcess(), &counters,
+                              sizeof(counters))) {
+        return -1;
+    }
+    return static_cast<long>(counters.PeakWorkingSetSize / 1024);
+#else
     struct rusage usage {};
     if (getrusage(RUSAGE_SELF, &usage) != 0) return -1;
     return static_cast<long>(usage.ru_maxrss);  // Linux: KiB
+#endif
 }
 
 }  // namespace

@@ -109,6 +109,10 @@ if(CRDTCXX_BUILD_BENCHMARKS)
 
     add_executable(crdtcxx_memory bench/memory.cxx)
     target_link_libraries(crdtcxx_memory PRIVATE crdtcxx)
+    if(WIN32)
+        # GetProcessMemoryInfo lives in psapi.
+        target_link_libraries(crdtcxx_memory PRIVATE psapi)
+    endif()
     if(MSVC)
         target_compile_options(crdtcxx_memory PRIVATE /W4 /WX)
     else()
