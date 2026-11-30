@@ -313,6 +313,26 @@ struct doc::impl {
     };
     std::map<detail::op_id, group_state> groups_;
 
+    // The pruned frontier: actor -> highest lamport whose effects
+    // are already reflected in the materialized state (from
+    // compact() or a loaded snapshot). Ops at or below it are
+    // duplicates when they arrive (see doc::load). Empty — all
+    // zeros — until the doc is compacted or loaded from a snapshot.
+    std::map<std::uint64_t, std::uint64_t> pruned_frontier_;
+    // Generation: bumped by compact() and load_snapshot(). The
+    // transaction's fast path trusts the staging validation only
+    // while the op count AND the generation are unchanged —
+    // compact() shrinks the log, so the count alone is no longer a
+    // sound "changed" watermark.
+    std::uint64_t generation_ = 0;
+    // Nodes dropped by compact(): tombstoned subtree roots and
+    // their descendants, plus nodes an op created into a pruned
+    // parent. The node table has no erase, so a dropped node stays
+    // in it with its members freed; find_node() treats an id in
+    // this set as absent, and validate_op/apply_op take the pruned
+    // path for ops acting on one.
+    detail::flat_set<detail::op_id, detail::op_id_hash> pruned_nodes_;
+
     // True while a transaction is open on this doc (see
     // doc::begin_transaction). The transaction clears it on commit
     // or discard; a second begin while it is set fails.
@@ -321,8 +341,9 @@ struct doc::impl {
     // One queued visible-effect patch, in minimal form. The hot
     // path stores ONLY what cannot be recovered at drain time:
     //   - op: the op's id. Its kind, key, payload and parent chain
-    //     all come from the op log (log_ is never erased) when
-    //     take_patches() converts the record.
+    //     all come from the op log when take_patches() converts the
+    //     record (compact() drops the record before pruning its
+    //     op, so the op is always there at drain time).
     //   - list_index: list/text ops only — the element's visible
     //     index at apply time. Indices shift as the list changes,
     //     so they must be captured now.
@@ -495,7 +516,15 @@ struct doc::impl {
         arena_.clear();
     }
 
+    // True when the node was dropped by compact() (see
+    // pruned_nodes_): it is gone, even though its (emptied) entry
+    // still sits in the node table.
+    bool is_pruned(const detail::op_id& id) const noexcept {
+        return pruned_nodes_.contains(id);
+    }
+
     detail::node* find_node(const detail::op_id& id) {
+        if (is_pruned(id)) return nullptr;
         auto* found = nodes_.find(id);
         return found == nullptr ? nullptr : *found;
     }
@@ -828,7 +857,9 @@ struct doc::impl {
     // in the group overlay (created by an earlier member). `parent`
     // is the node resolve_node returned (null when the parent exists
     // only in the overlay); `parent_id` is used for the overlay
-    // lookup.
+    // lookup. A tombstoned element dropped by compact() stays in
+    // the table as a husk (see compact), so it is found here and a
+    // late op referencing it applies instead of waiting forever.
     bool element_exists(detail::node* parent, const detail::op_id& parent_id,
                         const detail::op_id& el, const group_overlay* ov) {
         if (parent != nullptr) {
@@ -864,6 +895,36 @@ struct doc::impl {
         // ops, the counter itself for counter_inc.
         const detail::op_id& acted =
             o.kind == detail::op_kind::counter_inc ? o.target : o.parent;
+        // A pruned node is gone: the op's effect is invisible, so
+        // it validates as a no-op. Only the checks that do not need
+        // the node's contents still apply — a text_insert must
+        // carry a valid UTF-8 run whose lamports cover it, and a
+        // text_delete must name targets. The character-overlap
+        // check is skipped: the pruned characters are gone, and a
+        // well-formed op cannot overlap them (one actor's
+        // reservations are disjoint by construction), so there is
+        // nothing to overlap against.
+        if (is_pruned(acted)) {
+            if (resolved != nullptr) *resolved = nullptr;
+            if (o.kind == detail::op_kind::text_insert) {
+                if (o.data.tag != detail::payload_tag::string)
+                    return make_error_code(errc::invalid_argument);
+                const std::string& run =
+                    std::get<std::string>(o.data.scalar);
+                if (!detail::utf8_valid(run))
+                    return make_error_code(errc::invalid_argument);
+                const std::size_t n = detail::utf8_count(run);
+                if (n != 0 && o.id.lamport < n)
+                    return make_error_code(errc::invalid_argument);
+                return std::error_code{};
+            }
+            if (o.kind == detail::op_kind::text_delete) {
+                if (o.targets == nullptr || o.targets->empty())
+                    return make_error_code(errc::invalid_argument);
+                return std::error_code{};
+            }
+            return std::error_code{};
+        }
         detail::node::kind kind;
         detail::node* node = nullptr;
         if (!resolve_node(acted, ov, kind, &node))
@@ -988,6 +1049,21 @@ struct doc::impl {
         detail::node* resolved = nullptr;
         if (const std::error_code ec = validate_op(o, nullptr, &resolved); ec)
             return ec;
+        // An op into a pruned node has no visible effect: its
+        // parent is gone, so nothing it does can be seen. Apply it
+        // as a no-op. A node it creates is pruned too — it can
+        // never become visible, its parent being gone — so its id
+        // is recorded here and no node is materialized for it.
+        const detail::op_id& acted =
+            o.kind == detail::op_kind::counter_inc ? o.target : o.parent;
+        if (is_pruned(acted)) {
+            detail::node::kind kind;
+            if ((o.kind == detail::op_kind::map_put ||
+                 o.kind == detail::op_kind::list_insert) &&
+                node_kind_for_tag(o.data.tag, kind))
+                pruned_nodes_.insert(o.id);
+            return std::error_code{};
+        }
         switch (o.kind) {
             case detail::op_kind::map_put: {
                 detail::node* parent = resolved;
@@ -1405,6 +1481,24 @@ struct doc::impl {
         return true;
     }
 
+    // True when a pending op (or a member of a group held in
+    // pending_) depends on the op with this id: it is the parent,
+    // the after element, the target, or one of the text_delete
+    // targets of a pending op. An op that is such a dependency is
+    // not a duplicate even when its id is below the pruned
+    // frontier — it was never applied, so its effect is not in the
+    // state, and the pending op needs it to apply.
+    bool op_needed_by_pending(const detail::op_id& id) const {
+        for (const detail::op& p : pending_) {
+            if (p.parent == id || p.after == id || p.target == id)
+                return true;
+            if (p.targets != nullptr)
+                for (const detail::op_id& t : *p.targets)
+                    if (t == id) return true;
+        }
+        return false;
+    }
+
     void retry_pending() {
         bool progress = true;
         while (progress) {
@@ -1450,6 +1544,611 @@ struct doc::impl {
                 }
             }
         }
+    }
+
+    // The doc's state vector: the pruned frontier merged with the
+    // log's per-actor maxima. The pruned frontier is part of it:
+    // the ops below it are gone from the log, but their effects
+    // are in the materialized state.
+    void current_vector(
+        std::map<std::uint64_t, std::uint64_t>& out) const {
+        out = pruned_frontier_;
+        for (const auto& [id, o] : log_) {
+            (void)o;
+            std::uint64_t& v = out[id.actor];
+            if (id.lamport > v) v = id.lamport;
+        }
+    }
+
+    // Drop the patch records compact() is about to make
+    // unconvertible: a record whose op, or any op on its parent
+    // chain, is in `pruned`. take_patches() rebuilds the path from
+    // the log, so a record that names a pruned op (or a pruned
+    // ancestor) can never convert again. The record is marked
+    // dropped (op = k_root_id, which is never a real op id) and
+    // skipped at drain time; its indices stay in patch_indices_
+    // until the next drain clears them. Drain before compacting if
+    // you need the patches for the pruned ops.
+    void drop_pruned_patches(
+        const detail::flat_set<detail::op_id, detail::op_id_hash>& pruned) {
+        for (std::size_t base = 0; base < patch_count_;
+             base += kPatchBlockSize) {
+            const std::size_t block = base / kPatchBlockSize;
+            const std::size_t n =
+                std::min(kPatchBlockSize, patch_count_ - base);
+            for (std::size_t i = 0; i < n; ++i) {
+                patch_record& rec = patch_blocks_[block][i];
+                if (rec.op == detail::k_root_id) continue;
+                const auto found = log_.find(rec.op);
+                if (found == log_.end()) continue;
+                bool survives = !pruned.contains(rec.op);
+                detail::op_id cur =
+                    found->second.kind == detail::op_kind::counter_inc
+                        ? found->second.target
+                        : found->second.parent;
+                std::size_t steps = 0;
+                while (survives && cur != detail::k_root_id) {
+                    if (++steps > log_.size() || pruned.contains(cur)) {
+                        survives = false;
+                        break;
+                    }
+                    const auto parent_found = log_.find(cur);
+                    if (parent_found == log_.end()) {
+                        survives = false;
+                        break;
+                    }
+                    const detail::op& pop = parent_found->second;
+                    if (pop.kind == detail::op_kind::map_put ||
+                        pop.kind == detail::op_kind::list_insert) {
+                        cur = pop.parent;
+                    } else {
+                        survives = false;
+                        break;
+                    }
+                }
+                if (!survives) rec.op = detail::k_root_id;
+            }
+        }
+    }
+
+    // The nodes reachable from the root through live links: a map
+    // entry that is not removed, a visible list element. Used by
+    // compact() to find tombstoned subtrees.
+    void reachable_nodes(
+        detail::flat_set<detail::op_id, detail::op_id_hash>& reachable) {
+        std::vector<detail::node*> stack;
+        stack.push_back(root());
+        while (!stack.empty()) {
+            detail::node* n = stack.back();
+            stack.pop_back();
+            if (!reachable.insert(n->id)) continue;
+            switch (n->type) {
+                case detail::node::kind::map:
+                    for (auto& [k, e] : n->entries) {
+                        (void)k;
+                        if (!e.removed && e.child != nullptr)
+                            stack.push_back(e.child);
+                    }
+                    break;
+                case detail::node::kind::list:
+                case detail::node::kind::text:
+                    for (detail::node::list_element* el : n->visible_) {
+                        if (el->child != nullptr) stack.push_back(el->child);
+                    }
+                    break;
+                case detail::node::kind::counter:
+                    break;
+            }
+        }
+    }
+
+    // Drop a tombstoned subtree rooted at `n`: free every node's
+    // members and record every node id as pruned. The holder's
+    // link to the root is cleared by the caller. The node structs
+    // themselves stay in the arena (and in the node table,
+    // emptied) — the arena never shrinks — but their heap storage
+    // (entries/slots tables, element payloads) is freed, and the
+    // tables are left empty for reuse.
+    void drop_subtree(detail::node* n) {
+        std::vector<detail::node*> stack;
+        stack.push_back(n);
+        std::vector<detail::node*> order;
+        while (!stack.empty()) {
+            detail::node* cur = stack.back();
+            stack.pop_back();
+            order.push_back(cur);
+            switch (cur->type) {
+                case detail::node::kind::map:
+                    for (auto& [k, e] : cur->entries) {
+                        (void)k;
+                        if (e.child != nullptr) stack.push_back(e.child);
+                    }
+                    break;
+                case detail::node::kind::list:
+                case detail::node::kind::text:
+                    for (auto& [id, el] : cur->elements) {
+                        (void)id;
+                        if (el->child != nullptr) stack.push_back(el->child);
+                    }
+                    break;
+                case detail::node::kind::counter:
+                    break;
+            }
+        }
+        // Children first, so a node's members are freed before the
+        // node itself is emptied.
+        for (auto it = order.rbegin(); it != order.rend(); ++it) {
+            detail::node* cur = *it;
+            for (auto& [id, el] : cur->elements) {
+                (void)id;
+                el->~list_element();
+            }
+            cur->elements.clear();
+            cur->entries.clear();
+            cur->slots.clear();
+            cur->visible_.clear();
+            cur->root_children.clear();
+            cur->sum_hi = 0;
+            cur->sum_lo = 0;
+            cur->holder_node = nullptr;
+            cur->holder_element = nullptr;
+            cur->holder_key.clear();
+            cur->version = 0;
+            pruned_nodes_.insert(cur->id);
+        }
+    }
+
+    // Drop the tombstoned subtrees whose root op id is at or below
+    // the frontier. A subtree root is a node that is not reachable
+    // from the root, whose holder IS reachable: its link to the
+    // holder is dead (a removed map entry, a tombstoned list
+    // element) or absent (a losing LWW put's orphaned node). The
+    // invariant that a tombstoned subtree holds no visible node is
+    // verified here, not assumed: a subtree that contains a
+    // visible node is kept whole.
+    void drop_tombstoned_subtrees(
+        const detail::flat_set<detail::op_id, detail::op_id_hash>& reachable,
+        const std::map<std::uint64_t, std::uint64_t>& frontier) {
+        const auto below = [&](const detail::op_id& id) {
+            const auto fit = frontier.find(id.actor);
+            const std::uint64_t f = fit == frontier.end() ? 0 : fit->second;
+            return id.lamport <= f;
+        };
+        std::vector<detail::node*> roots;
+        for (auto& [id, n] : nodes_) {
+            (void)id;
+            if (n->id == detail::k_root_id || is_pruned(n->id)) continue;
+            if (reachable.contains(n->id)) continue;
+            detail::node* holder = n->holder_node;
+            if (holder == nullptr) continue;
+            if (!reachable.contains(holder->id)) continue;
+            if (!below(n->id)) continue;
+            roots.push_back(n);
+        }
+        for (detail::node* r : roots) {
+            bool all_dead = true;
+            std::vector<detail::node*> stack;
+            stack.push_back(r);
+            while (!stack.empty() && all_dead) {
+                detail::node* cur = stack.back();
+                stack.pop_back();
+                if (reachable.contains(cur->id)) {
+                    all_dead = false;
+                    break;
+                }
+                switch (cur->type) {
+                    case detail::node::kind::map:
+                        for (auto& [k, e] : cur->entries) {
+                            (void)k;
+                            if (e.child != nullptr) stack.push_back(e.child);
+                        }
+                        break;
+                    case detail::node::kind::list:
+                    case detail::node::kind::text:
+                        for (auto& [id, el] : cur->elements) {
+                            (void)id;
+                            if (el->child != nullptr)
+                                stack.push_back(el->child);
+                        }
+                        break;
+                    case detail::node::kind::counter:
+                        break;
+                }
+            }
+            if (!all_dead) continue;
+            detail::node* holder = r->holder_node;
+            if (holder->type == detail::node::kind::map) {
+                auto* entry = holder->entries.find(r->holder_key);
+                if (entry != nullptr) entry->child = nullptr;
+            } else {
+                detail::node::list_element* el = r->holder_element;
+                if (el != nullptr) el->child = nullptr;
+            }
+            drop_subtree(r);
+        }
+    }
+
+    // Drop the tombstoned leaf elements of live lists whose op id
+    // is at or below the frontier. A leaf is an element with no
+    // list children and no child node; dropping one can make its
+    // (tombstoned) parent a leaf, so a worklist repeats until
+    // nothing more is droppable. The element stays in the elements
+    // table as a husk — the table has no erase, and the struct
+    // lives in the arena, which never shrinks — but it is unlinked
+    // from the RGA order (its parent's children, or the root
+    // list) and its payload is freed, so it holds no visible state
+    // and costs no walk. A late op referencing it still finds it
+    // in the table, so it applies instead of waiting forever.
+    // The version bump invalidates the lazy subtree-count caches.
+    void drop_leaf_tombstones(
+        const std::map<std::uint64_t, std::uint64_t>& frontier) {
+        const auto below = [&](const detail::op_id& id) {
+            const auto fit = frontier.find(id.actor);
+            const std::uint64_t f = fit == frontier.end() ? 0 : fit->second;
+            return id.lamport <= f;
+        };
+        std::vector<std::pair<detail::node*, detail::node::list_element*>>
+            work;
+        for (auto& [id, n] : nodes_) {
+            (void)id;
+            if (is_pruned(n->id)) continue;
+            if (n->type != detail::node::kind::list &&
+                n->type != detail::node::kind::text)
+                continue;
+            for (auto& [eid, el] : n->elements) {
+                (void)eid;
+                if (!el->tombstoned || el->child != nullptr ||
+                    !el->children.empty())
+                    continue;
+                if (below(el->id)) work.emplace_back(n, el);
+            }
+        }
+        for (std::size_t i = 0; i < work.size(); ++i) {
+            detail::node* list = work[i].first;
+            detail::node::list_element* el = work[i].second;
+            if (!el->tombstoned || el->child != nullptr ||
+                !el->children.empty())
+                continue;
+            detail::node::list_element* parent_el = el->parent;
+            std::vector<detail::node::list_element*>* siblings =
+                parent_el == nullptr ? &list->root_children
+                                     : &parent_el->children;
+            const auto pos =
+                std::find(siblings->begin(), siblings->end(), el);
+            if (pos != siblings->end()) siblings->erase(pos);
+            el->scalar = detail::payload{};
+            ++list->version;
+            if (parent_el != nullptr && parent_el->tombstoned &&
+                parent_el->child == nullptr &&
+                parent_el->children.empty() && below(parent_el->id))
+                work.emplace_back(list, parent_el);
+        }
+    }
+
+    // Prune the op log and tombstoned nodes against a frontier the
+    // app asserts is stable. Validates first: a frontier entry
+    // beyond this doc's state vector for that actor (including an
+    // actor this doc has never seen) is invalid_argument, and
+    // nothing is pruned. The frontier is merged into the pruned
+    // frontier first, so a second compact with a lower frontier
+    // still prunes everything below the merged one.
+    std::error_code compact(
+        const std::map<std::uint64_t, std::uint64_t>& stable_frontier) {
+        std::map<std::uint64_t, std::uint64_t> vec;
+        current_vector(vec);
+        for (const auto& [actor, lamport] : stable_frontier) {
+            if (actor == 0) return make_error_code(errc::invalid_argument);
+            const auto it = vec.find(actor);
+            const std::uint64_t have = it == vec.end() ? 0 : it->second;
+            if (lamport > have)
+                return make_error_code(errc::invalid_argument);
+        }
+        for (const auto& [actor, lamport] : stable_frontier) {
+            if (lamport == 0) continue;
+            std::uint64_t& v = pruned_frontier_[actor];
+            if (lamport > v) v = lamport;
+        }
+        const auto below = [&](const detail::op_id& id) {
+            const auto fit = pruned_frontier_.find(id.actor);
+            const std::uint64_t f =
+                fit == pruned_frontier_.end() ? 0 : fit->second;
+            return id.lamport <= f;
+        };
+        // The prune set: ops below the frontier. A group is pruned
+        // only when EVERY member is below it: pruning part of a
+        // group would deliver a partial group later, which a peer
+        // can never complete.
+        std::map<detail::op_id, bool> group_prunable;
+        for (const auto& [id, o] : log_) {
+            if (o.group_lamport == 0) continue;
+            const detail::op_id gid = detail::group_id(o);
+            const bool prunable = below(o.id);
+            const auto git = group_prunable.find(gid);
+            if (git == group_prunable.end()) {
+                group_prunable.emplace(gid, prunable);
+            } else if (!prunable) {
+                git->second = false;
+            }
+        }
+        detail::flat_set<detail::op_id, detail::op_id_hash> pruned;
+        for (const auto& [id, o] : log_) {
+            bool prune = below(o.id);
+            if (prune && o.group_lamport != 0) {
+                const auto git = group_prunable.find(detail::group_id(o));
+                prune = git != group_prunable.end() && git->second;
+            }
+            if (prune) pruned.insert(o.id);
+        }
+        // Drop the patch records the prune makes unconvertible,
+        // then erase the pruned ops from the log.
+        drop_pruned_patches(pruned);
+        for (auto it = log_.begin(); it != log_.end();) {
+            if (pruned.contains(it->first)) {
+                it = log_.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        detail::flat_set<detail::op_id, detail::op_id_hash> reachable;
+        reachable_nodes(reachable);
+        drop_tombstoned_subtrees(reachable, pruned_frontier_);
+        drop_leaf_tombstones(pruned_frontier_);
+        ++generation_;
+        // A pending op may now be resolvable: its dependency was a
+        // pruned tombstone, or its parent is pruned and it applies
+        // as a no-op.
+        retry_pending();
+        return std::error_code{};
+    }
+
+    // Materialize the applied state as plain data for the snapshot
+    // codec. Nodes are sorted by id, map entries by key, list
+    // elements by id, counter slots by actor, so a snapshot is
+    // deterministic for a given state.
+    detail::snapshot_data build_snapshot_data() const {
+        detail::snapshot_data data;
+        current_vector(data.frontier);
+        std::vector<detail::node*> nodes;
+        nodes.reserve(nodes_.size());
+        for (auto& [id, n] : nodes_) {
+            (void)id;
+            if (is_pruned(n->id)) continue;
+            nodes.push_back(n);
+        }
+        std::sort(nodes.begin(), nodes.end(),
+                  [](detail::node* a, detail::node* b) {
+                      return a->id < b->id;
+                  });
+        for (detail::node* n : nodes) {
+            detail::snapshot_node sn;
+            sn.kind = n->type;
+            sn.id = n->id;
+            if (n->holder_node != nullptr) {
+                sn.holder = n->holder_node->id;
+                sn.holder_key = n->holder_key;
+                sn.holder_element = n->holder_element == nullptr
+                                        ? detail::k_root_id
+                                        : n->holder_element->id;
+            }
+            switch (n->type) {
+                case detail::node::kind::map: {
+                    std::vector<std::pair<std::string,
+                                          detail::node::map_entry*>>
+                        entries;
+                    entries.reserve(n->entries.size());
+                    for (auto& [k, e] : n->entries)
+                        entries.emplace_back(k, &e);
+                    std::sort(entries.begin(), entries.end(),
+                              [](const auto& a, const auto& b) {
+                                  return a.first < b.first;
+                              });
+                    for (auto& [k, e] : entries) {
+                        detail::snapshot_entry se;
+                        se.key = k;
+                        se.last_op = e->last_op;
+                        se.removed = e->removed;
+                        if (e->child != nullptr) {
+                            se.child = e->child->id;
+                        } else {
+                            se.scalar = e->scalar;
+                        }
+                        sn.entries.push_back(std::move(se));
+                    }
+                    break;
+                }
+                case detail::node::kind::list:
+                case detail::node::kind::text: {
+                    std::vector<detail::node::list_element*> els;
+                    els.reserve(n->elements.size());
+                    for (auto& [id, el] : n->elements) {
+                        (void)id;
+                        els.push_back(el);
+                    }
+                    std::sort(els.begin(), els.end(),
+                              [](detail::node::list_element* a,
+                                 detail::node::list_element* b) {
+                                  return a->id < b->id;
+                              });
+                    for (detail::node::list_element* el : els) {
+                        detail::snapshot_element se;
+                        se.id = el->id;
+                        se.after = el->after;
+                        se.tombstoned = el->tombstoned;
+                        if (el->child != nullptr) {
+                            se.child = el->child->id;
+                        } else {
+                            se.scalar = el->scalar;
+                        }
+                        sn.elements.push_back(std::move(se));
+                    }
+                    break;
+                }
+                case detail::node::kind::counter: {
+                    std::vector<std::pair<
+                        std::uint64_t,
+                        std::pair<std::uint64_t, std::int64_t>>>
+                        slots;
+                    slots.reserve(n->slots.size());
+                    for (auto& [actor, slot] : n->slots)
+                        slots.emplace_back(actor, slot);
+                    std::sort(slots.begin(), slots.end(),
+                              [](const auto& a, const auto& b) {
+                                  return a.first < b.first;
+                              });
+                    sn.slots = std::move(slots);
+                    break;
+                }
+            }
+            data.nodes.push_back(std::move(sn));
+        }
+        return data;
+    }
+
+    std::error_code snapshot_to(std::vector<std::uint8_t>& out) const {
+        out = detail::encode_snapshot(build_snapshot_data());
+        return std::error_code{};
+    }
+
+    // Replace this impl's state with the snapshot's. The impl must
+    // be fresh (only the root node, an empty log, nothing pending):
+    // the snapshot is the new base. The clock never goes down —
+    // `clock_floor` is the old doc's clock, and op ids must stay
+    // unique — so it is the max of the old clock and the
+    // frontier's. Three passes, in no assumed order: create the
+    // nodes, fill their contents and rebuild the visible
+    // sequences, then restore the holder links (which the
+    // visibility walk and compaction rely on, including the stale
+    // ones a losing put leaves behind).
+    void reset_from_snapshot(const detail::snapshot_data& data,
+                             std::uint64_t clock_floor) {
+        for (const detail::snapshot_node& sn : data.nodes)
+            create_node(sn.id, sn.kind);
+        for (const detail::snapshot_node& sn : data.nodes) {
+            detail::node* n = find_node(sn.id);
+            switch (sn.kind) {
+                case detail::node::kind::map: {
+                    for (const detail::snapshot_entry& se : sn.entries) {
+                        detail::node::map_entry& e =
+                            n->entries[se.key];
+                        e.last_op = se.last_op;
+                        e.removed = se.removed;
+                        if (se.child != detail::k_root_id) {
+                            e.child = find_node(se.child);
+                        } else {
+                            e.scalar = se.scalar;
+                        }
+                    }
+                    break;
+                }
+                case detail::node::kind::list:
+                case detail::node::kind::text: {
+                    // Create the elements first (in whatever order
+                    // the snapshot lists them), then link them:
+                    // an element's `after` may sort after it.
+                    for (const detail::snapshot_element& se : sn.elements) {
+                        detail::node::list_element el;
+                        el.id = se.id;
+                        el.after = se.after;
+                        el.tombstoned = se.tombstoned;
+                        if (se.child != detail::k_root_id) {
+                            el.child = find_node(se.child);
+                        } else {
+                            el.scalar = se.scalar;
+                        }
+                        auto* stored = new (arena_.allocate(
+                            sizeof(detail::node::list_element),
+                            alignof(detail::node::list_element)))
+                            detail::node::list_element(std::move(el));
+                        n->elements.insert(stored->id, stored);
+                    }
+                    for (auto& [id, el] : n->elements) {
+                        (void)id;
+                        el->parent =
+                            el->after == detail::k_root_id
+                                ? nullptr
+                                : *n->elements.find(el->after);
+                        std::vector<detail::node::list_element*>*
+                            siblings = el->parent == nullptr
+                                           ? &n->root_children
+                                           : &el->parent->children;
+                        std::size_t lo = 0, hi = siblings->size();
+                        while (lo < hi) {
+                            const std::size_t mid = (lo + hi) / 2;
+                            if (el->id < (*siblings)[mid]->id) {
+                                lo = mid + 1;
+                            } else {
+                                hi = mid;
+                            }
+                        }
+                        siblings->insert(
+                            siblings->begin() +
+                                static_cast<std::ptrdiff_t>(lo),
+                            el);
+                    }
+                    // The visible sequence, rebuilt by pre-order
+                    // traversal (siblings id-descending): live
+                    // elements in RGA order, tombstoned ones
+                    // skipped but their children still traversed.
+                    std::vector<detail::node::list_element*> stack;
+                    for (auto it = n->root_children.rbegin();
+                         it != n->root_children.rend(); ++it)
+                        stack.push_back(*it);
+                    while (!stack.empty()) {
+                        detail::node::list_element* el = stack.back();
+                        stack.pop_back();
+                        if (!el->tombstoned) n->visible_.push_back(el);
+                        for (auto it = el->children.rbegin();
+                             it != el->children.rend(); ++it)
+                            stack.push_back(*it);
+                    }
+                    break;
+                }
+                case detail::node::kind::counter: {
+                    for (const auto& [actor, slot] : sn.slots) {
+                        n->slots[actor] = slot;
+                        detail::add_i64_to_128(n->sum_hi, n->sum_lo,
+                                               slot.second);
+                    }
+                    break;
+                }
+            }
+        }
+        for (const detail::snapshot_node& sn : data.nodes) {
+            if (sn.holder == detail::k_root_id) continue;
+            detail::node* n = find_node(sn.id);
+            detail::node* holder = find_node(sn.holder);
+            n->holder_node = holder;
+            n->holder_key = sn.holder_key;
+            n->holder_element =
+                sn.holder_element == detail::k_root_id
+                    ? nullptr
+                    : *holder->elements.find(sn.holder_element);
+        }
+        pruned_frontier_ = data.frontier;
+        clock = clock_floor;
+        for (const auto& [actor, lamport] : data.frontier)
+            if (lamport > clock) clock = lamport;
+    }
+
+    // Build a doc holding the same visible state, for transaction
+    // validation. After compaction the op log no longer rebuilds
+    // the state, so the copy comes from a snapshot instead.
+    std::error_code clone_for_validation(
+        std::unique_ptr<doc>& out) const {
+        auto copy = std::make_unique<doc>(actor_id);
+        if (!pruned_frontier_.empty()) {
+            std::vector<std::uint8_t> bytes;
+            if (const std::error_code ec = snapshot_to(bytes); ec)
+                return ec;
+            if (const std::error_code ec = copy->load_snapshot(bytes); ec)
+                return ec;
+        } else {
+            std::vector<std::uint8_t> bytes;
+            if (const std::error_code ec = save_to(bytes); ec) return ec;
+            if (const std::error_code ec = copy->load(bytes); ec) return ec;
+        }
+        out = std::move(copy);
+        return std::error_code{};
     }
 
     std::error_code put_impl(const path& parent, const std::string& key,
@@ -1834,12 +2533,7 @@ std::error_code doc::state_vector(
     std::map<std::uint64_t, std::uint64_t>& out) const {
     return guard([&] {
         if (!impl_) return make_error_code(errc::internal_error);
-        out.clear();
-        for (const auto& [id, o] : impl_->log_) {
-            (void)o;
-            std::uint64_t& v = out[id.actor];
-            if (id.lamport > v) v = id.lamport;
-        }
+        impl_->current_vector(out);
         return std::error_code{};
     });
 }
@@ -1857,6 +2551,17 @@ std::error_code doc::save_incremental(
     std::vector<std::uint8_t>& out) const {
     return guard([&] {
         if (!impl_) return make_error_code(errc::internal_error);
+        // A peer behind the pruned frontier cannot be caught up
+        // from the log: the ops it is missing are gone. It needs a
+        // snapshot instead — and nothing is written here.
+        for (const auto& [actor, lamport] : impl_->pruned_frontier_) {
+            const auto it = since.find(actor);
+            const std::uint64_t have = it == since.end() ? 0 : it->second;
+            if (have < lamport) {
+                out.clear();
+                return make_error_code(errc::needs_snapshot);
+            }
+        }
         detail::stream_encoder enc;
         enc.begin(static_cast<std::uint32_t>(impl_->log_.size()));
         for (const auto& [id, o] : impl_->log_) {
@@ -1882,6 +2587,31 @@ std::error_code doc::load(const std::uint8_t* data, std::size_t size) {
             if (o.id.lamport > impl_->clock) impl_->clock = o.id.lamport;
             if (impl_->log_.find(o.id) != impl_->log_.end()) continue;
             if (impl_->pending_ids_.find(o.id) != impl_->pending_ids_.end()) continue;
+            // An op at or below the pruned frontier is already
+            // reflected in the materialized state: ignore it as a
+            // duplicate, and do not buffer it in pending. Two
+            // exceptions, both cases where the effect is provably
+            // NOT in the state: a member of a group this doc
+            // already holds in part (the group must complete, not
+            // stall forever on a member that will never arrive
+            // twice), and an op a pending op depends on (it was
+            // never applied, so the pending op needs it).
+            {
+                const auto pit = impl_->pruned_frontier_.find(o.id.actor);
+                const std::uint64_t frontier_for_actor =
+                    pit == impl_->pruned_frontier_.end() ? 0 : pit->second;
+                if (o.id.lamport <= frontier_for_actor) {
+                    bool needed = false;
+                    if (o.group_lamport != 0 &&
+                        impl_->groups_.find(detail::group_id(o)) !=
+                            impl_->groups_.end())
+                        needed = true;
+                    if (!needed && !impl_->pending_.empty() &&
+                        impl_->op_needed_by_pending(o.id))
+                        needed = true;
+                    if (!needed) continue;
+                }
+            }
             if (o.group_lamport != 0) {
                 // Grouped op: never apply alone. Buffer it and let
                 // retry_pending() apply the group once every member
@@ -1931,6 +2661,51 @@ std::error_code doc::load(const std::vector<std::uint8_t>& bytes) {
     return load(bytes.data(), bytes.size());
 }
 
+std::error_code doc::snapshot(std::vector<std::uint8_t>& out) const {
+    return guard([&] {
+        if (!impl_) return make_error_code(errc::internal_error);
+        return impl_->snapshot_to(out);
+    });
+}
+
+std::error_code doc::load_snapshot(const std::uint8_t* data,
+                                   std::size_t size) {
+    return guard([&] {
+        if (!impl_) return make_error_code(errc::internal_error);
+        if (impl_->tx_open_)
+            return make_error_code(errc::transaction_open);
+        if (data == nullptr && size != 0)
+            return make_error_code(errc::invalid_argument);
+        detail::snapshot_data snap;
+        if (const std::error_code ec =
+                detail::decode_snapshot(data, size, snap);
+            ec)
+            return ec;
+        // Rebuild into a fresh doc and swap it in: a failure
+        // anywhere in the rebuild leaves this doc untouched.
+        // Swapping the impl would dangle a live transaction's
+        // owner pointer, so a transaction being open is refused
+        // above instead.
+        auto fresh = std::make_unique<doc>(impl_->actor_id);
+        fresh->impl_->reset_from_snapshot(snap, impl_->clock);
+        fresh->impl_->generation_ = impl_->generation_ + 1;
+        impl_ = std::move(fresh->impl_);
+        return std::error_code{};
+    });
+}
+
+std::error_code doc::load_snapshot(const std::vector<std::uint8_t>& bytes) {
+    return load_snapshot(bytes.data(), bytes.size());
+}
+
+std::error_code doc::compact(
+    const std::map<std::uint64_t, std::uint64_t>& stable_frontier) {
+    return guard([&] {
+        if (!impl_) return make_error_code(errc::internal_error);
+        return impl_->compact(stable_frontier);
+    });
+}
+
 std::error_code doc::take_patches(std::vector<patch>& out) {
     return guard([&] {
         if (!impl_) return make_error_code(errc::internal_error);
@@ -1946,10 +2721,14 @@ std::error_code doc::take_patches(std::vector<patch>& out) {
                 std::min(impl::kPatchBlockSize, impl_->patch_count_ - base);
             for (std::size_t i = 0; i < n; ++i) {
                 const impl::patch_record& rec = impl_->patch_blocks_[block][i];
-            // The op lives in the log (log_ is never erased, and the
-            // op was recorded after it applied); it carries the kind,
-            // key and payload the record deliberately does not copy
-            // on the hot path.
+                // Dropped by compact(): the op (or an ancestor) was
+                // pruned, so the record can never convert. Skip it.
+                if (rec.op == detail::k_root_id) continue;
+            // The op lives in the log (it was recorded after it
+            // applied); it carries the kind, key and payload the
+            // record deliberately does not copy on the hot path.
+            // compact() drops the record before pruning its op,
+            // so a record that reaches here always finds its op.
             const auto found = impl_->log_.find(rec.op);
             if (found == impl_->log_.end())
                 return make_error_code(errc::internal_error);
@@ -2069,6 +2848,11 @@ struct transaction::impl {
     std::error_code begin_error;  // set when begin failed (nested / no doc)
     bool closed = false;  // commit() called, or discarded
     std::uint64_t base_op_count = 0;  // owner's op count when the scratch was built
+    std::uint64_t base_generation = 0;  // owner's generation then:
+                                        // compact()/load_snapshot()
+                                        // bump it, and the op count
+                                        // alone stops being a sound
+                                        // "changed" watermark
 
     // Mark the transaction closed and release the doc's open flag.
     // Called on commit (success or failure) and on discard.
@@ -2078,19 +2862,18 @@ struct transaction::impl {
         if (owner != nullptr) owner->tx_open_ = false;
     }
 
-    // Build the scratch from the owner's current save, if it does
-    // not exist yet. Records the owner's op count: commit's fast
-    // path trusts the staging validation only while that count is
-    // unchanged.
+    // Build the scratch from the owner's current state, if it does
+    // not exist yet. Records the owner's op count and generation:
+    // commit's fast path trusts the staging validation only while
+    // both are unchanged. The copy comes from a snapshot when the
+    // owner is compacted (the op log no longer rebuilds the state).
     std::error_code ensure_scratch() {
         if (scratch) return std::error_code{};
         if (owner == nullptr) return make_error_code(errc::internal_error);
-        std::vector<std::uint8_t> bytes;
-        if (const std::error_code ec = owner->save_to(bytes); ec) return ec;
-        auto s = std::make_unique<doc>(owner->actor_id);
-        if (const std::error_code ec = s->load(bytes); ec) return ec;
+        if (const std::error_code ec = owner->clone_for_validation(scratch); ec)
+            return ec;
         base_op_count = owner->log_.size();
-        scratch = std::move(s);
+        base_generation = owner->generation_;
         return std::error_code{};
     }
 
@@ -2345,19 +3128,22 @@ std::error_code transaction::commit() {
         // watermark — a load that only buffers a pending op advances
         // the clock but changes no visible state, and the staging
         // validation is about the visible state, so it stays
-        // current; the ops just get higher lamports.
+        // current; the ops just get higher lamports. compact() and
+        // load_snapshot() shrink or replace the log, so the count
+        // alone is not sound there: the generation must match too.
         if (impl_->scratch != nullptr &&
-            impl_->owner->log_.size() == impl_->base_op_count) {
+            impl_->owner->log_.size() == impl_->base_op_count &&
+            impl_->owner->generation_ == impl_->base_generation) {
             return impl_->owner->apply_intents(impl_->intents);
         }
         // Slow path: re-validate everything against the CURRENT doc
         // state, on a fresh scratch. Any failure leaves the real
         // doc untouched.
-        auto probe = std::make_unique<doc>(impl_->owner->actor_id);
-        std::vector<std::uint8_t> bytes;
-        if (const std::error_code ec = impl_->owner->save_to(bytes); ec)
+        std::unique_ptr<doc> probe;
+        if (const std::error_code ec =
+                impl_->owner->clone_for_validation(probe);
+            ec)
             return ec;
-        if (const std::error_code ec = probe->load(bytes); ec) return ec;
         if (const std::error_code ec =
                 probe->impl_->apply_intents(impl_->intents);
             ec)

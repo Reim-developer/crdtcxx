@@ -247,6 +247,47 @@ public:
     std::error_code load(const std::uint8_t* data, std::size_t size);
     std::error_code load(const std::vector<std::uint8_t>& bytes);
 
+    // -- snapshots and compaction --
+    // A snapshot is the doc's current applied state in one buffer:
+    // the materialized node graph plus the state-vector frontier at
+    // snapshot time. It carries applied state ONLY — ops received
+    // but not yet applicable (pending) are not in it. A peer that
+    // loads it holds exactly the snapshotted visible state, with an
+    // empty op log: the snapshot is the new base, and later
+    // incremental sync continues from its frontier. Snapshots are a
+    // different format from op logs and need a reader of this
+    // version or later; an older reader rejects snapshot bytes with
+    // bad_data. A snapshot never cuts a transaction group: groups
+    // in the log are complete, and the snapshot materializes their
+    // effects.
+    std::error_code snapshot(std::vector<std::uint8_t>& out) const;
+    // Replace this doc's state with the snapshot's, atomically: on
+    // success the doc holds exactly the snapshotted visible state
+    // and frontier, its op log is empty, and pending is cleared
+    // (pending ops belonged to the old state). On malformed bytes
+    // returns bad_data and changes nothing. Fails with
+    // transaction_open while a transaction is open on this doc.
+    std::error_code load_snapshot(const std::uint8_t* data, std::size_t size);
+    std::error_code load_snapshot(const std::vector<std::uint8_t>& bytes);
+    // Prune the op log and tombstoned nodes against a frontier the
+    // app asserts is stable: every peer has applied everything at
+    // or below it. An op is pruned when its (Lamport, actor) is at
+    // or below the frontier for its actor; a transaction group is
+    // pruned only when ALL its members are (a partial group must
+    // never be delivered). A tombstoned node or subtree is dropped
+    // when the op that created it is at or below the frontier. An
+    // op arriving later with an id at or below the pruned frontier
+    // is already reflected in the state and is ignored as a
+    // duplicate. If any frontier entry is beyond this doc's state
+    // vector for that actor (including an actor this doc has never
+    // seen), returns invalid_argument and prunes nothing.
+    // Compacting an already-compacted doc is a no-op success.
+    // After compaction, save() writes the pruned log only, and
+    // save_incremental() for a peer behind the pruned frontier
+    // returns needs_snapshot: send that peer a snapshot instead.
+    std::error_code compact(
+        const std::map<std::uint64_t, std::uint64_t>& stable_frontier);
+
     // -- change observation --
     // Drain the visible-effect patches accumulated since the last
     // drain, in apply order. Both local mutations and remote ops
@@ -255,7 +296,9 @@ public:
     // drain with no intervening change returns an empty vector.
     // Undrained patches are retained (one record per applied op, the
     // same order of magnitude as the op log itself), so drain
-    // regularly in a long-lived process.
+    // regularly in a long-lived process. compact() drops the
+    // undrained patches for the ops it prunes; drain before
+    // compacting if you need them.
     std::error_code take_patches(std::vector<patch>& out);
 
 private:

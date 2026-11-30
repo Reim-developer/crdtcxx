@@ -17,6 +17,9 @@ public:
             case errc::internal_error: return "internal error";
             case errc::transaction_open:
                 return "a transaction is already open on this doc";
+            case errc::needs_snapshot:
+                return "the peer is behind the pruned frontier; "
+                       "send a snapshot instead";
         }
         return "unknown error";
     }

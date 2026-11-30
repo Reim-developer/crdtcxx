@@ -29,6 +29,7 @@
 // std::string. Only occupied slots are ever constructed or
 // destroyed here.
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -138,6 +139,14 @@ public:
     // Grow so that `n` elements fit without another rehash.
     void reserve(std::size_t n) {
         while (cap_ * 7 / 10 < n) grow();
+    }
+
+    // Drop every entry, keeping the capacity (like vector::clear).
+    // Occupied slots are destroyed; the table stays usable.
+    void clear() noexcept {
+        destroy_all();
+        std::fill(ctrl_.begin(), ctrl_.end(), std::uint8_t{0});
+        count_ = 0;
     }
 
     // Iteration over occupied (key, value) pairs, unspecified order.
@@ -273,6 +282,7 @@ public:
         return map_.try_insert(key, std::uint8_t{0}).second;
     }
     void reserve(std::size_t n) { map_.reserve(n); }
+    void clear() noexcept { map_.clear(); }
 
 private:
     flat_map<Key, std::uint8_t, Hash> map_;

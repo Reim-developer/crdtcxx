@@ -5,6 +5,7 @@
 
 #include <cstdint>
 #include <limits>
+#include <map>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -325,5 +326,52 @@ struct stream_encoder {
 std::vector<std::uint8_t> encode_ops(const std::vector<op>& ops);
 std::error_code decode_ops(const std::uint8_t* data, std::size_t size,
                            std::vector<op>& out);
+
+// Snapshot materialization: the doc's applied state as plain data,
+// for encode_snapshot/decode_snapshot. One entry per map key, one
+// element per list/text element (tombstoned ones included), one slot
+// per counter actor; `child` is k_root_id when the entry/element
+// holds a scalar instead of a node.
+struct snapshot_entry {
+    std::string key;
+    op_id last_op{};
+    bool removed = false;
+    payload scalar;
+    op_id child = k_root_id;
+};
+struct snapshot_element {
+    op_id id{};
+    op_id after{};
+    bool tombstoned = false;
+    payload scalar;
+    op_id child = k_root_id;
+};
+struct snapshot_node {
+    node::kind kind = node::kind::map;
+    op_id id{};
+    // Where this node is held (for the visibility walk and for
+    // compaction's subtree roots): the holder node, and the key
+    // (map-held) or the element (list-held) that holds it. The
+    // root has holder == k_root_id and no key/element. The link
+    // may be stale — a losing put's node is held by a key whose
+    // entry now points at the winner — and is stored as it is.
+    op_id holder = k_root_id;
+    std::string holder_key;
+    op_id holder_element = k_root_id;
+    std::vector<snapshot_entry> entries;    // map only
+    std::vector<snapshot_element> elements; // list/text only
+    // counter only: actor -> (lamport of latest inc, its total)
+    std::vector<std::pair<std::uint64_t,
+                          std::pair<std::uint64_t, std::int64_t>>>
+        slots;
+};
+struct snapshot_data {
+    std::map<std::uint64_t, std::uint64_t> frontier;
+    std::vector<snapshot_node> nodes;  // includes the root map
+};
+
+std::vector<std::uint8_t> encode_snapshot(const snapshot_data& snap);
+std::error_code decode_snapshot(const std::uint8_t* data, std::size_t size,
+                                snapshot_data& out);
 
 }  // namespace crdt::detail

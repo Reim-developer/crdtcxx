@@ -15,6 +15,9 @@ enum class errc {
     no_memory = 5,         // allocation failure
     internal_error = 6,    // unexpected internal failure (a bug)
     transaction_open = 7,  // a transaction is already open on this doc
+    needs_snapshot = 8,    // save_incremental cannot serve this peer:
+                           // its state vector is behind the pruned
+                           // frontier — send a snapshot instead
 };
 
 const std::error_category& error_category() noexcept;
