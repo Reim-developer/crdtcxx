@@ -505,7 +505,153 @@ return `bad_data` and leave the doc unchanged. Ops whose dependencies
 never arrive stay pending; they do not block the ops that can apply.
 
 Persistence is the same mechanism: `save` writes the whole log,
-`load` restores it. There is no snapshot or compaction in this version.
+`load` restores it.
+
+### Snapshots and compaction
+
+The log only grows: every op stays in it forever. A long-lived
+doc therefore snapshots its applied state and prunes the log
+below a frontier every peer has passed.
+
+```cpp
+// Serialize the current applied state: the materialized node
+// graph plus the state-vector frontier. Pending (not yet
+// applicable) ops are not in a snapshot.
+std::error_code snapshot(std::vector<std::uint8_t>& out) const;
+// Replace this doc's state with the snapshot's, atomically: on
+// success the doc holds exactly the snapshotted visible state
+// and frontier, its op log is empty, and pending is cleared.
+// Malformed bytes return bad_data and change nothing.
+std::error_code load_snapshot(const std::uint8_t* data, std::size_t size);
+std::error_code load_snapshot(const std::vector<std::uint8_t>& bytes);
+// Prune the op log and tombstoned nodes below `stable_frontier`.
+// The app asserts every peer has applied everything at or below
+// the frontier. Returns invalid_argument and prunes nothing if
+// any entry is beyond this doc's state vector for that actor
+// (including an actor this doc has never seen). A transaction
+// group is pruned only if every member is below the frontier;
+// a group straddling it stays whole. Compacting an
+// already-compacted doc is a no-op success.
+std::error_code compact(
+    const std::map<std::uint64_t, std::uint64_t>& stable_frontier);
+```
+
+`save_incremental(since)` gains one behavior: if `since` is
+behind the pruned frontier (some actor's `since` value is below
+the frontier compacted to), it returns `needs_snapshot` and
+writes nothing. The app then sends `snapshot()` instead, and
+the peer recovers with `load_snapshot` and keeps syncing
+incrementally from the snapshot's frontier. `save()` after
+compaction writes the pruned log only. An op arriving with an
+id at or below the pruned frontier is ignored as a duplicate
+(already reflected in the state), never buffered in pending —
+except a member of a group this doc is still holding, or an op
+a pending op depends on, whose effect is provably not in the
+state yet.
+
+Compaction drops undrained patches for pruned ops: drain with
+`take_patches()` before compacting if you need them. A snapshot
+never cuts a transaction group: the groups in the log are
+complete, and the snapshot materializes their effects. A
+snapshot taken while a transaction is open sees the pre-transaction
+state, like any other read. A snapshot is smaller than the log
+when the log dwarfs the state (many overwrites and removes);
+on a tiny doc it can be larger — see `docs/performance.md`.
+Snapshots require a v0.7.0+ reader; a v0.6.0 binary rejects
+snapshot bytes with a clean `bad_data`.
+
+```cpp
+#include <crdtcxx/crdtcxx.hxx>
+
+#include <cstdio>
+#include <map>
+#include <string>
+#include <vector>
+
+namespace {
+
+crdt::path k(const char* key) { return {crdt::path_segment::key_of(key)}; }
+
+void show(const char* label, crdt::doc& d) {
+    std::string out;
+    if (d.dump(out)) return;
+    std::printf("%s: %s\n", label, out.c_str());
+}
+
+std::map<std::uint64_t, std::uint64_t> vec(crdt::doc& d) {
+    std::map<std::uint64_t, std::uint64_t> out;
+    if (d.state_vector(out)) return {};
+    return out;
+}
+
+const char* err_name(const std::error_code& ec) {
+    if (!ec) return "ok";
+    if (ec == crdt::make_error_code(crdt::errc::needs_snapshot))
+        return "needs_snapshot";
+    return "error";
+}
+
+}  // namespace
+
+int main() {
+    crdt::doc alice(1), bob(2);
+    (void)alice.put({}, "title", crdt::value{"Shopping"});
+    (void)alice.make_list({}, "items");
+    (void)alice.insert(k("items"), 0, crdt::value{std::int64_t{3}});
+    (void)alice.put_counter({}, "views");
+    (void)alice.increment(k("views"), 5);
+    // bob syncs from the full log.
+    std::vector<std::uint8_t> bytes;
+    if (alice.save(bytes)) return 1;
+    if (bob.load(bytes)) return 1;
+    show("bob after sync", bob);
+    std::printf("alice log: %zu ops, save %zu bytes\n", alice.op_count(),
+                bytes.size());
+    // alice compacts below the frontier both have passed.
+    if (alice.compact(vec(alice))) return 1;
+    std::printf("alice after compact: %zu ops\n", alice.op_count());
+    std::vector<std::uint8_t> pruned;
+    if (alice.save(pruned)) return 1;
+    std::printf("alice pruned save: %zu bytes\n", pruned.size());
+    // carol is a fresh peer, behind the pruned frontier.
+    crdt::doc carol(3);
+    std::vector<std::uint8_t> inc;
+    std::printf("incremental to carol: %s\n",
+                err_name(alice.save_incremental(vec(carol), inc)));
+    // carol recovers with a snapshot, then keeps syncing incrementally.
+    std::vector<std::uint8_t> snap;
+    if (alice.snapshot(snap)) return 1;
+    std::printf("snapshot: %zu bytes\n", snap.size());
+    if (carol.load_snapshot(snap)) return 1;
+    show("carol after snapshot", carol);
+    (void)alice.put({}, "extra", crdt::value{std::int64_t{1}});
+    if (alice.save_incremental(vec(carol), inc)) return 1;
+    if (carol.load(inc)) return 1;
+    show("carol after incremental", carol);
+    show("alice end", alice);
+    return 0;
+}
+```
+
+```
+bob after sync: {"items":[3],"title":"Shopping","views":counter(5)}
+alice log: 5 ops, save 258 bytes
+alice after compact: 0 ops
+alice pruned save: 10 bytes
+incremental to carol: needs_snapshot
+snapshot: 404 bytes
+carol after snapshot: {"items":[3],"title":"Shopping","views":counter(5)}
+carol after incremental: {"extra":1,"items":[3],"title":"Shopping","views":counter(5)}
+alice end: {"extra":1,"items":[3],"title":"Shopping","views":counter(5)}
+```
+
+Note the snapshot (404 bytes) is larger than the save (258 bytes)
+here: this doc has five ops and almost no churn, so the
+materialized graph costs more than the log. The snapshot wins
+when the log dwarfs the state — on the churn doc in
+`docs/performance.md` (99,002 ops, 100 keys and 1,000 surviving
+list elements) the snapshot is 864,011 bytes against a
+5,176,096-byte save.
 
 ### Change observation (`take_patches`)
 
@@ -727,8 +873,8 @@ byte, or repeated op id is a clean `bad_data` error, never a crash.
 Op ids are unique by construction, so a repeated id means a corrupt
 log.
 
-Wire compatibility: the format version stays 1, and a v0.6.0 save
-that contains no transaction is byte-identical to the save v0.5.0
+Wire compatibility: the format version stays 1, and a v0.7.0 save
+that contains no transaction is byte-identical to the save v0.6.0
 would have written for the same ops — old readers load it fine.
 A save that contains a transaction is NOT readable by v0.5.0 or
 earlier: the old decoder rejects it with a clean `bad_data` error
@@ -738,10 +884,17 @@ by v0.6.0 after any transaction requires a v0.6.0+ reader. A save
 that contains text ops is likewise NOT readable by v0.4.0 or
 earlier, as in v0.5.0.
 
-## Limits (v0.6.0)
+A snapshot is a separate format: magic `CRDS`, version `u16 = 1`,
+then the frontier and the materialized graph. It requires a
+v0.7.0+ reader: a v0.6.0 binary's `load()` rejects snapshot bytes
+with a clean `bad_data` (magic mismatch) and leaves the doc
+unchanged. A snapshot never cuts a transaction group.
 
-- No snapshot/compaction: the log only grows. `save` always writes
-  the whole log; `save_incremental` is the way to send less.
+## Limits (v0.7.0)
+
+- The log grows until compacted: `save` always writes the whole
+  (pruned) log; `save_incremental` is the way to send less, and
+  `snapshot` + `compact` are the way to shrink it.
 - List operations maintain the visible sequence incrementally
   (v0.2.0); appends are O(1), middle inserts walk the ancestor chain.
 - Text inserts are one op per run (a paste is one op, not one per

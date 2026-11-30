@@ -8,6 +8,10 @@ visible state, regardless of the order the ops arrived in. Mutations
 can be staged in a `crdt::transaction` and applied as one atomic
 group, locally and on every peer — a peer that has received only
 part of a group observes nothing of it until every member arrives.
+A doc can snapshot its applied state and compact its op log below
+a frontier every peer has passed, so a long-lived log stops
+growing; a peer behind the pruned frontier recovers from the
+snapshot instead of the log.
 
 The library is single-threaded, does no I/O and no networking. Sync is
 byte buffers in, byte buffers out — you bring the transport.
@@ -37,7 +41,7 @@ syncing incrementally.
 include(FetchContent)
 FetchContent_Declare(crdtcxx
   GIT_REPOSITORY https://github.com/Reim-developer/crdtcxx.git
-  GIT_TAG v0.6.0)
+  GIT_TAG v0.7.0)
 FetchContent_MakeAvailable(crdtcxx)
 
 target_link_libraries(my_app PRIVATE crdtcxx)
