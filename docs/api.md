@@ -4,7 +4,7 @@ A C++20 CRDT / local-first sync engine. One document type, `crdt::doc`:
 a JSON-like tree replicated by an op log. Include the umbrella header:
 
 ```cpp
-#include "crdtcxx/crdtcxx.h"
+#include "crdtcxx/crdtcxx.hxx"
 ```
 
 ## Model

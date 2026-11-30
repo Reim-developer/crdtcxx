@@ -2,7 +2,7 @@
 // and the serialized log size. Not a Google Benchmark: run it once
 // and record the numbers in bench/README.md.
 //   /tmp/crdt-bench/crdtcxx_memory
-#include "crdtcxx/crdtcxx.h"
+#include "crdtcxx/crdtcxx.hxx"
 
 #include <sys/resource.h>
 

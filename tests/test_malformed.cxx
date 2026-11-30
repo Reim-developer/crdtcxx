@@ -1,6 +1,6 @@
 // Malformed input: truncated or corrupt op-log bytes must produce a
 // clean error, never a crash, and must leave the doc unchanged.
-#include "crdtcxx/crdtcxx.h"
+#include "crdtcxx/crdtcxx.hxx"
 
 #include <gtest/gtest.h>
 

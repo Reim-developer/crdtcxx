@@ -11,7 +11,7 @@ byte buffers in, byte buffers out — you bring the transport.
 ## Example
 
 ```cpp
-#include "crdtcxx/crdtcxx.h"
+#include "crdtcxx/crdtcxx.hxx"
 #include <cstdio>
 #include <vector>
 int main() {

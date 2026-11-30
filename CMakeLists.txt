@@ -6,9 +6,9 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
 add_library(crdtcxx
-    src/codec.cpp
-    src/doc.cpp
-    src/error.cpp
+    src/codec.cxx
+    src/doc.cxx
+    src/error.cxx
 )
 target_include_directories(crdtcxx PUBLIC
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
@@ -124,7 +124,7 @@ if(CRDTCXX_FUZZING)
     target_compile_options(crdtcxx PRIVATE -fsanitize=fuzzer,address)
     target_link_options(crdtcxx INTERFACE -fsanitize=address)
 
-    add_executable(fuzz_decode fuzz/fuzz_decode.cpp)
+    add_executable(fuzz_decode fuzz/fuzz_decode.cxx)
     target_link_libraries(fuzz_decode PRIVATE crdtcxx)
     target_compile_options(fuzz_decode PRIVATE -Wall -Wextra -Werror
         -fsanitize=fuzzer,address)

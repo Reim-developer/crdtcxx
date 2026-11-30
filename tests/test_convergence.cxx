@@ -4,7 +4,7 @@
 // The generator drives the public API only. Each scenario uses a
 // deterministic seed (0xC0FFEE + scenario index), so any failure is
 // reproducible by re-running the scenario number.
-#include "crdtcxx/crdtcxx.h"
+#include "crdtcxx/crdtcxx.hxx"
 
 #include <gtest/gtest.h>
 

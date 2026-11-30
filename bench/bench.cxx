@@ -29,7 +29,7 @@
 // loop: state.iterations() is 0 inside the loop in benchmark 1.8.3,
 // so SetItemsProcessed(state.iterations() * N) silently records 0.
 
-#include "crdtcxx/crdtcxx.h"
+#include "crdtcxx/crdtcxx.hxx"
 
 #include <benchmark/benchmark.h>
 

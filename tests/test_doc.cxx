@@ -1,4 +1,4 @@
-#include "crdtcxx/crdtcxx.h"
+#include "crdtcxx/crdtcxx.hxx"
 
 #include <gtest/gtest.h>
 

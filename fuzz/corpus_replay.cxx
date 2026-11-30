@@ -5,7 +5,7 @@
 // Seeds are lowercase hex text, one line per file (hex text, not raw
 // bytes, because the push route reads every snapshot file as UTF-8).
 // Each file is hex-decoded, then run through the invariants in
-// check_input.h. Any violation fails the run. A crash fails the test
+// check_input.hxx. Any violation fails the run. A crash fails the test
 // by itself (the process dies nonzero).
 #include <cstdio>
 #include <cstdlib>
@@ -13,7 +13,7 @@
 #include <fstream>
 #include <vector>
 
-#include "check_input.h"
+#include "check_input.hxx"
 
 // A corpus seed larger than this is rejected, not read. Seeds are small
 // by design; the cap only stops a stray huge file from eating memory in
