@@ -44,6 +44,7 @@ if(CRDTCXX_BUILD_TESTS)
         tests/test_sync.cxx
         tests/test_convergence.cxx
         tests/test_malformed.cxx
+        tests/test_patches.cxx
     )
     target_link_libraries(crdtcxx_tests PRIVATE crdtcxx GTest::gtest_main)
     if(MSVC)
