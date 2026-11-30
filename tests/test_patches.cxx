@@ -545,6 +545,10 @@ struct slots {
     std::vector<crdt::path> lists;
     std::vector<crdt::path> counters;
     std::vector<crdt::path> removable;
+    // Paths whose value is a string: text nodes AND plain string
+    // scalars. Text ops on a scalar fail with type_mismatch, which
+    // the generator treats as "not a text node, skip".
+    std::vector<crdt::path> strings;
 };
 
 void collect(const crdt::value& v, const crdt::path& p, slots& s) {
@@ -572,6 +576,9 @@ void collect(const crdt::value& v, const crdt::path& p, slots& s) {
         }
         case crdt::value::kind::counter:
             s.counters.push_back(p);
+            break;
+        case crdt::value::kind::string:
+            s.strings.push_back(p);
             break;
         default:
             break;
@@ -607,12 +614,29 @@ const char* random_key(std::mt19937_64& rng) {
     return k_keys[rng() % 7];
 }
 
+const char* random_text_run(std::mt19937_64& rng) {
+    // Multi-byte runs exercise code-point indexing in the mirror:
+    // Vietnamese diacritics (1 code point each, 2-3 bytes) and emoji
+    // (1 code point, 4 bytes) must never be split by an index.
+    static const char* k_runs[] = {"a", "xy", "hello", "Tiếng", "😀",
+                                   "a😀b", "Việt 😀!", "zz", ""};
+    return k_runs[rng() % 9];
+}
+
+// The current string at a collected path (text node or scalar).
+std::string string_at(crdt::doc& d, const crdt::path& p) {
+    crdt::value v;
+    EXPECT_FALSE(d.get(p, v));
+    EXPECT_EQ(v.type(), crdt::value::kind::string);
+    return std::get<std::string>(v.data);
+}
+
 void do_random_op(crdt::doc& d, std::mt19937_64& rng) {
     crdt::value root;
     ASSERT_FALSE(d.get({}, root));
     slots s;
     collect(root, {}, s);
-    const int action = static_cast<int>(rng() % 10);
+    const int action = static_cast<int>(rng() % 14);
     std::error_code ec;
     switch (action) {
         case 0:
@@ -670,6 +694,68 @@ void do_random_op(crdt::doc& d, std::mt19937_64& rng) {
                 const crdt::path& parent = s.maps[pick(rng, s.maps.size())];
                 ec = d.put_counter(parent, random_key(rng));
             }
+            break;
+        }
+        case 10: {
+            // Create a text node in a random map.
+            const crdt::path& parent = s.maps[pick(rng, s.maps.size())];
+            ec = d.make_text(parent, random_key(rng));
+            break;
+        }
+        case 11: {
+            // Create a text node inside a random list (or a map if
+            // there is no list yet).
+            if (s.lists.empty()) {
+                const crdt::path& parent =
+                    s.maps[pick(rng, s.maps.size())];
+                ec = d.make_text(parent, random_key(rng));
+                break;
+            }
+            const crdt::path& parent = s.lists[pick(rng, s.lists.size())];
+            crdt::value list_v;
+            ASSERT_FALSE(d.get(parent, list_v));
+            const std::size_t size =
+                std::get<crdt::value::list>(list_v.data).size();
+            ec = d.make_text_at(parent, pick(rng, size + 1));
+            break;
+        }
+        case 12: {
+            // Type a run into a random string path. On a plain
+            // scalar this is a type error — skip, the path is not
+            // a text node.
+            if (s.strings.empty()) {
+                const crdt::path& parent =
+                    s.maps[pick(rng, s.maps.size())];
+                ec = d.make_text(parent, random_key(rng));
+                break;
+            }
+            const crdt::path& target =
+                s.strings[pick(rng, s.strings.size())];
+            const std::string cur = string_at(d, target);
+            const std::size_t count = crdt_test::utf8_count(cur);
+            ec = d.insert_text(target, pick(rng, count + 1),
+                               random_text_run(rng));
+            if (ec == crdt::make_error_code(crdt::errc::type_mismatch))
+                return;  // plain scalar, not a text node
+            break;
+        }
+        case 13: {
+            // Delete a range of a random string path (whole,
+            // partial, or empty — all legal). Same skip rule as 12.
+            if (s.strings.empty()) {
+                const crdt::path& parent =
+                    s.maps[pick(rng, s.maps.size())];
+                ec = d.make_text(parent, random_key(rng));
+                break;
+            }
+            const crdt::path& target =
+                s.strings[pick(rng, s.strings.size())];
+            const std::string cur = string_at(d, target);
+            const std::size_t count = crdt_test::utf8_count(cur);
+            const std::size_t at = pick(rng, count + 1);
+            ec = d.delete_text(target, at, pick(rng, count - at + 1));
+            if (ec == crdt::make_error_code(crdt::errc::type_mismatch))
+                return;  // plain scalar, not a text node
             break;
         }
         default: {
