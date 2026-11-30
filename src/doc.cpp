@@ -155,12 +155,42 @@ std::int64_t saturating_add(std::int64_t a, std::int64_t b) noexcept {
 }
 
 std::int64_t node::counter_value() const {
-    std::int64_t sum = 0;
+    // The counter's value is the sum of its per-actor slot totals,
+    // clamped once to the int64 range. It must NOT be a pairwise
+    // saturating fold: saturating addition is not associative, so
+    // folding it over the hash table's iteration order made the value
+    // depend on the order ops were applied — a doc loaded from the
+    // wire (ops in wire order) and the same doc reloaded from its own
+    // save (ops in log order, sorted by op id) disagreed on a counter
+    // whose true sum overflows int64 (found by libFuzzer: the true
+    // sum is below INT64_MIN, but the fold reported INT64_MIN + 5,
+    // then INT64_MIN + 3 after a reload). Accumulate the exact sum in
+    // a 128-bit (hi, lo) pair instead — portable, no __int128, which
+    // MSVC lacks — and clamp once at the end. The result is a pure
+    // function of the op set, independent of application order.
+    std::int64_t hi = 0;
+    std::uint64_t lo = 0;
     for (const auto& [actor, slot] : slots) {
         (void)actor;
-        sum = saturating_add(sum, slot.second);
+        const std::int64_t v = slot.second;
+        const std::uint64_t uv = static_cast<std::uint64_t>(v);
+        const std::uint64_t next_lo = lo + uv;
+        hi += (v < 0 ? -1 : 0) + (next_lo < lo ? 1 : 0);
+        lo = next_lo;
     }
-    return sum;
+    const std::int64_t max = (std::numeric_limits<std::int64_t>::max)();
+    const std::int64_t min = (std::numeric_limits<std::int64_t>::min)();
+    if (hi > 0) return max;
+    if (hi == 0) {
+        if (lo > static_cast<std::uint64_t>(max)) return max;
+        return static_cast<std::int64_t>(lo);
+    }
+    if (hi == -1) {
+        // value = lo - 2^64: in range exactly when lo >= 2^63.
+        if (lo < (std::uint64_t{1} << 63)) return min;
+        return static_cast<std::int64_t>(lo);
+    }
+    return min;  // hi < -1: the sum is below INT64_MIN
 }
 
 }  // namespace detail

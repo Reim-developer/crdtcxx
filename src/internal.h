@@ -141,7 +141,8 @@ struct node {
 
     // counter: actor -> (lamport of that actor's latest inc, its total)
     std::unordered_map<std::uint64_t, std::pair<std::uint64_t, std::int64_t>> slots;
-    std::int64_t counter_value() const;  // saturating sum of slot totals
+    std::int64_t counter_value() const;  // exact sum of slot totals,
+                                         // clamped once to the int64 range
 };
 
 std::int64_t saturating_add(std::int64_t a, std::int64_t b) noexcept;
