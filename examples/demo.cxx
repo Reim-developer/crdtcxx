@@ -4,7 +4,7 @@
 // (Alice appends a line and bumps the view counter; Bob inserts a line
 // at the top and tags the note), then exchange incremental updates.
 // Both replicas converge to the same document, byte for byte.
-#include "crdtcxx/crdtcxx.hxx"
+#include <crdtcxx/crdtcxx.hxx>
 
 #include <cstdio>
 #include <map>

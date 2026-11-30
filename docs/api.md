@@ -4,7 +4,7 @@ A C++20 CRDT / local-first sync engine. One document type, `crdt::doc`:
 a JSON-like tree replicated by an op log. Include the umbrella header:
 
 ```cpp
-#include "crdtcxx/crdtcxx.hxx"
+#include <crdtcxx/crdtcxx.hxx>
 ```
 
 ## Model
@@ -20,7 +20,7 @@ A document is a tree. The root is a map. Each node is one of:
 - **scalar** — null, bool, int64, double, or string.
 
 Text is a list of characters through the same RGA. There is no rich
-text, no marks, and no movable lists in v0.1.0.
+text, no marks, and no movable lists in this version.
 
 Every mutation is an **op** carrying an actor id (a random 64-bit id
 per doc instance, never 0) and a Lamport timestamp. Ops are the unit of
@@ -150,7 +150,7 @@ Example (verified against the real binary — the output below is
 what this program prints):
 
 ```cpp
-#include "crdtcxx/crdtcxx.hxx"
+#include <crdtcxx/crdtcxx.hxx>
 
 #include <cstdio>
 #include <string>
@@ -297,7 +297,7 @@ Semantics:
 - **Local atomicity.** If any staged op fails validation at commit
   time, the whole commit fails and the doc is unchanged — a save
   taken before and after a failed commit is byte-identical.
-  Staging validates cheaply (bad paths, wrong types), but commit
+  Staging rejects bad paths and wrong types, but commit
   re-validates everything against the doc state at commit time,
   because direct `doc` mutations may have happened between
   staging and commit. Lamport timestamps are assigned at commit
@@ -327,25 +327,20 @@ Semantics:
   patches in member order. One drain can contain a whole group —
   and a UI may apply the drain as one refresh.
 
-Wire: each member op is a normal op plus group identity. The group
-id is the first member's op id — no new id space, and every replica
-can derive it from the first member it sees. On the wire a grouped
-op carries a kind byte `7` (`k_op_grouped`), then the group Lamport
-(`u64`), then the group size (`u32`), then the real kind byte and
-fields: 13 bytes per member op. The format version stays 1, and a
-save containing no transaction is byte-identical to the save the
-previous version would have written — old readers load it fine. A
-save containing a transaction is NOT readable by v0.5.0 or earlier:
-the old decoder rejects the unknown kind byte `7` with a clean
-`bad_data` error and leaves the doc unchanged (empty dump, empty
-state vector) — an honest break, not a silent one. See the Binary
-format section below.
+Wire: each member op is a normal op plus group identity. The format
+version stays 1, and a save containing no transaction is
+byte-identical to the save the previous version would have written —
+old readers load it fine. A save containing a transaction is NOT
+readable by v0.5.0 or earlier: the old decoder rejects it with a
+clean `bad_data` error and leaves the doc unchanged (empty dump,
+empty state vector) — an honest break, not a silent one. See the
+Binary format section below.
 
 Example (verified against the real binary — the output below is
 what this program prints):
 
 ```cpp
-#include "crdtcxx/crdtcxx.hxx"
+#include <crdtcxx/crdtcxx.hxx>
 
 #include <cstdio>
 #include <string>
@@ -505,12 +500,12 @@ reply contains exactly the ops A has not seen.
 
 `load` is idempotent (loading the same bytes twice changes nothing)
 and order-independent (ops arriving before their dependencies are
-buffered in `pending_` and retried on every `load`). Malformed bytes
+buffered and retried on every `load`). Malformed bytes
 return `bad_data` and leave the doc unchanged. Ops whose dependencies
 never arrive stay pending; they do not block the ops that can apply.
 
 Persistence is the same mechanism: `save` writes the whole log,
-`load` restores it. There is no snapshot or compaction in v0.1.0.
+`load` restores it. There is no snapshot or compaction in this version.
 
 ### Change observation (`take_patches`)
 
@@ -576,7 +571,7 @@ Example (verified against the real binary — the output below is
 what this program prints):
 
 ```cpp
-#include "crdtcxx/crdtcxx.hxx"
+#include <crdtcxx/crdtcxx.hxx>
 
 #include <cstdio>
 #include <string>
@@ -735,16 +730,12 @@ log.
 Wire compatibility: the format version stays 1, and a v0.6.0 save
 that contains no transaction is byte-identical to the save v0.5.0
 would have written for the same ops — old readers load it fine.
-A save that contains a transaction (grouped ops carry kind byte 7,
-then the group Lamport `u64` and the group size `u32`, 13 bytes
-per member op) is NOT readable by v0.5.0 or earlier: the old
-decoder rejects the unknown kind byte with a clean `bad_data`
-error and leaves the doc unchanged (empty dump, empty state
-vector) — it never silently drops the group or corrupts state.
-This is an honest break, not a silent one: if you persist saves
-across versions, a save written by v0.6.0 after any transaction
-requires a v0.6.0+ reader. A save that contains text ops (new op
-kinds 5/6, payload tag 8) is likewise NOT readable by v0.4.0 or
+A save that contains a transaction is NOT readable by v0.5.0 or
+earlier: the old decoder rejects it with a clean `bad_data` error
+and leaves the doc unchanged — it never silently drops the group or
+corrupts state. If you persist saves across versions, a save written
+by v0.6.0 after any transaction requires a v0.6.0+ reader. A save
+that contains text ops is likewise NOT readable by v0.4.0 or
 earlier, as in v0.5.0.
 
 ## Limits (v0.6.0)
@@ -762,9 +753,8 @@ earlier, as in v0.5.0.
   entries; the run itself is stored once, in the op's payload.
 - No sockets, no threads, no I/O: the caller owns transport, storage,
   and synchronization.
-- A transaction stages its ops on a scratch copy of the doc (built
-  once, on first staging) and re-validates at commit time, so a
+- A transaction re-validates its staged ops at commit time, so a
   100-op transaction costs more than 100 single ops (see
-  docs/performance.md) — the price of atomicity. A transaction
-  must not outlive its doc, and there is no read-your-writes:
-  reads inside a transaction see the pre-transaction state.
+  docs/performance.md). A transaction must not outlive its doc, and
+  there is no read-your-writes: reads inside a transaction see the
+  pre-transaction state.

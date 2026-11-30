@@ -180,11 +180,6 @@ struct op {
     // it is neither stored nor validated. group_size sits right
     // after `kind` so it reuses the padding the kind byte already
     // leaves; the group Lamport is the 8 bytes the size grows by.
-    // (A full group op_id would cost 16 bytes and push the op to
-    // 192 bytes, which measurably slows the mutation hot paths —
-    // MapPutSame and CounterInc both lose ~25%, a malloc size-class
-    // effect on the op-log tree nodes; at 184 bytes they are
-    // identical to the 176-byte op.)
     std::uint32_t group_size = 0;
     std::uint64_t group_lamport = 0;
     op_id parent{};  // map_put/map_remove/list_insert/list_remove
