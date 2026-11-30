@@ -9,6 +9,9 @@
 //   byte (an empty vector means "the peer has nothing");
 // - re-loading the saved bytes into a fresh doc reproduces the same dump;
 // - loading the same input twice is a no-op (op_count unchanged).
+// - load_snapshot() never crashes; a snapshot that loads must
+//   round-trip (dump identical after re-snapshot + load), and
+//   loading the same snapshot twice is a no-op.
 #pragma once
 
 #include <cstddef>
@@ -38,5 +41,25 @@ inline bool crdt_check_input(const std::uint8_t* data, std::size_t size) {
     const std::size_t before = d.op_count();
     (void)d.load(data, size);
     if (d.op_count() != before) return false;
+    // Snapshot bytes: load_snapshot must not crash, and a snapshot
+    // that loads must round-trip (re-snapshot + load gives the same
+    // dump), and loading the same snapshot twice is a no-op.
+    crdt::doc d3(3);
+    const std::error_code snap_ec = d3.load_snapshot(data, size);
+    if (!snap_ec) {
+        std::string dump3;
+        if (d3.dump(dump3)) return false;
+        std::vector<std::uint8_t> snap2;
+        if (d3.snapshot(snap2)) return false;
+        crdt::doc d4(4);
+        if (d4.load_snapshot(snap2)) return false;
+        std::string dump4;
+        if (d4.dump(dump4)) return false;
+        if (dump3 != dump4) return false;
+        if (d3.load_snapshot(data, size)) return false;
+        std::string dump3b;
+        if (d3.dump(dump3b)) return false;
+        if (dump3 != dump3b) return false;
+    }
     return true;
 }

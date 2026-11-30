@@ -1756,13 +1756,19 @@ struct doc::impl {
                 }
             }
             if (!all_dead) continue;
+            // Clear the holder's link to this subtree — but only
+            // if it still points at this node. A losing LWW put's
+            // orphan keeps a stale holder link: the holder's
+            // entry now points at the winning node, and clearing
+            // it would disconnect the visible state.
             detail::node* holder = r->holder_node;
             if (holder->type == detail::node::kind::map) {
                 auto* entry = holder->entries.find(r->holder_key);
-                if (entry != nullptr) entry->child = nullptr;
+                if (entry != nullptr && entry->child == r)
+                    entry->child = nullptr;
             } else {
                 detail::node::list_element* el = r->holder_element;
-                if (el != nullptr) el->child = nullptr;
+                if (el != nullptr && el->child == r) el->child = nullptr;
             }
             drop_subtree(r);
         }
@@ -2114,7 +2120,11 @@ struct doc::impl {
             }
         }
         for (const detail::snapshot_node& sn : data.nodes) {
-            if (sn.holder == detail::k_root_id) continue;
+            // The root has no holder; every other node is held by
+            // some node, possibly the root (whose id is k_root_id,
+            // so the holder cannot be told apart from "none" by
+            // its id alone — the node's own id is the test).
+            if (sn.id == detail::k_root_id) continue;
             detail::node* n = find_node(sn.id);
             detail::node* holder = find_node(sn.holder);
             n->holder_node = holder;
