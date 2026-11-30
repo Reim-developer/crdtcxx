@@ -1,5 +1,108 @@
 # crdtcxx performance
 
+## v0.5.0
+
+v0.5.0 adds one feature — the text type (`docs/api.md`): a text
+node whose characters merge individually, reusing the RGA list
+machinery, with code-point indices over UTF-8. The performance
+story of this version is two regressions found by the benchmark
+suite and the property tests, measured to their mechanism, and
+fixed — not a speedup. Numbers are medians of 3 interleaved full
+runs (each run is itself the median of 3 repetitions), g++ 13.3.0
+Release, this machine, same harness as v0.4.0. The v0.4.0 column
+was re-measured in the same session, not copied from the v0.4.0
+section below. The noise floor is the same as v0.4.0's: this VM's
+shared CPU moves single benchmarks by ±10% between runs, so any
+delta inside ±10% is noise unless a focused re-measurement says
+otherwise; the focused numbers are given after the table.
+
+### Before / after
+
+| Benchmark | v0.4.0 | v0.5.0 | Change |
+|---|---|---|---:|
+| MapPutNew (20k new keys) | 3.71M ops/s | 3.21M ops/s | -13% * |
+| MapPutSame (20k overwrites) | 5.92M ops/s | 5.84M ops/s | -1% |
+| ListAppend (500, 2k list) | 3.48M ops/s | 3.47M ops/s | 0% |
+| ListInsertHead (500) | 2.12M ops/s | 2.19M ops/s | +3% |
+| ListInsertMiddle (500) | 177k ops/s | 178k ops/s | +1% |
+| ListRemoveHead (500) | 590k ops/s | 596k ops/s | +1% |
+| CounterInc (20k) | 5.77M ops/s | 5.85M ops/s | +1% |
+| CodecDecode (100k ops) | 13.83M ops/s | 12.08M ops/s | -13% * |
+| Save (100k ops) | 26.81M ops/s | 27.62M ops/s | +3% |
+| LoadFresh (100k ops) | 1.98M ops/s | 1.98M ops/s | 0% |
+| LoadDuplicate (100k ops) | 4.78M ops/s | 4.33M ops/s | -9% |
+| IncrementalSave (10k new) | 2.73M ops/s | 3.02M ops/s | +11% |
+| IncrementalLoad (10k new) | 1.90M ops/s | 1.83M ops/s | -4% |
+| Dump (2k list) | 74.1 µs | 78.8 µs | -6% |
+| TextInsertRun (100x 100-char) | — | 14.5 µs/op | new |
+| TextInsertLongPaste (1x 10k-char) | — | 1.17 ms/op | new |
+| TextDelete (100x 100-char) | — | 53.3 µs/op | new |
+| ListInsertCharPerChar (10k x 1-char) | — | 338 ns/op | new |
+
+\* The two `-13%` rows are full-suite medians, not focused
+measurements, and both shrink to noise when measured properly:
+MapPutNew 276 → 293 ns/put (+6%) and CodecDecode 84.4 → 85.5
+ns/op (+1%) in 4 interleaved rounds of just those benchmarks.
+The full-suite runs share one long process with the 100k-op
+log benchmarks, so heap state differs from the focused runs;
+the focused numbers are the verdict. LoadDuplicate is +8% in
+the same focused re-measurement (224 → 242 ns/op) — inside the
+noise band, at its edge.
+
+### The headline: text vs per-character list inserts
+
+Building the same 10,000 characters: as text, 100 `insert_text`
+ops of a 100-char run take 1.45 ms; as per-character list inserts,
+10,000 ops take 3.38 ms. Text is 2.3x faster in time and 100x
+fewer ops — and a 10,000-character paste is a single op
+(1.17 ms, 117 ns/char). The op count is the real win: every op is
+a log entry, a sync unit, and a patch record, so the text type
+does not just type faster, it syncs and observes 100x less.
+
+### Regression 1: range delete was O(N^2) (found by the new bench)
+
+The first implementation of `delete_text` re-derived each
+target's visible index by walking its ancestor chain
+(`visible_index`, O(depth) — and a text is a chain, so depth ==
+position). Deleting 100 characters 100 times from a 10,000-char
+text took 472 ms, the last delete alone 10.5 ms: the time grew
+with the tombstone count, not the live size. The fix groups the
+targets in one scan of the visible sequence (target ids sorted
+once for binary search) and erases each run in one `erase` call
+instead of one per character: the same workload now takes 5.5 ms
+(86x faster), and a single 100-char delete from a 100k-char text
+takes 1.1 ms. The regression test is `Text.RangeDeleteIsNotQuadratic`
+(100 deletes of 100 chars from a 10,000-char text in under
+100 ms; the broken code took 472 ms) plus `Text.DuplicateDeleteTargetIsHarmless`,
+which covers a second defect the rewrite closed: a forged
+`text_delete` op repeating a target id made the old code erase the
+wrong element (the successor) and then leave the tombstoned flag
+and visible-sequence membership diverged — the erased element
+stayed "live" in the flag, corrupting every later index
+computation on that list. The new code derives everything from
+the visible-sequence scan, so a duplicate target is harmless.
+
+### Regression 2: the patch record grew 40 -> 56 bytes (found by MapPutNew)
+
+The first implementation stored the text fields as three extra
+record fields (`count` u64 plus `text_begin`/`text_count` u32),
+growing `patch_record` from 40 to 56 bytes. MapPutNew slowed
+13–17% (280 → 316 ns/put, reproduced 8/8 alternating runs) even
+though map puts never touch the text fields — the mutation hot
+path pays for every byte of the record. A bisection build with
+the record shrunk back to 40 bytes recovered MapPutNew fully
+(276 ns/put). The fix packs the kind-specific payload into one
+64-bit `extra` slot (counter delta, delete run length, or
+text_begin | text_count << 32), keeping the record at 40 bytes,
+with a `static_assert(sizeof(patch_record) == 40)` so a future
+growth fails the build instead of silently costing 13%.
+
+Memory and compile time: unchanged in any measurable way — the
+op grew by 8 bytes (the `targets` pointer, null for every op
+kind except `text_delete`), `sizeof(value)` is still 56, and the
+node is still 288 bytes. The wire format version stays 1; saves
+without text ops are byte-identical to v0.4.0.
+
 ## v0.4.0
 
 v0.4.0 adds one feature — the `take_patches()` change-observation

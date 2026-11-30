@@ -419,4 +419,115 @@ BENCHMARK(BM_Dump)->Iterations(20)->Repetitions(3)->Unit(benchmark::kMicrosecond
 
 }  // namespace
 
+// ---------------------------------------------------------------- text --
+
+// Text: inserting a run as ONE op. 100 inserts of a 100-char run at
+// the tail — 10,000 characters, 100 ops. Compare with
+// BM_ListInsertCharPerChar, which builds the same 10,000 characters
+// with 10,000 per-char list inserts.
+void BM_TextInsertRun(benchmark::State& state) {
+    const std::string run(100, 'x');
+    std::int64_t done = 0;
+    std::int64_t chars = 0;
+    std::unique_ptr<crdt::doc> prev;
+    for (auto _ : state) {
+        state.PauseTiming();
+        prev.reset();
+        auto d = std::make_unique<crdt::doc>(1);
+        (void)d->make_text({}, "body");
+        const crdt::path p = k("body");
+        state.ResumeTiming();
+        for (int i = 0; i < 100; ++i) {
+            if (d->insert_text(p, static_cast<std::size_t>(i) * 100, run)) {
+                state.SkipWithError("insert_text failed");
+                break;
+            }
+        }
+        prev = std::move(d);
+        done += 100;
+        chars += 10'000;
+    }
+    state.SetItemsProcessed(done);
+    state.SetBytesProcessed(chars);
+}
+BENCHMARK(BM_TextInsertRun)->Iterations(5)->Repetitions(3)->Unit(benchmark::kMicrosecond);
+
+// The old way to build text: one list insert per character. Same
+// 10,000 characters as BM_TextInsertRun, but 10,000 ops instead of
+// 100 — the headline comparison for the text type.
+void BM_ListInsertCharPerChar(benchmark::State& state) {
+    std::int64_t done = 0;
+    std::unique_ptr<crdt::doc> prev;
+    for (auto _ : state) {
+        state.PauseTiming();
+        prev.reset();
+        auto d = std::make_unique<crdt::doc>(1);
+        (void)d->make_list({}, "chars");
+        const crdt::path p = k("chars");
+        state.ResumeTiming();
+        for (int i = 0; i < 10'000; ++i) {
+            if (d->insert(p, static_cast<std::size_t>(i),
+                          crdt::value{"x"})) {
+                state.SkipWithError("insert failed");
+                break;
+            }
+        }
+        prev = std::move(d);
+        done += 10'000;
+    }
+    state.SetItemsProcessed(done);
+}
+BENCHMARK(BM_ListInsertCharPerChar)->Iterations(3)->Repetitions(3)->Unit(benchmark::kMicrosecond);
+
+// One 10,000-char paste as a single op.
+void BM_TextInsertLongPaste(benchmark::State& state) {
+    const std::string paste(10'000, 'y');
+    std::int64_t done = 0;
+    std::int64_t chars = 0;
+    std::unique_ptr<crdt::doc> prev;
+    for (auto _ : state) {
+        state.PauseTiming();
+        prev.reset();
+        auto d = std::make_unique<crdt::doc>(1);
+        (void)d->make_text({}, "body");
+        const crdt::path p = k("body");
+        state.ResumeTiming();
+        if (d->insert_text(p, 0, paste)) {
+            state.SkipWithError("insert_text failed");
+        }
+        prev = std::move(d);
+        done += 1;
+        chars += 10'000;
+    }
+    state.SetItemsProcessed(done);
+    state.SetBytesProcessed(chars);
+}
+BENCHMARK(BM_TextInsertLongPaste)->Iterations(5)->Repetitions(3)->Unit(benchmark::kMicrosecond);
+
+// Deleting 100-char ranges from the head of a 10,000-char text.
+void BM_TextDelete(benchmark::State& state) {
+    const std::string run(10'000, 'z');
+    std::int64_t done = 0;
+    std::unique_ptr<crdt::doc> prev;
+    for (auto _ : state) {
+        state.PauseTiming();
+        prev.reset();
+        auto d = std::make_unique<crdt::doc>(1);
+        (void)d->make_text({}, "body");
+        const crdt::path p = k("body");
+        (void)d->insert_text(p, 0, run);
+        state.ResumeTiming();
+        for (int i = 0; i < 100; ++i) {
+            if (d->delete_text(p, 0, 100)) {
+                state.SkipWithError("delete_text failed");
+                break;
+            }
+        }
+        prev = std::move(d);
+        done += 100;
+    }
+    state.SetItemsProcessed(done);
+}
+BENCHMARK(BM_TextDelete)->Iterations(5)->Repetitions(3)->Unit(benchmark::kMicrosecond);
+
 BENCHMARK_MAIN();

@@ -6,6 +6,8 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
+#include <chrono>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -391,4 +393,93 @@ TEST(Text, V040SaveLoadsCleanly) {
               "{\"flag\":true,\"items\":[{\"inner\":\"deep\"},\"one\",2],"
               "\"n\":43,\"pi\":3.25,\"views\":counter(13)}");
     EXPECT_EQ(save(d), bytes);
+}
+
+// Regression: deleting a range deep in a long text was O(N^2).
+// The old code re-derived each target's visible index by walking
+// its ancestor chain (O(depth), and a text is a chain, so depth ==
+// position): 100 deletes of 100 chars from a 10,000-char text
+// took 472 ms, the last delete alone 10.5 ms. The fix groups the
+// targets in one scan of the visible sequence: 5.5 ms total.
+// The 100 ms bound sits 18x above the fixed time and 4.7x below
+// the broken time on the reference machine; if it ever flakes on
+// a slow runner, re-baseline from those two numbers, do not just
+// raise the bound.
+TEST(Text, RangeDeleteIsNotQuadratic) {
+    crdt::doc d(1);
+    ASSERT_FALSE(d.make_text({}, "t"));
+    ASSERT_FALSE(d.insert_text(k("t"), 0, std::string(10'000, 'z')));
+    const auto start = std::chrono::steady_clock::now();
+    for (int i = 0; i < 100; ++i) {
+        ASSERT_FALSE(d.delete_text(k("t"), 0, 100));
+    }
+    const auto elapsed = std::chrono::steady_clock::now() - start;
+    EXPECT_EQ(get_str(d, k("t")), "");
+    EXPECT_LT(elapsed, std::chrono::milliseconds(100))
+        << "range delete regressed to quadratic";
+}
+
+// Regression: a forged text_delete op repeating a target id.
+// The old code derived each target's index by walking its ancestor
+// chain, so the duplicate was processed twice: the second removal
+// re-derived the (now tombstoned) element's index and erased the
+// visible element sitting there instead — the character AFTER the
+// target. Deleting [b, b, d] from "abcdef" must delete exactly b
+// and d ("acef"); the old code also deleted c ("aef") and emitted
+// a patch deleting index 0. Forged by patching the save bytes:
+// the target ids are 16-byte little-endian (lamport, actor)
+// pairs, and (4,1) occurs exactly once in the save.
+TEST(Text, DuplicateDeleteTargetIsHarmless) {
+    crdt::doc d(1);
+    ASSERT_FALSE(d.make_text({}, "t"));
+    ASSERT_FALSE(d.insert_text(k("t"), 0, "abcdef"));
+    ASSERT_FALSE(d.delete_text(k("t"), 1, 3));  // targets b, c, d
+    std::vector<std::uint8_t> bytes = save(d);
+    const auto id_bytes = [](std::uint64_t lamport) {
+        std::vector<std::uint8_t> out(16, 0);
+        for (int i = 0; i < 8; ++i)
+            out[i] = static_cast<std::uint8_t>(lamport >> (8 * i));
+        out[8] = 1;  // actor 1
+        return out;
+    };
+    const std::vector<std::uint8_t> target_b = id_bytes(3);
+    const std::vector<std::uint8_t> target_c = id_bytes(4);
+    const std::vector<std::uint8_t> target_d = id_bytes(5);
+    const auto count_occurrences = [&](const std::vector<std::uint8_t>& pat) {
+        std::size_t n = 0;
+        for (std::size_t i = 0; i + pat.size() <= bytes.size(); ++i)
+            if (std::equal(pat.begin(), pat.end(), bytes.begin() +
+                                                      static_cast<std::ptrdiff_t>(i)))
+                ++n;
+        return n;
+    };
+    // Self-check the forgery: each target id occurs exactly once,
+    // so the overwrite below hits targets[1] and nothing else.
+    ASSERT_EQ(count_occurrences(target_b), 1u);
+    ASSERT_EQ(count_occurrences(target_c), 1u);
+    ASSERT_EQ(count_occurrences(target_d), 1u);
+    auto at = std::search(bytes.begin(), bytes.end(), target_c.begin(),
+                          target_c.end());
+    ASSERT_NE(at, bytes.end());
+    std::copy(target_b.begin(), target_b.end(), at);  // targets: b, b, d
+    crdt::doc e(2);
+    ASSERT_FALSE(e.load(bytes));
+    EXPECT_EQ(get_str(e, k("t")), "acef");
+    // The duplicate contributes no patch of its own: after the
+    // make_text and insert patches, one run for b and one for d,
+    // at the indices the mirror is in when it applies each patch.
+    std::vector<crdt::patch> patches = drain(e);
+    ASSERT_EQ(patches.size(), 4u);
+    EXPECT_EQ(patches[0].kind, crdt::patch_kind::make_text);
+    EXPECT_EQ(patches[1].kind, crdt::patch_kind::text_insert);
+    EXPECT_EQ(patches[2].kind, crdt::patch_kind::text_delete);
+    EXPECT_EQ(patches[2].target,
+              (crdt::path{crdt::path_segment::key_of("t"),
+                          crdt::path_segment::index_of(1)}));
+    EXPECT_EQ(patches[2].length, 1u);
+    EXPECT_EQ(patches[3].kind, crdt::patch_kind::text_delete);
+    EXPECT_EQ(patches[3].target,
+              (crdt::path{crdt::path_segment::key_of("t"),
+                          crdt::path_segment::index_of(2)}));
+    EXPECT_EQ(patches[3].length, 1u);
 }

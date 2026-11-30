@@ -271,45 +271,56 @@ struct doc::impl {
     //   - op: the op's id. Its kind, key, payload and parent chain
     //     all come from the op log (log_ is never erased) when
     //     take_patches() converts the record.
-    //   - delta: counter_inc only — the change in the clamped
-    //     counter value, computed at apply time from the counter's
-    //     running sum (O(1)); it cannot be recovered at drain time
-    //     without replaying the counter's history.
-    //   - list_index: list_insert/list_remove only — the element's
-    //     visible index at apply time. Indices shift as the list
-    //     changes, so they must be captured now.
-    //   - count: text_delete only — the number of characters this
-    //     record's run actually tombstoned. A delete's targets may
-    //     already be dead (a concurrent delete got there first), so
-    //     the count is not derivable from the op at drain time; it
-    //     has to be captured here, per run (see apply_op).
-    //   - text_begin/text_count: text_insert only — this run's
-    //     slice of the op's run string, as a character offset and
-    //     length. A concurrent insert splits one op's run into
-    //     several patches, and each patch's new_value is only its
-    //     own slice; the slice is recovered at drain time from the
-    //     op's string (see take_patches).
+    //   - list_index: list/text ops only — the element's visible
+    //     index at apply time. Indices shift as the list changes,
+    //     so they must be captured now.
+    //   - extra: ONE 64-bit kind-specific slot, interpreted by the
+    //     op kind at drain time (see take_patches):
+    //       counter_inc: the change in the clamped counter value
+    //         (i64 bits), computed at apply time from the counter's
+    //         running sum (O(1)); it cannot be recovered at drain
+    //         time without replaying the counter's history.
+    //       text_delete: the run length (u32) — the number of
+    //         characters this record's run actually tombstoned. A
+    //         delete's targets may already be dead (a concurrent
+    //         delete got there first), so the count is not
+    //         derivable from the op at drain time; it has to be
+    //         captured here, per run (see apply_op). The wire
+    //         format already caps a delete op at 2^32-1 targets,
+    //         so a u32 cannot truncate a legal op.
+    //       text_insert: the run's slice of the op's run string —
+    //         text_begin in the low 32 bits, text_count in the
+    //         high 32. A concurrent insert splits one op's run
+    //         into several patches, and each patch's new_value is
+    //         only its own slice; the slice is recovered at drain
+    //         time from the op's string (see take_patches).
+    //       everything else: 0.
     //   - idx_begin/idx_count: the slice of patch_indices_ holding
     //     the apply-time visible indices of the list-held ancestors
     //     of the changed node, bottom-up. Map-held ancestors need
     //     no entry: their keys come from the op log at drain time.
-    // The record is 56 bytes and trivially copyable. Records live
-    // in fixed-size blocks (see patch_blocks_): a record is written
-    // once and never moved. A plain vector would reallocate by
-    // doubling and move-construct every record on each growth —
-    // measured 2026-11-30 at ~190 ns per push for the old 96-byte
+    // The record is 40 bytes and trivially copyable, and it MUST
+    // stay that size: growing it to 56 bytes (a separate u64 count
+    // plus two u32 text fields) cost MapPutNew 13% (280 -> 316
+    // ns/put, reproduced 8/8 alternating runs, fully recovered by
+    // shrinking it back to 40) — the mutation hot path pays for
+    // every byte of the record. Records live in fixed-size blocks
+    // (see patch_blocks_): a record is written once and never
+    // moved. A plain vector would reallocate by doubling and
+    // move-construct every record on each growth — measured
+    // 2026-11-30 at ~190 ns per push for the old 96-byte
     // string/variant record, and still ~2x40 bytes copied per
     // record amortised for a trivially copyable one.
     struct patch_record {
         detail::op_id op;
-        std::int64_t delta = 0;
         std::uint64_t list_index = 0;
-        std::uint64_t count = 0;
+        std::uint64_t extra = 0;
         std::uint32_t idx_begin = 0;
         std::uint32_t idx_count = 0;
-        std::uint32_t text_begin = 0;
-        std::uint32_t text_count = 0;
     };
+    static_assert(sizeof(patch_record) == 40,
+                  "patch_record must stay 40 bytes: 56 bytes cost "
+                  "MapPutNew 13% (see the comment above)");
     static_assert(std::is_trivially_copyable_v<patch_record>,
                   "patch_record must stay trivially copyable: the "
                   "mutation hot path pays for every copy");
@@ -336,10 +347,13 @@ struct doc::impl {
     std::vector<std::uint64_t> patch_indices_;
 
     // Record one visible-effect patch for a change caused by `o`
-    // at `base` (the container/counter the op acted on). `delta`
-    // is the clamped counter delta (counter_inc only, 0 otherwise);
+    // at `base` (the container/counter the op acted on).
     // `list_index` is the apply-time visible index of the inserted
-    // or removed element (list ops only, 0 otherwise).
+    // or removed element (list/text ops only, 0 otherwise).
+    // `extra` is the kind-specific payload, packed into one u64
+    // (see patch_record): the counter delta for counter_inc, the
+    // run length for text_delete, text_begin | text_count << 32
+    // for text_insert, 0 otherwise.
     //
     // `known_visible` is true only for local ops: every local
     // mutation resolves its target through the visible tree
@@ -357,21 +371,15 @@ struct doc::impl {
     // verifies every link against the holder's current state and
     // records nothing when the effect is not visible.
     //
-    // `count` is the text_delete run length (0 for every other
-    // op): the number of characters this record's run actually
-    // tombstoned. One delete op produces one record per contiguous
-    // run (see apply_op), because a concurrent insert inside the
-    // deleted range splits it — a single (index, length) cannot
-    // describe a split range. `text_begin`/`text_count` are the
-    // text_insert run's slice of the op's run string (character
-    // offset and length, 0 otherwise): one insert op also produces
+    // One delete op produces one record per contiguous run (see
+    // apply_op), because a concurrent insert inside the deleted
+    // range splits it — a single (index, length) cannot describe
+    // a split range. One insert op also produces
     // one record per run, and each record's patch carries only its
     // own slice as new_value.
     void record_patch(detail::node* base, const detail::op& o,
-                      std::int64_t delta, std::uint64_t list_index,
-                      bool known_visible, std::uint64_t count = 0,
-                      std::uint32_t text_begin = 0,
-                      std::uint32_t text_count = 0) {
+                      std::uint64_t list_index, bool known_visible,
+                      std::uint64_t extra = 0) {
         const std::uint32_t begin =
             static_cast<std::uint32_t>(patch_indices_.size());
         bool visible = true;
@@ -410,8 +418,8 @@ struct doc::impl {
         }
         const std::uint32_t count32 = static_cast<std::uint32_t>(
             patch_indices_.size() - begin);
-        patch_push(patch_record{o.id, delta, list_index, count, begin,
-                                count32, text_begin, text_count});
+        patch_push(patch_record{o.id, list_index, extra, begin,
+                                count32});
     }
 
     impl() {
@@ -765,7 +773,7 @@ struct doc::impl {
                     entry.removed = false;
                     entry.child = child;
                     if (child == nullptr) entry.scalar = o.data;
-                    if (!same_scalar) record_patch(parent, o, 0, 0, known_visible);
+                    if (!same_scalar) record_patch(parent, o, 0, known_visible);
                 }
                 return std::error_code{};
             }
@@ -784,7 +792,7 @@ struct doc::impl {
                         entry.last_op.lamport != 0 && !entry.removed;
                     entry.last_op = o.id;
                     entry.removed = true;
-                    if (was_visible) record_patch(parent, o, 0, 0, known_visible);
+                    if (was_visible) record_patch(parent, o, 0, known_visible);
                 }
                 return std::error_code{};
             }
@@ -828,7 +836,7 @@ struct doc::impl {
                     stored->child->holder_element = stored;
                 }
                 const std::size_t index = add_visible(parent, stored);
-                record_patch(parent, o, 0, static_cast<std::uint64_t>(index),
+                record_patch(parent, o, static_cast<std::uint64_t>(index),
                              known_visible);
                 return std::error_code{};
             }
@@ -843,7 +851,7 @@ struct doc::impl {
                 detail::node::list_element* el = *found;
                 if (!el->tombstoned) {
                     const std::size_t index = remove_visible(parent, el);
-                    record_patch(parent, o, 0, static_cast<std::uint64_t>(index),
+                    record_patch(parent, o, static_cast<std::uint64_t>(index),
                                  known_visible);
                 }
                 return std::error_code{};
@@ -868,7 +876,10 @@ struct doc::impl {
                     detail::add_i64_to_128(node->sum_hi, node->sum_lo, o.total);
                     const std::int64_t after = node->counter_value();
                     const std::int64_t d = clamped_diff(after, before);
-                    if (d != 0) record_patch(node, o, d, 0, known_visible);
+                    if (d != 0)
+                        record_patch(
+                            node, o, 0, known_visible,
+                            static_cast<std::uint64_t>(d));
                 }
                 return std::error_code{};
             }
@@ -961,11 +972,12 @@ struct doc::impl {
                 const auto flush_run = [&](std::size_t start,
                                            std::size_t first_char,
                                            std::size_t chars) {
-                    record_patch(parent, o, 0,
+                    record_patch(parent, o,
                                  static_cast<std::uint64_t>(start),
-                                 known_visible, 0,
-                                 static_cast<std::uint32_t>(first_char),
-                                 static_cast<std::uint32_t>(chars));
+                                 known_visible,
+                                 static_cast<std::uint64_t>(first_char) |
+                                     (static_cast<std::uint64_t>(chars)
+                                      << 32));
                 };
                 while (found < n && scan < parent->visible_.size()) {
                     detail::node::list_element* el = parent->visible_[scan];
@@ -1022,15 +1034,32 @@ struct doc::impl {
                 // index adjusted for the runs already gone —
                 // exactly the coordinates the mirror is in when it
                 // applies that patch.
+                //
+                // The indices come from ONE scan of the visible
+                // sequence: a visible_index call per target would
+                // walk each target's ancestor chain (O(depth)),
+                // which is O(N^2) for a range deep in a long text
+                // — a text is a chain, so depth == position, and
+                // deleting from the head repeatedly left the tail
+                // 10,000 deep: 100 deletes of 100 chars took
+                // 472 ms, the last one 10.5 ms alone. The target
+                // ids are sorted once for binary search; the scan
+                // picks out the live targets in visible order.
+                // (A forged op repeating a target id is also
+                // harmless here: each element appears at most once
+                // in the scan, where the old per-target walk would
+                // have removed a neighbouring element twice.)
+                std::vector<detail::op_id> sorted_targets = *o.targets;
+                std::sort(sorted_targets.begin(), sorted_targets.end());
                 std::vector<std::pair<detail::node::list_element*,
                                       std::size_t>> live;
                 live.reserve(o.targets->size());
-                for (const detail::op_id& id : *o.targets) {
-                    detail::node::list_element* el =
-                        *parent->elements.find(id);
-                    if (el->tombstoned) continue;
-                    live.emplace_back(
-                        el, visible_index(parent, el->parent, el->id));
+                for (std::size_t idx = 0; idx < parent->visible_.size();
+                     ++idx) {
+                    detail::node::list_element* el = parent->visible_[idx];
+                    if (std::binary_search(sorted_targets.begin(),
+                                           sorted_targets.end(), el->id))
+                        live.emplace_back(el, idx);
                 }
                 std::size_t tombstoned = 0;
                 std::size_t i = 0;
@@ -1041,13 +1070,26 @@ struct doc::impl {
                         ++j;
                     const std::size_t run_start = live[i].second;
                     const std::size_t run_len = j - i;
-                    record_patch(parent, o, 0,
+                    record_patch(parent, o,
                                  static_cast<std::uint64_t>(run_start -
                                                             tombstoned),
                                  known_visible,
                                  static_cast<std::uint64_t>(run_len));
+                    // Tombstone the run, then drop it from the
+                    // visible sequence in one erase: erasing per
+                    // element would memmove the tail once per
+                    // character. One version bump per run: the
+                    // lazy subtree counts go stale on any change.
                     for (std::size_t k = i; k < j; ++k)
-                        remove_visible(parent, live[k].first);
+                        live[k].first->tombstoned = true;
+                    parent->visible_.erase(
+                        parent->visible_.begin() +
+                            static_cast<std::ptrdiff_t>(run_start -
+                                                        tombstoned),
+                        parent->visible_.begin() +
+                            static_cast<std::ptrdiff_t>(
+                                run_start - tombstoned + run_len));
+                    ++parent->version;
                     tombstoned += run_len;
                     i = j;
                 }
@@ -1544,7 +1586,7 @@ std::error_code doc::take_patches(std::vector<patch>& out) {
                     break;
                 case detail::op_kind::counter_inc:
                     p.kind = patch_kind::counter_inc;
-                    p.delta = rec.delta;
+                    p.delta = static_cast<std::int64_t>(rec.extra);
                     break;
                 case detail::op_kind::text_insert: {
                     // One record per run; new_value is only this
@@ -1555,10 +1597,14 @@ std::error_code doc::take_patches(std::vector<patch>& out) {
                         static_cast<std::size_t>(rec.list_index)));
                     const std::string& run =
                         std::get<std::string>(o.data.scalar);
+                    const std::uint32_t text_begin =
+                        static_cast<std::uint32_t>(rec.extra);
+                    const std::uint32_t text_count =
+                        static_cast<std::uint32_t>(rec.extra >> 32);
                     const std::size_t begin = detail::utf8_byte_offset(
-                        run, rec.text_begin);
+                        run, text_begin);
                     const std::size_t end = detail::utf8_byte_offset(
-                        run, rec.text_begin + rec.text_count);
+                        run, text_begin + text_count);
                     p.new_value = value{run.substr(begin, end - begin)};
                     break;
                 }
@@ -1566,7 +1612,7 @@ std::error_code doc::take_patches(std::vector<patch>& out) {
                     p.kind = patch_kind::text_delete;
                     p.target.push_back(path_segment::index_of(
                         static_cast<std::size_t>(rec.list_index)));
-                    p.length = static_cast<std::size_t>(rec.count);
+                    p.length = static_cast<std::size_t>(rec.extra);
                     break;
             }
             tmp.push_back(std::move(p));

@@ -90,15 +90,178 @@ std::error_code insert(const path& parent, std::size_t index, const value& scala
 std::error_code put_counter(const path& parent, const std::string& key);
 std::error_code make_map(const path& parent, const std::string& key);
 std::error_code make_list(const path& parent, const std::string& key);
+std::error_code make_text(const path& parent, const std::string& key);
 std::error_code insert_counter(const path& parent, std::size_t index);
 std::error_code make_map_at(const path& parent, std::size_t index);
 std::error_code make_list_at(const path& parent, std::size_t index);
+std::error_code make_text_at(const path& parent, std::size_t index);
 std::error_code remove(const path& target);  // not the root
 std::error_code increment(const path& target, std::int64_t delta);  // may be negative
 ```
 
 `insert` at `index == size` appends. Indices address the *visible*
 list (tombstoned elements excluded).
+
+### Text (per-character collaborative text)
+
+A plain string is a scalar: two peers editing the same string merge
+by last-writer-wins, and the loser loses the whole string. A text
+node is a string whose characters merge individually, using the same
+RGA machinery as a list (each character is an element; the node
+reads back as a plain string via `get()`/`dump()` — there is no new
+`value` kind, and `sizeof(value)` is unchanged):
+
+```cpp
+// Create a text node (an empty string) in a map / list.
+std::error_code make_text(const path& parent, const std::string& key);
+std::error_code make_text_at(const path& parent, std::size_t index);
+// Insert a whole run as ONE op; delete a range as ONE op.
+std::error_code insert_text(const path& target, std::size_t index,
+                            std::string_view run);
+std::error_code delete_text(const path& target, std::size_t index,
+                            std::size_t length);
+```
+
+Indices and lengths are **Unicode scalar values (code points)** over
+UTF-8 storage — never byte indices. Inserting at a code-point
+boundary can never split a multi-byte sequence: `"a😀b"` has 3 code
+points, so index 1 is between `a` and the emoji and index 2 is
+between the emoji and `b`. `insert_text` rejects invalid UTF-8
+(overlong encodings, surrogates, truncated sequences, stray
+continuation bytes, values above U+10FFFF) with `invalid_argument`
+and applies nothing. A delete running past the end is clamped to
+the text that remains; an index past the end is `invalid_argument`.
+Inserting into a non-text node (a plain string scalar, a map, a
+list) is `type_mismatch`, and inserting a list element or a map
+value into a text node is the same — a text node holds characters
+only. Empty inserts and empty deletes succeed and create no op.
+Kind transitions work both ways: `put` replaces a text node with a
+scalar, `make_text` replaces a scalar with a text node, `remove`
+deletes the whole node.
+
+Concurrent inserts at the same position both survive, in a
+deterministic order (by op id); a delete tombstones only the
+character ids that existed when it was created, so an insert
+concurrent with a delete of a range it was not in survives — the
+standard RGA semantics, shared with lists.
+
+Example (verified against the real binary — the output below is
+what this program prints):
+
+```cpp
+#include "crdtcxx/crdtcxx.hxx"
+
+#include <cstdio>
+#include <string>
+#include <vector>
+
+namespace {
+
+const char* kind_name(crdt::patch_kind k) {
+    switch (k) {
+        case crdt::patch_kind::put: return "put";
+        case crdt::patch_kind::make_map: return "make_map";
+        case crdt::patch_kind::make_list: return "make_list";
+        case crdt::patch_kind::make_counter: return "make_counter";
+        case crdt::patch_kind::make_text: return "make_text";
+        case crdt::patch_kind::insert: return "insert";
+        case crdt::patch_kind::remove: return "remove";
+        case crdt::patch_kind::counter_inc: return "counter_inc";
+        case crdt::patch_kind::text_insert: return "text_insert";
+        case crdt::patch_kind::text_delete: return "text_delete";
+    }
+    return "?";
+}
+
+void show(const char* label, crdt::doc& d) {
+    std::string out;
+    (void)d.dump(out);
+    std::printf("%s: %s\n", label, out.c_str());
+}
+
+void show_patches(const char* label, crdt::doc& d) {
+    std::vector<crdt::patch> patches;
+    (void)d.take_patches(patches);
+    std::printf("%s: %zu patch(es)\n", label, patches.size());
+    for (const auto& p : patches) {
+        std::string path;
+        for (const auto& seg : p.target) {
+            if (seg.is_index) {
+                path += "[" + std::to_string(seg.index) + "]";
+            } else {
+                path += "/";
+                path += seg.key;
+            }
+        }
+        std::string value;
+        if (p.new_value.type() == crdt::value::kind::string)
+            value = std::get<std::string>(p.new_value.data);
+        std::printf("  %-12s %-10s len=%zu value='%s'\n",
+                    kind_name(p.kind), path.c_str(), p.length,
+                    value.c_str());
+    }
+}
+
+}  // namespace
+
+int main() {
+    crdt::doc alice(1), bob(2);
+    const crdt::path body = {crdt::path_segment::key_of("body")};
+    (void)alice.make_text({}, "body");
+    (void)alice.insert_text(body, 0, "hello");
+    std::vector<std::uint8_t> bytes;
+    (void)alice.save(bytes);
+    (void)bob.load(bytes);
+    show("after sync", bob);
+
+    // Concurrent typing at the same position: both survive.
+    (void)alice.insert_text(body, 5, " world");
+    (void)bob.insert_text(body, 5, ",");
+    std::vector<std::uint8_t> a_bytes, b_bytes;
+    (void)alice.save(a_bytes);
+    (void)bob.save(b_bytes);
+    (void)alice.load(b_bytes);
+    (void)bob.load(a_bytes);
+    show("alice converged", alice);
+    show("bob converged", bob);
+
+    // Delete one character (the comma) and read the patches.
+    (void)alice.delete_text(body, 5, 1);
+    show("alice after delete", alice);
+    show_patches("alice patches", alice);
+
+    // Code-point indices: Vietnamese and emoji are one index each.
+    const crdt::path vn = {crdt::path_segment::key_of("vn")};
+    (void)alice.make_text({}, "vn");
+    (void)alice.insert_text(vn, 0, "Tiếng Việt 😀");
+    (void)alice.insert_text(vn, 6, "!");
+    show("vietnamese", alice);
+    (void)alice.delete_text(vn, 12, 1);  // the emoji is index 12
+    show("emoji deleted", alice);
+    return 0;
+}
+```
+
+```
+after sync: {"body":"hello"}
+alice converged: {"body":"hello, world"}
+bob converged: {"body":"hello, world"}
+alice after delete: {"body":"hello world"}
+alice patches: 5 patch(es)
+  make_text    /body      len=0 value=''
+  text_insert  /body[0]   len=0 value='hello'
+  text_insert  /body[5]   len=0 value=' world'
+  text_insert  /body[5]   len=0 value=','
+  text_delete  /body[5]   len=1 value=''
+vietnamese: {"body":"hello world","vn":"Ti\u00e1\u00ba\u00bfng !Vi\u00e1\u00bb\u0087t \u00f0\u009f\u0098\u0080"}
+emoji deleted: {"body":"hello world","vn":"Ti\u00e1\u00ba\u00bfng !Vi\u00e1\u00bb\u0087t "}
+```
+
+(The dump escapes non-ASCII as `\uXXXX`; the strings themselves
+are plain UTF-8.) Note the drain covers everything since the doc
+was created — `alice` never drained before — and the concurrent
+inserts appear as two separate `text_insert` patches at the same
+index, in apply order.
 
 ### Sync and persistence
 
@@ -142,16 +305,22 @@ enum class patch_kind {
     make_map,      // a map appeared; new_value is an empty map
     make_list,     // a list appeared; new_value is an empty list
     make_counter,  // a counter appeared; new_value is counter(0)
+    make_text,     // a text node appeared; new_value is ""
     insert,        // a scalar was inserted into a list; new_value is it
     remove,        // a map key or list element disappeared
-    counter_inc    // a counter changed; delta is the signed change
+    counter_inc,   // a counter changed; delta is the signed change
+    text_insert,   // a run was inserted into a text node; new_value
+                   // is only this run's slice of the inserted text
+    text_delete    // a run was deleted from a text node; length is
+                   // the number of code points removed
 };
 
 struct patch {
     patch_kind kind = patch_kind::put;
     path target;  // full path from the root to the changed node
-    value new_value;  // put/insert/make_*: the new value (unused for remove)
+    value new_value;  // put/insert/make_*/text_insert: the new value
     std::int64_t delta = 0;  // counter_inc only: signed change in value
+    std::size_t length = 0;  // text_delete only: code points removed
     bool operator==(const patch&) const = default;
 };
 
@@ -343,11 +512,29 @@ byte, or repeated op id is a clean `bad_data` error, never a crash.
 Op ids are unique by construction, so a repeated id means a corrupt
 log.
 
-## Limits (v0.2.0)
+Wire compatibility: the format version stays 1, and a v0.5.0 save
+that contains no text ops is byte-identical to the save v0.4.0
+would have written for the same ops — old readers load it fine.
+A save that contains text ops (new op kinds 5/6, payload tag 8)
+is NOT readable by v0.4.0 or earlier: the old decoder rejects the
+unknown kind bytes with a clean `bad_data` error and leaves the doc
+unchanged — it never silently drops the text or corrupts state.
+This is an honest break, not a silent one: if you persist saves
+across versions, a save written by v0.5.0 after any text edit
+requires a v0.5.0+ reader.
+
+## Limits (v0.5.0)
 
 - No snapshot/compaction: the log only grows. `save` always writes
   the whole log; `save_incremental` is the way to send less.
 - List operations maintain the visible sequence incrementally
   (v0.2.0); appends are O(1), middle inserts walk the ancestor chain.
+- Text inserts are one op per run (a paste is one op, not one per
+  character). A range delete is linear in the text size (one scan
+  of the visible sequence plus one erase per run); deleting the
+  same range repeatedly is not quadratic — see docs/performance.md.
+- A text node is stored as one RGA element per code point, so a
+  10,000-character text holds 10,000 elements plus their op log
+  entries; the run itself is stored once, in the op's payload.
 - No sockets, no threads, no I/O: the caller owns transport, storage,
   and synchronization.

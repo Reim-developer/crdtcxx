@@ -141,4 +141,41 @@ measured the same way on the v0.1.0 tree with the identical
 - `IncrementalSave` / `IncrementalLoad`: divergent replicas, 10k new
   ops — save the delta / apply the delta.
 - `Dump`: canonical text dump of a 2k-element list.
+- `TextInsertRun`: 100 inserts of a 100-char run at the tail of a
+  text node (10,000 chars, 100 ops). Compare with
+  `ListInsertCharPerChar`: the same 10,000 chars as 10,000
+  per-character list inserts.
+- `TextInsertLongPaste`: one 10,000-char paste as a single op.
+- `TextDelete`: 100 deletes of 100 chars from the head of a
+  10,000-char text.
 - `crdtcxx_memory`: peak RSS for the 100k-op mixed doc, plus log size.
+
+## v0.5.0 (medians of 3 full runs, same machine and flags)
+
+| Benchmark | Median | Throughput | vs v0.4.0 |
+|---|---|---|---:|
+| MapPutNew | 6,224 µs | 3.21M ops/s | -13% * |
+| MapPutSame | 3,426 µs | 5.84M ops/s | -1% |
+| ListAppend | 144 µs | 3.47M ops/s | 0% |
+| ListInsertHead | 228 µs | 2.19M ops/s | +3% |
+| ListInsertMiddle | 2,807 µs | 178k ops/s | +1% |
+| ListRemoveHead | 839 µs | 596k ops/s | +1% |
+| CounterInc | 3,418 µs | 5.85M ops/s | +1% |
+| CodecDecode | 8,286 µs | 12.08M ops/s | -13% * |
+| Save | 3,655 µs | 27.66M ops/s | +3% |
+| LoadFresh | 50,467 µs | 1.98M ops/s | 0% |
+| LoadDuplicate | 23,107 µs | 4.33M ops/s | -9% |
+| IncrementalSave | 3,316 µs | 3.02M ops/s | +11% |
+| IncrementalLoad | 5,469 µs | 1.83M ops/s | -4% |
+| Dump | 79 µs | — | -6% |
+| TextInsertRun | 1,449 µs | 69k ops/s (145 ns/char) | new |
+| TextInsertLongPaste | 1,166 µs | 8.6k chars/ms (117 ns/char) | new |
+| TextDelete | 5,326 µs | 19k ops/s (53 µs/op) | new |
+| ListInsertCharPerChar | 3,383 µs | 2.96M ops/s (338 ns/char) | new |
+
+\* The two `-13%` rows are full-suite medians; focused
+re-measurement (4 interleaved rounds of just those benchmarks)
+gives MapPutNew +6% and CodecDecode +1% — both inside the noise
+band. See `docs/performance.md` for the full investigation,
+including the two regressions found and fixed in this release
+(the quadratic range delete and the 40 → 56 byte patch record).
