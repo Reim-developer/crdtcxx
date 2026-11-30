@@ -12,6 +12,19 @@
 // single benchmark run for minutes (notably list inserts, which
 // rebuild the visible sequence on every insert in v0.1.0).
 //
+// TIMING RULE (learned the hard way, 2026-11-29): exactly ONE
+// PauseTiming per iteration, at the top, and NO trailing PauseTiming.
+// In Google Benchmark 1.8.3, StopTimer() banks a bogus interval from
+// a stale start time when called while already paused (its BM_CHECK
+// does not abort in a Release build), so a trailing pause followed by
+// the next iteration's leading pause counts the timed section TWICE
+// and also counts the per-iteration teardown. Proven with a sanity
+// benchmark: 10 ms timed + 50 ms paused reported 20 ms with the
+// trailing pause, 10 ms without it. Benchmarks that build a fresh doc
+// per iteration therefore hand it to `prev` and destroy the previous
+// iteration's doc at the top of the next iteration, while paused —
+// destroying a 100k-op doc costs ~22 ms and must never be timed.
+//
 // Item/byte counters are accumulated by hand and set once after the
 // loop: state.iterations() is 0 inside the loop in benchmark 1.8.3,
 // so SetItemsProcessed(state.iterations() * N) silently records 0.
@@ -21,6 +34,8 @@
 #include <benchmark/benchmark.h>
 
 #include <cstdint>
+#include <map>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -90,18 +105,20 @@ const big_log& make_big_log() {
 void BM_MapPutNew(benchmark::State& state) {
     const std::vector<std::string> keys = make_keys(50'000);
     std::int64_t done = 0;
+    std::unique_ptr<crdt::doc> prev;
     for (auto _ : state) {
         state.PauseTiming();
-        crdt::doc d(1);
+        prev.reset();
+        auto d = std::make_unique<crdt::doc>(1);
         state.ResumeTiming();
         for (int i = 0; i < 20'000; ++i) {
-            if (d.put({}, keys[static_cast<std::size_t>(i)],
-                      crdt::value{static_cast<std::int64_t>(i)})) {
+            if (d->put({}, keys[static_cast<std::size_t>(i)],
+                       crdt::value{static_cast<std::int64_t>(i)})) {
                 state.SkipWithError("put failed");
                 break;
             }
         }
-        state.PauseTiming();
+        prev = std::move(d);
         done += 20'000;
     }
     state.SetItemsProcessed(done);
@@ -110,17 +127,19 @@ BENCHMARK(BM_MapPutNew)->Iterations(5)->Repetitions(3)->Unit(benchmark::kMicrose
 
 void BM_MapPutSame(benchmark::State& state) {
     std::int64_t done = 0;
+    std::unique_ptr<crdt::doc> prev;
     for (auto _ : state) {
         state.PauseTiming();
-        crdt::doc d(1);
+        prev.reset();
+        auto d = std::make_unique<crdt::doc>(1);
         state.ResumeTiming();
         for (int i = 0; i < 20'000; ++i) {
-            if (d.put({}, "same", crdt::value{static_cast<std::int64_t>(i)})) {
+            if (d->put({}, "same", crdt::value{static_cast<std::int64_t>(i)})) {
                 state.SkipWithError("put failed");
                 break;
             }
         }
-        state.PauseTiming();
+        prev = std::move(d);
         done += 20'000;
     }
     state.SetItemsProcessed(done);
@@ -131,20 +150,22 @@ BENCHMARK(BM_MapPutSame)->Iterations(5)->Repetitions(3)->Unit(benchmark::kMicros
 
 void BM_ListAppend(benchmark::State& state) {
     std::int64_t done = 0;
+    std::unique_ptr<crdt::doc> prev;
     for (auto _ : state) {
         state.PauseTiming();
-        crdt::doc d(1);
-        build_list(d, 2'000);
+        prev.reset();
+        auto d = std::make_unique<crdt::doc>(1);
+        build_list(*d, 2'000);
         const crdt::path p = k("items");
         state.ResumeTiming();
         for (int i = 0; i < 500; ++i) {
-            if (d.insert(p, 2'000 + static_cast<std::size_t>(i),
-                         crdt::value{static_cast<std::int64_t>(i)})) {
+            if (d->insert(p, 2'000 + static_cast<std::size_t>(i),
+                          crdt::value{static_cast<std::int64_t>(i)})) {
                 state.SkipWithError("insert failed");
                 break;
             }
         }
-        state.PauseTiming();
+        prev = std::move(d);
         done += 500;
     }
     state.SetItemsProcessed(done);
@@ -153,19 +174,21 @@ BENCHMARK(BM_ListAppend)->Iterations(3)->Repetitions(3)->Unit(benchmark::kMicros
 
 void BM_ListInsertHead(benchmark::State& state) {
     std::int64_t done = 0;
+    std::unique_ptr<crdt::doc> prev;
     for (auto _ : state) {
         state.PauseTiming();
-        crdt::doc d(1);
-        build_list(d, 2'000);
+        prev.reset();
+        auto d = std::make_unique<crdt::doc>(1);
+        build_list(*d, 2'000);
         const crdt::path p = k("items");
         state.ResumeTiming();
         for (int i = 0; i < 500; ++i) {
-            if (d.insert(p, 0, crdt::value{static_cast<std::int64_t>(i)})) {
+            if (d->insert(p, 0, crdt::value{static_cast<std::int64_t>(i)})) {
                 state.SkipWithError("insert failed");
                 break;
             }
         }
-        state.PauseTiming();
+        prev = std::move(d);
         done += 500;
     }
     state.SetItemsProcessed(done);
@@ -174,20 +197,22 @@ BENCHMARK(BM_ListInsertHead)->Iterations(3)->Repetitions(3)->Unit(benchmark::kMi
 
 void BM_ListInsertMiddle(benchmark::State& state) {
     std::int64_t done = 0;
+    std::unique_ptr<crdt::doc> prev;
     for (auto _ : state) {
         state.PauseTiming();
-        crdt::doc d(1);
-        build_list(d, 2'000);
+        prev.reset();
+        auto d = std::make_unique<crdt::doc>(1);
+        build_list(*d, 2'000);
         const crdt::path p = k("items");
         state.ResumeTiming();
         for (int i = 0; i < 500; ++i) {
             const std::size_t mid = 1'000 + static_cast<std::size_t>(i) / 2;
-            if (d.insert(p, mid, crdt::value{static_cast<std::int64_t>(i)})) {
+            if (d->insert(p, mid, crdt::value{static_cast<std::int64_t>(i)})) {
                 state.SkipWithError("insert failed");
                 break;
             }
         }
-        state.PauseTiming();
+        prev = std::move(d);
         done += 500;
     }
     state.SetItemsProcessed(done);
@@ -196,20 +221,22 @@ BENCHMARK(BM_ListInsertMiddle)->Iterations(3)->Repetitions(3)->Unit(benchmark::k
 
 void BM_ListRemoveHead(benchmark::State& state) {
     std::int64_t done = 0;
+    std::unique_ptr<crdt::doc> prev;
     for (auto _ : state) {
         state.PauseTiming();
-        crdt::doc d(1);
-        build_list(d, 2'000);
+        prev.reset();
+        auto d = std::make_unique<crdt::doc>(1);
+        build_list(*d, 2'000);
         const crdt::path p = k("items");
         state.ResumeTiming();
         for (int i = 0; i < 500; ++i) {
             const crdt::path target{p[0], path_segment::index_of(0)};
-            if (d.remove(target)) {
+            if (d->remove(target)) {
                 state.SkipWithError("remove failed");
                 break;
             }
         }
-        state.PauseTiming();
+        prev = std::move(d);
         done += 500;
     }
     state.SetItemsProcessed(done);
@@ -220,19 +247,21 @@ BENCHMARK(BM_ListRemoveHead)->Iterations(3)->Repetitions(3)->Unit(benchmark::kMi
 
 void BM_CounterInc(benchmark::State& state) {
     std::int64_t done = 0;
+    std::unique_ptr<crdt::doc> prev;
     for (auto _ : state) {
         state.PauseTiming();
-        crdt::doc d(1);
-        (void)d.put_counter({}, "views");
+        prev.reset();
+        auto d = std::make_unique<crdt::doc>(1);
+        (void)d->put_counter({}, "views");
         const crdt::path p = k("views");
         state.ResumeTiming();
         for (int i = 0; i < 20'000; ++i) {
-            if (d.increment(p, 1)) {
+            if (d->increment(p, 1)) {
                 state.SkipWithError("increment failed");
                 break;
             }
         }
-        state.PauseTiming();
+        prev = std::move(d);
         done += 20'000;
     }
     state.SetItemsProcessed(done);
@@ -245,12 +274,14 @@ void BM_CodecDecode(benchmark::State& state) {
     const big_log& log = make_big_log();
     std::int64_t done = 0;
     std::int64_t bytes = 0;
+    std::unique_ptr<crdt::doc> prev;
     for (auto _ : state) {
         state.PauseTiming();
-        crdt::doc d(1);
+        prev.reset();
+        auto d = std::make_unique<crdt::doc>(1);
         state.ResumeTiming();
-        if (d.load(log.bytes)) state.SkipWithError("load failed");
-        state.PauseTiming();
+        if (d->load(log.bytes)) state.SkipWithError("load failed");
+        prev = std::move(d);
         done += static_cast<std::int64_t>(log.op_count);
         bytes += static_cast<std::int64_t>(log.bytes.size());
     }
@@ -282,12 +313,14 @@ void BM_LoadFresh(benchmark::State& state) {
     const big_log& log = make_big_log();
     std::int64_t done = 0;
     std::int64_t bytes = 0;
+    std::unique_ptr<crdt::doc> prev;
     for (auto _ : state) {
         state.PauseTiming();
-        crdt::doc d(1);
+        prev.reset();
+        auto d = std::make_unique<crdt::doc>(1);
         state.ResumeTiming();
-        if (d.load(log.bytes)) state.SkipWithError("load failed");
-        state.PauseTiming();
+        if (d->load(log.bytes)) state.SkipWithError("load failed");
+        prev = std::move(d);
         done += static_cast<std::int64_t>(log.op_count);
         bytes += static_cast<std::int64_t>(log.bytes.size());
     }
@@ -353,13 +386,15 @@ void BM_IncrementalLoad(benchmark::State& state) {
     std::vector<std::uint8_t> delta;  // only the 10k extra ops
     (void)a.save_incremental(bvec, delta);
     std::int64_t done = 0;
+    std::unique_ptr<crdt::doc> prev;
     for (auto _ : state) {
         state.PauseTiming();
-        crdt::doc b(2);
-        (void)b.load(log.bytes);  // b has the base log already
+        prev.reset();
+        auto b = std::make_unique<crdt::doc>(2);
+        (void)b->load(log.bytes);  // b has the base log already
         state.ResumeTiming();
-        if (b.load(delta)) state.SkipWithError("load failed");
-        state.PauseTiming();
+        if (b->load(delta)) state.SkipWithError("load failed");
+        prev = std::move(b);
         done += 10'000;
     }
     state.SetItemsProcessed(done);

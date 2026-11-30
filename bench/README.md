@@ -12,30 +12,49 @@ cmake --build /tmp/crdt-bench -j4 --target crdtcxx_bench
 
 Numbers below are medians of 5 repetitions, same machine, same flags.
 "ops/s" counts library operations (one put / insert / increment / op
-decoded); "MB/s" is wire bytes. The v0.1.0 baseline was measured on
-the v0.2.0 tree before any optimization (code identical to the v0.1.0
-release except the version number).
+decoded); "MB/s" is wire bytes.
 
-## Baseline (v0.1.0 code)
+## A note on the numbers (read this first)
+
+The first baseline table published with this harness was WRONG, and
+the v0.2.0 work caught it. Every benchmark that builds a fresh doc
+per iteration used a trailing `state.PauseTiming()` after the timed
+section. In Google Benchmark 1.8.3, `StopTimer()` banks a bogus
+interval from a stale start time when called while already paused
+(its `BM_CHECK` does not abort in a Release build), so a trailing
+pause followed by the next iteration's leading pause counts the timed
+section TWICE — and also counts the per-iteration teardown
+(destroying a 100k-op doc costs ~22 ms). Proven with a sanity
+benchmark: 10 ms timed + 50 ms paused reported 20 ms with the
+trailing pause, 10 ms without it. The harness now uses exactly one
+`PauseTiming` per iteration, at the top, and destroys the previous
+iteration's doc at the top of the next iteration, while paused (see
+the TIMING RULE comment in `bench.cxx`). All numbers below were
+re-measured with the fixed harness, v0.1.0 and v0.2.0 on the same
+machine. The benchmarks that never used `PauseTiming` (`Save`,
+`LoadDuplicate`, `IncrementalSave`, `Dump`) match their old values,
+which is what the fix predicts.
+
+## Baseline (v0.1.0 code, fixed harness)
 
 Medians of 5 repetitions, g++ 13.3.0, Release, 4 CPUs:
 
 | Benchmark | Median | Throughput |
 |---|---|---|
-| MapPutNew (20k new keys) | 18,947 µs | 1.06M ops/s |
-| MapPutSame (20k overwrites) | 6,563 µs | 3.05M ops/s |
-| ListAppend (500 inserts, 2k list) | 560,534 µs | 893 ops/s |
-| ListInsertHead (500 inserts) | 496,030 µs | 1.01k ops/s |
-| ListInsertMiddle (500 inserts) | 529,541 µs | 944 ops/s |
-| ListRemoveHead (500 removes) | 412,729 µs | 1.21k ops/s |
-| CounterInc (20k increments) | 6,346 µs | 3.15M ops/s |
-| CodecDecode (100k ops) | 180,527 µs | 554k ops/s, 29.0 MiB/s |
-| Save (100k ops) | 10,378 µs | 9.64M ops/s, 504 MiB/s |
-| LoadFresh (100k ops) | 187,358 µs | 534k ops/s, 27.9 MiB/s |
-| LoadDuplicate (100k ops, already applied) | 39,478 µs | 2.53M ops/s |
-| IncrementalSave (10k new ops) | 5,275 µs | 1.90M ops/s, 101 MiB/s |
-| IncrementalLoad (10k new ops) | 30,616 µs | 329k ops/s |
-| Dump (2k-element list) | 602 µs | 14.1 MiB/s |
+| MapPutNew (20k new keys) | 8,350 µs | 2.40M ops/s |
+| MapPutSame (20k overwrites) | 3,121 µs | 6.41M ops/s |
+| ListAppend (500 inserts, 2k list) | 274,766 µs | 1.82k ops/s |
+| ListInsertHead (500 inserts) | 198,920 µs | 2.51k ops/s |
+| ListInsertMiddle (500 inserts) | 271,159 µs | 1.84k ops/s |
+| ListRemoveHead (500 removes) | 204,790 µs | 2.44k ops/s |
+| CounterInc (20k increments) | 2,999 µs | 6.67M ops/s |
+| CodecDecode (100k ops) | 86,498 µs | 1.16M ops/s, 60.6 MiB/s |
+| Save (100k ops) | 9,971 µs | 10.03M ops/s, 525 MiB/s |
+| LoadFresh (100k ops) | 89,343 µs | 1.13M ops/s, 59.0 MiB/s |
+| LoadDuplicate (100k ops, already applied) | 43,947 µs | 2.28M ops/s |
+| IncrementalSave (10k new ops) | 5,199 µs | 1.92M ops/s, 102.5 MiB/s |
+| IncrementalLoad (10k new ops) | 8,455 µs | 1.21M ops/s |
+| Dump (2k-element list) | 544 µs | 15.6 MiB/s |
 
 Memory (`crdtcxx_memory`, 100,002-op doc): peak RSS after build
 42,476 KiB; log size 5,488,986 bytes (54.9 bytes/op); peak RSS after
@@ -48,23 +67,60 @@ FetchContent), library only 5.7 s.
 Profile reading (by isolation): list ops are ~1000x slower than
 map/counter ops — every insert/remove rebuilds `visible_sequence()`
 (O(n log n), `std::map` + sort + `std::function` DFS). LoadFresh
-(534k/s) vs LoadDuplicate (2.53M/s) isolates apply+record at
-~1.5 µs/op against decode at ~0.4 µs/op. MapPutNew is ~3x
+(1.13M/s) vs LoadDuplicate (2.28M/s) isolates apply+record at
+~0.5 µs/op against decode at ~0.4 µs/op. MapPutNew is ~3x
 MapPutSame (one RB-tree node allocation per new key). Save is
 already near memcpy speed, so its win must come from removing the
 op copy-out, not from the encoder.
 
-## v0.2.0
+## v0.2.0 (same machine, same flags, fixed harness)
 
-<!-- filled in after the optimization work -->
+Median of two full runs (each a median of 5 repetitions):
+
+| Benchmark | Median | Throughput | vs v0.1.0 |
+|---|---|---|---|
+| MapPutNew | 6,031 µs | 3.32M ops/s | +38% |
+| MapPutSame | 3,569 µs | 5.60M ops/s | -13% |
+| ListAppend | 182 µs | 2.75M ops/s | 1510x |
+| ListInsertHead | 283 µs | 1.77M ops/s | 705x |
+| ListInsertMiddle | 4,743 µs | 105k ops/s | 57x |
+| ListRemoveHead | 1,222 µs | 409k ops/s | 168x |
+| CounterInc | 3,422 µs | 5.85M ops/s | -12% |
+| CodecDecode | 61,990 µs | 1.61M ops/s, 84.5 MiB/s | +39% |
+| Save | ~4,900 µs | ~21M ops/s, ~1.1 GiB/s | +109% |
+| LoadFresh | 62,237 µs | 1.61M ops/s, 84.1 MiB/s | +43% |
+| LoadDuplicate | 27,930 µs | 3.58M ops/s | +57% |
+| IncrementalSave | 3,452 µs | 2.93M ops/s, 156 MiB/s | +53% |
+| IncrementalLoad | 8,908 µs | 1.12M ops/s | -7% |
+| Dump | 73 µs | 116.7 MiB/s | 7.5x faster |
+
+Memory (`crdtcxx_memory`, 100,002-op doc): peak RSS after build
+40,320 KiB; log size 5,488,986 bytes (54.9 bytes/op — the wire
+format is unchanged); peak RSS after save 48,128 KiB; peak RSS after
+load into a second doc 98,892 KiB.
+
+Compile time (clean build, g++ 13.3.0, -j4, Release): library only
+6 s, the same as v0.1.0 measured the same way on the same machine —
+the templating costs nothing measurable. Full project 78 s vs 65.3 s
+is the FetchContent test/bench dependencies plus machine load, not
+the library (the library is 6 s of it either way).
+
+The three small negatives are real and understood, not noise:
+`MapPutSame`/`CounterInc` operate on a single key/counter, where a
+hash + bucket probe costs more than a one-node RB-tree find — the
+hash tables win at scale (`MapPutNew` +38%) and lose slightly on
+one-element maps. `IncrementalLoad` (-7%) is essentially flat: its
+delta is pure map puts, where per-key string hashing roughly cancels
+the faster decode. See `docs/performance.md` for the per-change
+breakdown.
 
 ## What the numbers mean
 
 - `MapPutNew` / `MapPutSame`: put throughput on the root map.
   New keys grow the map and the op log; same key re-puts one entry.
 - `ListAppend` / `ListInsertHead` / `ListInsertMiddle`: insert
-  throughput into a 2k-element list (2k inserts per iteration).
-- `ListRemoveHead`: remove throughput from the head of a 10k list.
+  throughput into a 2k-element list (500 inserts per iteration).
+- `ListRemoveHead`: remove throughput from the head of a 2k list.
 - `CounterInc`: increment throughput on one counter.
 - `CodecDecode`: decode + apply + record a 100k-op log into a fresh doc.
 - `LoadDuplicate`: load a 100k-op log the doc already has — decode +
