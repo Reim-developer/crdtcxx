@@ -22,6 +22,7 @@ else()
 endif()
 
 option(CRDTCXX_BUILD_TESTS "Build crdtcxx tests" ON)
+option(CRDTCXX_BUILD_BENCHMARKS "Build crdtcxx benchmarks" ON)
 option(CRDTCXX_FUZZING "Build libFuzzer targets (clang with libFuzzer only)" OFF)
 
 if(CRDTCXX_BUILD_TESTS)
@@ -81,6 +82,34 @@ if(CRDTCXX_BUILD_TESTS)
         "${CMAKE_CURRENT_SOURCE_DIR}/fuzz/corpus/*")
     add_test(NAME corpus_replay
         COMMAND crdtcxx_corpus_replay ${CRDTCXX_CORPUS_FILES})
+endif()
+
+if(CRDTCXX_BUILD_BENCHMARKS)
+    include(FetchContent)
+    FetchContent_Declare(
+        googlebenchmark
+        URL https://github.com/google/benchmark/archive/refs/tags/v1.8.3.zip
+        DOWNLOAD_EXTRACT_TIMESTAMP TRUE
+    )
+    # Benchmarks ship their own tests; we only want the library.
+    set(BENCHMARK_ENABLE_TESTING OFF CACHE BOOL "" FORCE)
+    FetchContent_MakeAvailable(googlebenchmark)
+
+    add_executable(crdtcxx_bench bench/bench.cxx)
+    target_link_libraries(crdtcxx_bench PRIVATE crdtcxx benchmark::benchmark)
+    if(MSVC)
+        target_compile_options(crdtcxx_bench PRIVATE /W4 /WX)
+    else()
+        target_compile_options(crdtcxx_bench PRIVATE -Wall -Wextra -Werror)
+    endif()
+
+    add_executable(crdtcxx_memory bench/memory.cxx)
+    target_link_libraries(crdtcxx_memory PRIVATE crdtcxx)
+    if(MSVC)
+        target_compile_options(crdtcxx_memory PRIVATE /W4 /WX)
+    else()
+        target_compile_options(crdtcxx_memory PRIVATE -Wall -Wextra -Werror)
+    endif()
 endif()
 
 if(CRDTCXX_FUZZING)
