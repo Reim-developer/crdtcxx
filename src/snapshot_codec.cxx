@@ -1,0 +1,438 @@
+// Snapshot codec: the CRDS snapshot format (see internal.hxx
+// snapshot_data). Kept in its own translation unit so the op-log
+// codec's hot encode path keeps its inlining profile: the snapshot
+// encoder is cold, the op encoder is not, and sharing one unit
+// cost the op encoder ~2x at -O3.
+#include "codec_util.hxx"
+#include "internal.hxx"
+
+#include "crdtcxx/error.hxx"
+
+#include <cstdint>
+#include <cstring>
+#include <utility>
+#include <vector>
+
+namespace crdt::detail {
+namespace {
+
+// Snapshot magic + version (its own magic so an op-log reader and
+// a snapshot reader can never mistake each other's bytes).
+constexpr std::uint8_t k_snapshot_magic[4] = {'C', 'R', 'D', 'S'};
+constexpr std::uint16_t k_snapshot_version = 1;
+
+// Scalar payload encoding, the same wire form as the op log's
+// payload (tag byte + value). Local to the snapshot codec so the
+// op-log codec's encode_payload keeps its call sites.
+void write_scalar(byte_writer& w, const payload& p) {
+    switch (p.tag) {
+        case payload_tag::null:
+            w.u8(k_tag_null);
+            break;
+        case payload_tag::boolean:
+            w.u8(k_tag_bool);
+            w.u8(std::get<bool>(p.scalar) ? 1 : 0);
+            break;
+        case payload_tag::integer:
+            w.u8(k_tag_int);
+            w.i64(std::get<std::int64_t>(p.scalar));
+            break;
+        case payload_tag::real:
+            w.u8(k_tag_double);
+            w.f64(std::get<double>(p.scalar));
+            break;
+        case payload_tag::string:
+            w.u8(k_tag_string);
+            w.str(std::get<std::string>(p.scalar));
+            break;
+        case payload_tag::map:
+            w.u8(k_tag_map);
+            break;
+        case payload_tag::list:
+            w.u8(k_tag_list);
+            break;
+        case payload_tag::counter:
+            w.u8(k_tag_counter);
+            break;
+        case payload_tag::text:
+            w.u8(k_tag_text);
+            break;
+    }
+}
+
+bool read_scalar(reader& r, payload& out) {
+    std::uint8_t tag = 0;
+    if (!r.u8(tag) || tag > k_tag_text) return false;
+    switch (tag) {
+        case k_tag_null:
+            out.tag = payload_tag::null;
+            return true;
+        case k_tag_bool: {
+            std::uint8_t b = 0;
+            if (!r.u8(b) || b > 1) return false;
+            out.tag = payload_tag::boolean;
+            out.scalar = b != 0;
+            return true;
+        }
+        case k_tag_int: {
+            std::int64_t v = 0;
+            if (!r.i64(v)) return false;
+            out.tag = payload_tag::integer;
+            out.scalar = v;
+            return true;
+        }
+        case k_tag_double: {
+            double v = 0;
+            if (!r.f64(v)) return false;
+            out.tag = payload_tag::real;
+            out.scalar = v;
+            return true;
+        }
+        case k_tag_string: {
+            std::string s;
+            if (!r.str(s)) return false;
+            out.tag = payload_tag::string;
+            out.scalar = std::move(s);
+            return true;
+        }
+        case k_tag_map:
+            out.tag = payload_tag::map;
+            return true;
+        case k_tag_list:
+            out.tag = payload_tag::list;
+            return true;
+        case k_tag_counter:
+            out.tag = payload_tag::counter;
+            return true;
+        case k_tag_text:
+            out.tag = payload_tag::text;
+            return true;
+        default:
+            return false;
+    }
+}
+
+}  // namespace
+
+std::vector<std::uint8_t> encode_snapshot(const snapshot_data& snap) {
+    std::vector<std::uint8_t> out;
+    byte_writer w(out);
+    w.bytes(k_snapshot_magic, 4);
+    w.u16(k_snapshot_version);
+    w.u32(static_cast<std::uint32_t>(snap.frontier.size()));
+    for (const auto& [actor, lamport] : snap.frontier) {
+        w.u64(actor);
+        w.u64(lamport);
+    }
+    w.u32(static_cast<std::uint32_t>(snap.nodes.size()));
+    for (const snapshot_node& n : snap.nodes) {
+        w.id(n.id);
+        w.u8(static_cast<std::uint8_t>(n.kind));
+        w.id(n.holder);
+        w.str(n.holder_key);
+        w.id(n.holder_element);
+        switch (n.kind) {
+            case node::kind::map: {
+                w.u32(static_cast<std::uint32_t>(n.entries.size()));
+                for (const snapshot_entry& e : n.entries) {
+                    w.str(e.key);
+                    w.id(e.last_op);
+                    w.u8(e.removed ? 1 : 0);
+                    if (e.child != k_root_id) {
+                        w.u8(1);
+                        w.id(e.child);
+                    } else {
+                        w.u8(0);
+                        write_scalar(w, e.scalar);
+                    }
+                }
+                break;
+            }
+            case node::kind::list:
+            case node::kind::text: {
+                w.u32(static_cast<std::uint32_t>(n.elements.size()));
+                for (const snapshot_element& e : n.elements) {
+                    w.id(e.id);
+                    w.id(e.after);
+                    w.u8(e.tombstoned ? 1 : 0);
+                    if (e.child != k_root_id) {
+                        w.u8(1);
+                        w.id(e.child);
+                    } else {
+                        w.u8(0);
+                        write_scalar(w, e.scalar);
+                    }
+                }
+                break;
+            }
+            case node::kind::counter: {
+                w.u32(static_cast<std::uint32_t>(n.slots.size()));
+                for (const auto& [actor, slot] : n.slots) {
+                    w.u64(actor);
+                    w.u64(slot.first);
+                    w.i64(slot.second);
+                }
+                break;
+            }
+        }
+    }
+    return out;
+}
+
+std::error_code decode_snapshot(const std::uint8_t* data, std::size_t size,
+                                snapshot_data& out) {
+    out.frontier.clear();
+    out.nodes.clear();
+    if (data == nullptr && size != 0)
+        return make_error_code(errc::invalid_argument);
+    reader r{data, size};
+    std::uint8_t magic[4] = {};
+    for (int i = 0; i < 4; ++i)
+        if (!r.u8(magic[i])) return make_error_code(errc::bad_data);
+    if (std::memcmp(magic, k_snapshot_magic, 4) != 0)
+        return make_error_code(errc::bad_data);
+    std::uint16_t version = 0;
+    if (!r.u16(version) || version != k_snapshot_version)
+        return make_error_code(errc::bad_data);
+    std::uint32_t frontier_count = 0;
+    if (!r.u32(frontier_count)) return make_error_code(errc::bad_data);
+    // One frontier entry is 16 bytes; a larger count cannot be real.
+    if (static_cast<std::size_t>(frontier_count) * 16 > r.n)
+        return make_error_code(errc::bad_data);
+    for (std::uint32_t i = 0; i < frontier_count; ++i) {
+        std::uint64_t actor = 0;
+        std::uint64_t lamport = 0;
+        if (!r.u64(actor) || !r.u64(lamport))
+            return make_error_code(errc::bad_data);
+        if (actor == 0) return make_error_code(errc::bad_data);
+        // A zero lamport means "nothing seen": it carries no
+        // information, so it is dropped, not stored.
+        if (lamport == 0) continue;
+        if (!out.frontier.emplace(actor, lamport).second)
+            return make_error_code(errc::bad_data);  // repeated actor
+    }
+    std::uint32_t node_count = 0;
+    if (!r.u32(node_count)) return make_error_code(errc::bad_data);
+    // One node is at least 57 bytes (id + kind + holder + key len +
+    // holder element + count).
+    if (static_cast<std::size_t>(node_count) * 57 > r.n)
+        return make_error_code(errc::bad_data);
+    out.nodes.reserve(node_count);
+    detail::flat_set<op_id, op_id_hash> node_ids;
+    node_ids.reserve(node_count);
+    bool have_root = false;
+    for (std::uint32_t i = 0; i < node_count; ++i) {
+        snapshot_node n;
+        if (!r.id(n.id)) return make_error_code(errc::bad_data);
+        std::uint8_t kind = 0;
+        if (!r.u8(kind) || kind > 3) return make_error_code(errc::bad_data);
+        n.kind = static_cast<node::kind>(kind);
+        if (!r.id(n.holder) || !r.str(n.holder_key) ||
+            !r.id(n.holder_element))
+            return make_error_code(errc::bad_data);
+        if (n.id == k_root_id) {
+            if (n.kind != node::kind::map || have_root)
+                return make_error_code(errc::bad_data);
+            have_root = true;
+        } else if (n.id.lamport == 0 || n.id.actor == 0) {
+            return make_error_code(errc::bad_data);
+        }
+        if (!node_ids.insert(n.id))
+            return make_error_code(errc::bad_data);  // repeated node id
+        switch (n.kind) {
+            case node::kind::map: {
+                std::uint32_t count = 0;
+                if (!r.u32(count)) return make_error_code(errc::bad_data);
+                // One entry is at least 23 bytes.
+                if (static_cast<std::size_t>(count) * 23 > r.n)
+                    return make_error_code(errc::bad_data);
+                n.entries.reserve(count);
+                detail::flat_set<std::string> keys;
+                keys.reserve(count);
+                for (std::uint32_t j = 0; j < count; ++j) {
+                    snapshot_entry e;
+                    if (!r.str(e.key)) return make_error_code(errc::bad_data);
+                    // Keys are unique in a map.
+                    if (!keys.insert(e.key))
+                        return make_error_code(errc::bad_data);
+                    if (!r.id(e.last_op))
+                        return make_error_code(errc::bad_data);
+                    if (e.last_op.lamport == 0 || e.last_op.actor == 0)
+                        return make_error_code(errc::bad_data);
+                    std::uint8_t removed = 0;
+                    std::uint8_t has_child = 0;
+                    if (!r.u8(removed) || removed > 1)
+                        return make_error_code(errc::bad_data);
+                    if (!r.u8(has_child) || has_child > 1)
+                        return make_error_code(errc::bad_data);
+                    e.removed = removed != 0;
+                    if (has_child != 0) {
+                        if (!r.id(e.child))
+                            return make_error_code(errc::bad_data);
+                        if (e.child == k_root_id)
+                            return make_error_code(errc::bad_data);
+                    } else {
+                        if (!read_scalar(r, e.scalar))
+                            return make_error_code(errc::bad_data);
+                    }
+                    n.entries.push_back(std::move(e));
+                }
+                break;
+            }
+            case node::kind::list:
+            case node::kind::text: {
+                std::uint32_t count = 0;
+                if (!r.u32(count)) return make_error_code(errc::bad_data);
+                // One element is at least 35 bytes.
+                if (static_cast<std::size_t>(count) * 35 > r.n)
+                    return make_error_code(errc::bad_data);
+                n.elements.reserve(count);
+                detail::flat_set<op_id, op_id_hash> element_ids;
+                element_ids.reserve(count);
+                for (std::uint32_t j = 0; j < count; ++j) {
+                    snapshot_element e;
+                    if (!r.id(e.id)) return make_error_code(errc::bad_data);
+                    if (!r.id(e.after))
+                        return make_error_code(errc::bad_data);
+                    std::uint8_t tombstoned = 0;
+                    std::uint8_t has_child = 0;
+                    if (!r.u8(tombstoned) || tombstoned > 1)
+                        return make_error_code(errc::bad_data);
+                    if (!r.u8(has_child) || has_child > 1)
+                        return make_error_code(errc::bad_data);
+                    e.tombstoned = tombstoned != 0;
+                    if (has_child != 0) {
+                        if (!r.id(e.child))
+                            return make_error_code(errc::bad_data);
+                        if (e.child == k_root_id)
+                            return make_error_code(errc::bad_data);
+                    } else {
+                        if (!read_scalar(r, e.scalar))
+                            return make_error_code(errc::bad_data);
+                    }
+                    if (e.id.lamport == 0 || e.id.actor == 0)
+                        return make_error_code(errc::bad_data);
+                    if (!element_ids.insert(e.id))
+                        return make_error_code(errc::bad_data);
+                    n.elements.push_back(std::move(e));
+                }
+                // An element's `after` is the head or another
+                // element of the same list, with a strictly smaller
+                // Lamport (the creator had seen it): the chain is
+                // acyclic by construction, and a forged cycle is
+                // rejected here, not during the rebuild.
+                for (const snapshot_element& e : n.elements) {
+                    if (e.after == k_root_id) continue;
+                    if (e.after == e.id ||
+                        e.after.lamport >= e.id.lamport ||
+                        !element_ids.contains(e.after))
+                        return make_error_code(errc::bad_data);
+                }
+                break;
+            }
+            case node::kind::counter: {
+                std::uint32_t count = 0;
+                if (!r.u32(count)) return make_error_code(errc::bad_data);
+                // One slot is 24 bytes.
+                if (static_cast<std::size_t>(count) * 24 > r.n)
+                    return make_error_code(errc::bad_data);
+                n.slots.reserve(count);
+                detail::flat_set<std::uint64_t, u64_hash> slot_actors;
+                slot_actors.reserve(count);
+                for (std::uint32_t j = 0; j < count; ++j) {
+                    std::uint64_t actor = 0;
+                    std::uint64_t lamport = 0;
+                    std::int64_t total = 0;
+                    if (!r.u64(actor) || !r.u64(lamport) || !r.i64(total))
+                        return make_error_code(errc::bad_data);
+                    if (actor == 0 || lamport == 0)
+                        return make_error_code(errc::bad_data);
+                    // One slot per actor.
+                    if (!slot_actors.insert(actor))
+                        return make_error_code(errc::bad_data);
+                    n.slots.emplace_back(
+                        actor, std::make_pair(lamport, total));
+                }
+                break;
+            }
+        }
+        out.nodes.push_back(std::move(n));
+    }
+    if (r.n != 0) return make_error_code(errc::bad_data);  // trailing bytes
+    if (!have_root) return make_error_code(errc::bad_data);
+    // Index the nodes by id for the link checks below.
+    detail::flat_map<op_id, const snapshot_node*, op_id_hash> node_by_id;
+    node_by_id.reserve(out.nodes.size());
+    for (const snapshot_node& n : out.nodes) node_by_id.insert(n.id, &n);
+    // Every child id names a decoded node, and a child is always
+    // created by an op with a strictly higher Lamport than its
+    // holder's creating op (the creator had seen the holder): a
+    // child link that violates either is corrupt.
+    for (const snapshot_node& n : out.nodes) {
+        const auto check_child = [&](const op_id& child) {
+            return child.lamport > n.id.lamport &&
+                   node_ids.contains(child);
+        };
+        if (n.kind == node::kind::map) {
+            for (const snapshot_entry& e : n.entries)
+                if (e.child != k_root_id && !check_child(e.child))
+                    return make_error_code(errc::bad_data);
+        } else if (n.kind == node::kind::list ||
+                   n.kind == node::kind::text) {
+            for (const snapshot_element& e : n.elements)
+                if (e.child != k_root_id && !check_child(e.child))
+                    return make_error_code(errc::bad_data);
+        }
+    }
+    // Every holder link names a decoded node that was created
+    // before the child, holds it by exactly one of a key (map) or
+    // an element (list/text), and — for a list holder — names an
+    // element of that list. The root has no holder. A stale link
+    // (the holder no longer points back) is legal and is not
+    // checked here: the rebuild restores it as stored.
+    detail::flat_map<op_id,
+                     detail::flat_set<op_id, op_id_hash>,
+                     op_id_hash>
+        elements_by_node;
+    for (const snapshot_node& n : out.nodes) {
+        if (n.kind != node::kind::list && n.kind != node::kind::text)
+            continue;
+        detail::flat_set<op_id, op_id_hash> ids;
+        ids.reserve(n.elements.size());
+        for (const snapshot_element& e : n.elements) ids.insert(e.id);
+        elements_by_node.insert(n.id, std::move(ids));
+    }
+    for (const snapshot_node& n : out.nodes) {
+        if (n.id == k_root_id) {
+            if (n.holder != k_root_id || !n.holder_key.empty() ||
+                n.holder_element != k_root_id)
+                return make_error_code(errc::bad_data);
+            continue;
+        }
+        // The holder is a decoded node (the root's id is k_root_id,
+        // so a node held by the root legitimately names it), created
+        // before the child, and not the child itself.
+        if (n.holder == n.id || n.holder.lamport >= n.id.lamport ||
+            !node_ids.contains(n.holder))
+            return make_error_code(errc::bad_data);
+        const auto* holder = node_by_id.find(n.holder);
+        if (holder == nullptr) return make_error_code(errc::bad_data);
+        const bool by_key = !n.holder_key.empty();
+        const bool by_element = n.holder_element != k_root_id;
+        if (by_key == by_element) return make_error_code(errc::bad_data);
+        if (by_key) {
+            if ((*holder)->kind != node::kind::map)
+                return make_error_code(errc::bad_data);
+        } else {
+            if ((*holder)->kind != node::kind::list &&
+                (*holder)->kind != node::kind::text)
+                return make_error_code(errc::bad_data);
+            const auto* ids = elements_by_node.find(n.holder);
+            if (ids == nullptr || !ids->contains(n.holder_element))
+                return make_error_code(errc::bad_data);
+        }
+    }
+    return std::error_code{};
+}
+
+}  // namespace crdt::detail

@@ -9,6 +9,7 @@ add_library(crdtcxx
     src/codec.cxx
     src/doc.cxx
     src/error.cxx
+    src/snapshot_codec.cxx
 )
 target_include_directories(crdtcxx PUBLIC
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
