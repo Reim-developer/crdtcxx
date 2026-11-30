@@ -5,7 +5,9 @@
 
 #include <charconv>
 #include <limits>
+#include <map>
 #include <random>
+#include <unordered_set>
 
 namespace crdt {
 namespace {
@@ -166,9 +168,14 @@ std::int64_t node::counter_value() const {
 struct doc::impl {
     std::uint64_t actor_id = 0;
     std::uint64_t clock = 0;
-    std::map<detail::op_id, detail::op> log_;  // applied ops, by (lamport, actor)
-    std::map<detail::op_id, std::unique_ptr<detail::node>> nodes_;
+    // Applied ops, by (lamport, actor). Kept as a std::map on purpose:
+    // save() iterates it, and the sorted order is what makes two
+    // replicas' saved bytes identical (the convergence test checks
+    // byte identity). Everything else below is hashed.
+    std::map<detail::op_id, detail::op> log_;
+    std::unordered_map<detail::op_id, std::unique_ptr<detail::node>, detail::op_id_hash> nodes_;
     std::vector<detail::op> pending_;
+    std::unordered_set<detail::op_id, detail::op_id_hash> pending_ids_;
 
     impl() {
         auto root = std::make_unique<detail::node>();
@@ -471,15 +478,18 @@ struct doc::impl {
             progress = false;
             for (auto it = pending_.begin(); it != pending_.end();) {
                 if (log_.find(it->id) != log_.end()) {
+                    pending_ids_.erase(it->id);
                     it = pending_.erase(it);
                     continue;
                 }
                 const std::error_code ec = apply_op(*it);
                 if (!ec) {
                     record(*it);
+                    pending_ids_.erase(it->id);
                     it = pending_.erase(it);
                     progress = true;
                 } else if (ec == make_error_code(errc::invalid_argument)) {
+                    pending_ids_.erase(it->id);
                     it = pending_.erase(it);  // malformed: drop
                 } else {
                     ++it;  // still missing a dependency
@@ -745,13 +755,7 @@ std::error_code doc::load(const std::uint8_t* data, std::size_t size) {
         for (const detail::op& o : ops) {
             if (o.id.lamport > impl_->clock) impl_->clock = o.id.lamport;
             if (impl_->log_.find(o.id) != impl_->log_.end()) continue;
-            bool dup_pending = false;
-            for (const detail::op& p : impl_->pending_)
-                if (p.id == o.id) {
-                    dup_pending = true;
-                    break;
-                }
-            if (dup_pending) continue;
+            if (impl_->pending_ids_.find(o.id) != impl_->pending_ids_.end()) continue;
             const std::error_code ec = impl_->apply_op(o);
             if (!ec) {
                 impl_->record(o);
@@ -759,6 +763,7 @@ std::error_code doc::load(const std::uint8_t* data, std::size_t size) {
                 // Malformed op: drop it. It can never apply anywhere.
             } else {
                 impl_->pending_.push_back(o);
+                impl_->pending_ids_.insert(o.id);
             }
         }
         impl_->retry_pending();

@@ -21,7 +21,7 @@
 #include "crdtcxx/error.h"
 
 #include <cstring>
-#include <set>
+#include <unordered_set>
 #include <utility>
 
 namespace crdt::detail {
@@ -276,7 +276,8 @@ std::error_code decode_ops(const std::uint8_t* data, std::size_t size,
     // without this check, two different ops sharing an id would confuse
     // load()'s duplicate/pending bookkeeping and break idempotency (the
     // same bytes would apply a different number of ops on a second load).
-    std::set<op_id> seen;
+    std::unordered_set<op_id, op_id_hash> seen;
+    seen.reserve(count);
     for (std::uint32_t i = 0; i < count; ++i) {
         op o;
         if (!r.u64(o.id.lamport) || !r.u64(o.id.actor))

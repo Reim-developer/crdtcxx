@@ -4,14 +4,25 @@
 // tests or users; the public API in include/crdtcxx/ is the contract.
 
 #include <cstdint>
-#include <map>
+#include <limits>
 #include <memory>
 #include <string>
 #include <system_error>
+#include <unordered_map>
 #include <variant>
 #include <vector>
 
 namespace crdt::detail {
+
+// SplitMix64 finalizer: a strong hash for op ids (and anything built
+// from two u64s). std::hash<std::uint64_t> is the identity on
+// libstdc++, which would cluster sequential Lamport timestamps.
+inline std::uint64_t hash_mix(std::uint64_t x) noexcept {
+    x += 0x9e3779b97f4a7c15ULL;
+    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+    return x ^ (x >> 31);
+}
 
 // An op's identity: (Lamport timestamp, actor). Ordered lamport-first;
 // causally related ops always have distinct lamports, so this order is
@@ -23,6 +34,13 @@ struct op_id {
     bool operator<(const op_id& o) const {
         if (lamport != o.lamport) return lamport < o.lamport;
         return actor < o.actor;
+    }
+};
+
+struct op_id_hash {
+    std::size_t operator()(const op_id& id) const noexcept {
+        return static_cast<std::size_t>(
+            hash_mix(id.lamport ^ (id.actor * 0x9e3779b97f4a7c15ULL)));
     }
 };
 
@@ -81,7 +99,7 @@ struct node {
         payload scalar;        // valid when child == nullptr
         node* child = nullptr;  // container/counter, owned by the node table
     };
-    std::map<std::string, map_entry> entries;  // map
+    std::unordered_map<std::string, map_entry> entries;  // map
 
     struct list_element {
         op_id id{};
@@ -103,7 +121,7 @@ struct node {
         std::vector<list_element*> children;
         std::size_t visible_subtree = 1;
     };
-    std::map<op_id, list_element> elements;  // list
+    std::unordered_map<op_id, list_element, op_id_hash> elements;  // list
 
     // The visible sequence (live elements in RGA order), maintained
     // incrementally by apply_op. Pointers stay valid: elements live in
@@ -113,7 +131,7 @@ struct node {
     std::vector<list_element*> root_children;
 
     // counter: actor -> (lamport of that actor's latest inc, its total)
-    std::map<std::uint64_t, std::pair<std::uint64_t, std::int64_t>> slots;
+    std::unordered_map<std::uint64_t, std::pair<std::uint64_t, std::int64_t>> slots;
     std::int64_t counter_value() const;  // saturating sum of slot totals
 };
 
