@@ -41,7 +41,7 @@ syncing incrementally.
 include(FetchContent)
 FetchContent_Declare(crdtcxx
   GIT_REPOSITORY https://github.com/Reim-developer/crdtcxx.git
-  GIT_TAG v0.7.0)
+  GIT_TAG v0.7.1)
 FetchContent_MakeAvailable(crdtcxx)
 
 target_link_libraries(my_app PRIVATE crdtcxx)
