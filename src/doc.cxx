@@ -203,7 +203,7 @@ struct doc::impl {
     // replicas' saved bytes identical (the convergence test checks
     // byte identity). Everything else below is hashed.
     std::map<detail::op_id, detail::op> log_;
-    std::unordered_map<detail::op_id, std::unique_ptr<detail::node>, detail::op_id_hash> nodes_;
+    detail::flat_map<detail::op_id, std::unique_ptr<detail::node>, detail::op_id_hash> nodes_;
     std::vector<detail::op> pending_;
     std::unordered_set<detail::op_id, detail::op_id_hash> pending_ids_;
 
@@ -211,12 +211,12 @@ struct doc::impl {
         auto root = std::make_unique<detail::node>();
         root->type = detail::node::kind::map;
         root->id = detail::k_root_id;
-        nodes_.emplace(detail::k_root_id, std::move(root));
+        nodes_.insert(detail::k_root_id, std::move(root));
     }
 
     detail::node* find_node(const detail::op_id& id) {
-        const auto it = nodes_.find(id);
-        return it == nodes_.end() ? nullptr : it->second.get();
+        auto* found = nodes_.find(id);
+        return found == nullptr ? nullptr : found->get();
     }
 
     detail::node* root() { return nodes_.at(detail::k_root_id).get(); }
@@ -227,7 +227,7 @@ struct doc::impl {
         n->type = kind;
         n->id = id;
         detail::node* ptr = n.get();
-        nodes_.emplace(id, std::move(n));
+        nodes_.insert(id, std::move(n));
         return ptr;
     }
 
@@ -369,12 +369,12 @@ struct doc::impl {
             if (!seg.is_index) {
                 if (cur->type != detail::node::kind::map)
                     return make_error_code(errc::type_mismatch);
-                const auto it = cur->entries.find(seg.key);
-                if (it == cur->entries.end() || it->second.removed)
+                const auto* entry = cur->entries.find(seg.key);
+                if (entry == nullptr || entry->removed)
                     return make_error_code(errc::not_found);
-                if (it->second.child == nullptr)
+                if (entry->child == nullptr)
                     return make_error_code(errc::type_mismatch);
-                cur = it->second.child;
+                cur = entry->child;
             } else {
                 if (cur->type != detail::node::kind::list)
                     return make_error_code(errc::type_mismatch);
@@ -407,12 +407,12 @@ struct doc::impl {
         if (!last.is_index) {
             if (parent->type != detail::node::kind::map)
                 return make_error_code(errc::type_mismatch);
-            const auto it = parent->entries.find(last.key);
-            if (it == parent->entries.end() || it->second.removed)
+            auto* entry = parent->entries.find(last.key);
+            if (entry == nullptr || entry->removed)
                 return make_error_code(errc::not_found);
             out.is_key = true;
             out.key = last.key;
-            out.entry = &it->second;
+            out.entry = entry;
             return std::error_code{};
         }
         if (parent->type != detail::node::kind::list)
@@ -734,8 +734,8 @@ std::error_code doc::increment(const path& target, std::int64_t delta) {
         }
         if (counter->type != detail::node::kind::counter)
             return make_error_code(errc::type_mismatch);
-        const auto it = counter->slots.find(impl_->actor_id);
-        const std::int64_t mine = it == counter->slots.end() ? 0 : it->second.second;
+        const auto* slot = counter->slots.find(impl_->actor_id);
+        const std::int64_t mine = slot == nullptr ? 0 : slot->second;
         detail::op o = impl_->new_op(detail::op_kind::counter_inc);
         o.target = counter->id;
         o.delta = delta;

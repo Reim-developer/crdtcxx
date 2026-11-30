@@ -12,6 +12,8 @@
 #include <variant>
 #include <vector>
 
+#include "flat_map.hxx"
+
 namespace crdt::detail {
 
 // SplitMix64 finalizer: a strong hash for op ids (and anything built
@@ -41,6 +43,14 @@ struct op_id_hash {
     std::size_t operator()(const op_id& id) const noexcept {
         return static_cast<std::size_t>(
             hash_mix(id.lamport ^ (id.actor * 0x9e3779b97f4a7c15ULL)));
+    }
+};
+
+// Strong hash for plain u64 keys (counter slots): std::hash<u64> is
+// the identity on libstdc++, which would cluster sequential keys.
+struct u64_hash {
+    std::size_t operator()(std::uint64_t x) const noexcept {
+        return static_cast<std::size_t>(hash_mix(x));
     }
 };
 
@@ -99,7 +109,7 @@ struct node {
         payload scalar;        // valid when child == nullptr
         node* child = nullptr;  // container/counter, owned by the node table
     };
-    std::unordered_map<std::string, map_entry> entries;  // map
+    flat_map<std::string, map_entry> entries;  // map
 
     struct list_element {
         op_id id{};
@@ -140,7 +150,7 @@ struct node {
     std::uint64_t version = 0;
 
     // counter: actor -> (lamport of that actor's latest inc, its total)
-    std::unordered_map<std::uint64_t, std::pair<std::uint64_t, std::int64_t>> slots;
+    flat_map<std::uint64_t, std::pair<std::uint64_t, std::int64_t>, u64_hash> slots;
     std::int64_t counter_value() const;  // exact sum of slot totals,
                                          // clamped once to the int64 range
 };
