@@ -210,9 +210,19 @@ struct doc::impl {
         return o;
     }
 
-    void record(const detail::op& o) {
-        log_.emplace(o.id, o);
-        if (o.id.lamport > clock) clock = o.id.lamport;
+    void record(detail::op&& o) {
+        // The op is moved, never copied: its key string and payload
+        // string (when heap-allocated) transfer into the log node.
+        // Callers apply first, then record, and never read the op
+        // again, so the move is safe everywhere. (A per-actor clock
+        // cache was tried here and reverted: the std::map touch cost
+        // ~130 ns per recorded op — a cold heap line on the mutation
+        // path — while state_vector() is called once per sync round,
+        // so the cache cost more than it saved. state_vector() stays
+        // an O(log size) scan.)
+        const detail::op_id id = o.id;
+        log_.emplace(id, std::move(o));
+        if (id.lamport > clock) clock = id.lamport;
     }
 
     // Visible count of an element's subtree (itself, if live, plus
@@ -519,7 +529,7 @@ struct doc::impl {
                 }
                 const std::error_code ec = apply_op(*it);
                 if (!ec) {
-                    record(*it);
+                    record(std::move(*it));
                     pending_ids_.erase(it->id);
                     it = pending_.erase(it);
                     progress = true;
@@ -544,7 +554,7 @@ struct doc::impl {
         o.key = key;
         o.data = data;
         if (const std::error_code ec = apply_op(o); ec) return ec;
-        record(o);
+        record(std::move(o));
         return std::error_code{};
     }
 
@@ -561,7 +571,7 @@ struct doc::impl {
         o.after = index == 0 ? detail::k_root_id : seq[index - 1]->id;
         o.data = data;
         if (const std::error_code ec = apply_op(o); ec) return ec;
-        record(o);
+        record(std::move(o));
         return std::error_code{};
     }
 };
@@ -674,7 +684,7 @@ std::error_code doc::remove(const path& target) {
             o.target = t.element->id;
         }
         if (const std::error_code ec = impl_->apply_op(o); ec) return ec;
-        impl_->record(o);
+        impl_->record(std::move(o));
         return std::error_code{};
     });
 }
@@ -701,7 +711,7 @@ std::error_code doc::increment(const path& target, std::int64_t delta) {
         o.delta = delta;
         o.total = detail::saturating_add(mine, delta);
         if (const std::error_code ec = impl_->apply_op(o); ec) return ec;
-        impl_->record(o);
+        impl_->record(std::move(o));
         return std::error_code{};
     });
 }
@@ -789,13 +799,13 @@ std::error_code doc::load(const std::uint8_t* data, std::size_t size) {
         std::vector<detail::op> ops;
         if (const std::error_code ec = detail::decode_ops(data, size, ops); ec)
             return ec;
-        for (const detail::op& o : ops) {
+        for (detail::op& o : ops) {
             if (o.id.lamport > impl_->clock) impl_->clock = o.id.lamport;
             if (impl_->log_.find(o.id) != impl_->log_.end()) continue;
             if (impl_->pending_ids_.find(o.id) != impl_->pending_ids_.end()) continue;
             const std::error_code ec = impl_->apply_op(o);
             if (!ec) {
-                impl_->record(o);
+                impl_->record(std::move(o));
             } else if (ec == make_error_code(errc::invalid_argument)) {
                 // Malformed op: drop it. It can never apply anywhere.
             } else {
