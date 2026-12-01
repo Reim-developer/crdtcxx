@@ -247,8 +247,22 @@ struct node {
     struct map_entry {
         op_id last_op{};  // winning op for this key (LWW)
         bool removed = false;
+        // A husk: the entry held a container whose node compact()
+        // dropped (or whose snapshot never carried the node), so
+        // the entry survives removed, with no child and no scalar
+        // of its own. Only a husk may have a node materialized
+        // back onto it (see doc.cxx): a live scalar entry also
+        // has no child, and a null scalar is indistinguishable
+        // from a husk by value alone. `scalar` still records the
+        // dropped node's kind tag when known (set when the husk
+        // is made); `husk_id` is that node's id, which a restore
+        // must name. Both are meaningless when husk is false.
+        // (husk sits beside removed so the flag costs no size:
+        // list elements are the allocation hot spot.)
+        bool husk = false;
         payload scalar;        // valid when child == nullptr
         node* child = nullptr;  // container/counter, owned by the node table
+        op_id husk_id{};
     };
     flat_map<std::string, map_entry> entries;  // map
 
@@ -256,6 +270,19 @@ struct node {
         op_id id{};
         op_id after{};
         bool tombstoned = false;
+        // A husk: the element held a container whose node
+        // compact() dropped (or whose snapshot never carried the
+        // node), so the element survives tombstoned, with no
+        // child. Only a husk may have a node materialized back
+        // onto it (see doc.cxx): a live scalar element also has
+        // no child, and a null scalar is indistinguishable from
+        // a husk by value alone. `scalar` still records the
+        // dropped node's kind tag when known (the insert stored
+        // it; compact keeps it for husks). The husked node's id
+        // is the element's own id, so no id field is needed.
+        // (husk sits beside tombstoned so the flag costs no size:
+        // list elements are the allocation hot spot.)
+        bool husk = false;
         // The op that last set the tombstone state: a list_remove or
         // list_restore wins only when its id exceeds this, so the
         // pair converges no matter which arrives first (the list
@@ -558,13 +585,18 @@ std::error_code decode_ops(const std::uint8_t* data, std::size_t size,
 // for encode_snapshot/decode_snapshot. One entry per map key, one
 // element per list/text element (tombstoned ones included), one slot
 // per counter actor; `child` is k_root_id when the entry/element
-// holds a scalar instead of a node.
+// holds a scalar instead of a node. `husk` marks an entry/element
+// whose container node was dropped (see node::map_entry::husk);
+// a husk entry also carries the dropped node's id, a husk element's
+// is its own id.
 struct snapshot_entry {
     std::string key;
     op_id last_op{};
     bool removed = false;
     payload scalar;
     op_id child = k_root_id;
+    bool husk = false;
+    op_id husk_id{};
 };
 struct snapshot_element {
     op_id id{};
@@ -574,6 +606,7 @@ struct snapshot_element {
     op_id removed_by{};
     payload scalar;
     op_id child = k_root_id;
+    bool husk = false;
 };
 struct snapshot_node {
     node::kind kind = node::kind::map;

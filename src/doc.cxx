@@ -1086,6 +1086,40 @@ struct doc::impl {
                     return make_error_code(errc::invalid_argument);
                 if (bad_node_creation(o))
                     return make_error_code(errc::invalid_argument);
+                // A duplicate insert for an element that is already
+                // here may only materialize a node when the element
+                // is a husk (see map_entry::husk): a live scalar
+                // element also has no child, and a null scalar is
+                // indistinguishable from a husk by value, so the
+                // tag alone cannot tell them apart. When the husk
+                // still knows its kind, the op's tag must match it.
+                // (When the parent exists only in the overlay, node
+                // is null and this is skipped — the member's
+                // apply-time re-validation sees the real parent
+                // and runs it.)
+                if (node != nullptr) {
+                    auto* found = node->elements.find(o.id);
+                    if (found != nullptr) {
+                        detail::node::list_element* el = *found;
+                        if (el->child == nullptr) {
+                            detail::node::kind tag_kind;
+                            if (el->husk) {
+                                if (!node_kind_for_tag(o.data.tag, tag_kind))
+                                    return make_error_code(
+                                        errc::invalid_argument);
+                                if (el->scalar.tag !=
+                                        detail::payload_tag::null &&
+                                    el->scalar.tag != o.data.tag)
+                                    return make_error_code(
+                                        errc::invalid_argument);
+                            } else if (node_kind_for_tag(o.data.tag,
+                                                         tag_kind)) {
+                                return make_error_code(
+                                    errc::invalid_argument);
+                            }
+                        }
+                    }
+                }
                 if (o.after != detail::k_root_id &&
                     !element_exists(node, o.parent, o.after, ov))
                     return make_error_code(errc::not_found);
@@ -1162,14 +1196,40 @@ struct doc::impl {
                     auto* found = node->elements.find(o.target);
                     if (found != nullptr) {
                         detail::node::list_element* el = *found;
-                        const auto fit =
-                            pruned_frontier_.find(el->id.actor);
-                        const std::uint64_t frontier =
-                            fit == pruned_frontier_.end() ? 0 : fit->second;
-                        if (el->id.lamport > frontier &&
-                            (o.data.tag != el->scalar.tag ||
-                             o.data.scalar != el->scalar.scalar))
-                            return make_error_code(errc::invalid_argument);
+                        detail::node::kind tag_kind;
+                        if (el->child == nullptr && el->husk) {
+                            // A husk restores as the container it
+                            // was: the payload must carry a
+                            // container tag, matching the kind the
+                            // husk still knows when it knows it.
+                            if (!node_kind_for_tag(o.data.tag, tag_kind))
+                                return make_error_code(
+                                    errc::invalid_argument);
+                            if (el->scalar.tag !=
+                                    detail::payload_tag::null &&
+                                el->scalar.tag != o.data.tag)
+                                return make_error_code(
+                                    errc::invalid_argument);
+                        } else if (el->child == nullptr &&
+                                   node_kind_for_tag(o.data.tag, tag_kind)) {
+                            // A scalar element, not a husk: a
+                            // container tag would attach a child
+                            // node to the scalar.
+                            return make_error_code(
+                                errc::invalid_argument);
+                        } else {
+                            const auto fit =
+                                pruned_frontier_.find(el->id.actor);
+                            const std::uint64_t frontier =
+                                fit == pruned_frontier_.end()
+                                    ? 0
+                                    : fit->second;
+                            if (el->id.lamport > frontier &&
+                                (o.data.tag != el->scalar.tag ||
+                                 o.data.scalar != el->scalar.scalar))
+                                return make_error_code(
+                                    errc::invalid_argument);
+                        }
                     }
                 }
                 return std::error_code{};
@@ -1181,24 +1241,34 @@ struct doc::impl {
                 // effect, so it validates as a no-op.
                 if (is_pruned(o.target)) return std::error_code{};
                 // Or the child is a husk: its entry is still here
-                // (removed, no child, no scalar — the node was
-                // dropped by compact or never materialized after a
-                // snapshot), so the restore brings the node back
-                // empty and later ops fill it. The entry is the
-                // proof the node was real: a restore for a key with
-                // no entry, or one still holding a scalar, is not
-                // this case. (When the parent exists only in the
-                // overlay, node is null and this is skipped — the
-                // member's apply-time re-validation sees the real
-                // parent and runs it.)
+                // (removed, no child — the node was dropped by
+                // compact or never materialized after a snapshot),
+                // so the restore brings the node back empty and
+                // later ops fill it. The husk mark is the proof
+                // the node was real: a removed null-valued entry
+                // satisfies every value check (removed, no child,
+                // null scalar) without ever having held a node,
+                // so the mark — not the values — decides. The
+                // restore must also name the husked node's id and
+                // carry its kind tag when the husk still knows it.
+                // (When the parent exists only in the overlay,
+                // node is null and this is skipped — the member's
+                // apply-time re-validation sees the real parent
+                // and runs it.)
                 if (node != nullptr) {
                     const auto* entry = node->entries.find(o.key);
-                    detail::node::kind husk_kind;
                     if (entry != nullptr && entry->removed &&
-                        entry->child == nullptr &&
-                        entry->scalar.tag == detail::payload_tag::null &&
-                        node_kind_for_tag(o.data.tag, husk_kind))
+                        entry->child == nullptr && entry->husk) {
+                        detail::node::kind husk_kind;
+                        if (o.target != entry->husk_id ||
+                            !node_kind_for_tag(o.data.tag, husk_kind) ||
+                            (entry->scalar.tag !=
+                                 detail::payload_tag::null &&
+                             entry->scalar.tag != o.data.tag))
+                            return make_error_code(
+                                errc::invalid_argument);
                         return std::error_code{};
+                    }
                 }
                 // The child must exist (in the real table or the
                 // overlay): a restore names a node an earlier op
@@ -1367,6 +1437,10 @@ struct doc::impl {
                     entry.last_op = o.id;
                     entry.removed = false;
                     entry.child = child;
+                    // A winning put replaces whatever the entry
+                    // held — including a husk.
+                    entry.husk = false;
+                    entry.husk_id = {};
                     if (child == nullptr) entry.scalar = o.data;
                     if (!same_scalar) record_patch(parent, o, 0, known_visible);
                 }
@@ -1399,19 +1473,26 @@ struct doc::impl {
                     // materialized, or an op into it (a pending
                     // put, say) can never apply. The element
                     // itself stays as it is: a tombstoned husk is
-                    // not restored by an older insert.
+                    // not restored by an older insert. Only a
+                    // marked husk materializes: a live scalar
+                    // element also has no child, and a null scalar
+                    // is indistinguishable from a husk by value.
                     detail::node::list_element* el =
                         *parent->elements.find(o.id);
                     detail::node::kind kind;
-                    // A husk carries no kind: after a snapshot its
-                    // scalar is the default (the builder stored
-                    // the child id, which did not resolve), so the
-                    // op's tag is the only source for the node.
-                    if (el->child == nullptr &&
-                        node_kind_for_tag(o.data.tag, kind)) {
+                    // A husk carries its kind in its scalar when
+                    // it still knows it (see map_entry::husk), so
+                    // the op's tag must match it; when the kind
+                    // was freed, the op's tag is the only source
+                    // for the node.
+                    if (el->child == nullptr && el->husk &&
+                        node_kind_for_tag(o.data.tag, kind) &&
+                        (el->scalar.tag == detail::payload_tag::null ||
+                         el->scalar.tag == o.data.tag)) {
                         el->child = create_node(o.id, kind);
                         el->child->holder_node = parent;
                         el->child->holder_element = el;
+                        el->husk = false;
                     }
                     return std::error_code{};
                 }
@@ -1481,24 +1562,28 @@ struct doc::impl {
                 // an intact element's scalar is the same value, so
                 // this is a no-op there. A container element keeps
                 // its child (and its tag scalar) untouched — unless
-                // the child was dropped (by compact, or never
-                // materialized after a snapshot), in which case the
-                // node comes back empty from the op's tag, or the
-                // restored element is a container the doc cannot
-                // write into.
+                // it is a marked husk (see map_entry::husk), in
+                // which case the node comes back empty from the
+                // op's tag. A scalar element never gains a child
+                // here, whatever tag the op carries.
                 if (el->child == nullptr) {
                     detail::node::kind kind;
-                    if (node_kind_for_tag(o.data.tag, kind)) {
+                    if (el->husk && node_kind_for_tag(o.data.tag, kind) &&
+                        (el->scalar.tag == detail::payload_tag::null ||
+                         el->scalar.tag == o.data.tag)) {
                         el->child = create_node(o.target, kind);
                         el->child->holder_node = parent;
                         el->child->holder_element = el;
-                    } else {
+                        el->husk = false;
+                    } else if (!el->husk) {
                         const auto fit =
                             pruned_frontier_.find(el->id.actor);
                         const std::uint64_t frontier =
                             fit == pruned_frontier_.end() ? 0 : fit->second;
                         if (el->id.lamport <= frontier) el->scalar = o.data;
                     }
+                    // A husk with a non-container tag cannot reach
+                    // here: validate rejects it.
                 }
                 const std::size_t index = restore_visible(parent, el);
                 record_patch(parent, o, static_cast<std::uint64_t>(index),
@@ -1512,9 +1597,17 @@ struct doc::impl {
                     // Pruned: no-op. Otherwise the entry is a husk
                     // (validate accepted it): bring the node back
                     // empty from the op's tag; later ops fill it.
+                    // Only a marked husk materializes here — a
+                    // removed null-valued entry is not one.
                     if (is_pruned(o.target)) return std::error_code{};
+                    const auto* entry = parent->entries.find(o.key);
                     detail::node::kind kind;
-                    if (!node_kind_for_tag(o.data.tag, kind))
+                    if (entry == nullptr || !entry->husk ||
+                        entry->husk_id != o.target ||
+                        !node_kind_for_tag(o.data.tag, kind) ||
+                        (entry->scalar.tag !=
+                             detail::payload_tag::null &&
+                         entry->scalar.tag != o.data.tag))
                         return std::error_code{};
                     child = create_node(o.target, kind);
                 }
@@ -1534,6 +1627,10 @@ struct doc::impl {
                     entry.last_op = o.id;
                     entry.removed = false;
                     entry.child = child;
+                    // The entry holds a node again: it is no
+                    // longer a husk.
+                    entry.husk = false;
+                    entry.husk_id = {};
                     if (!same_child)
                         record_patch(parent, o, 0, known_visible);
                 }
@@ -2203,15 +2300,31 @@ struct doc::impl {
             // if it still points at this node. A losing LWW put's
             // orphan keeps a stale holder link: the holder's
             // entry now points at the winning node, and clearing
-            // it would disconnect the visible state.
+            // it would disconnect the visible state. The holder
+            // becomes a husk (see map_entry::husk): it held a
+            // container, so a later duplicate creation op or
+            // restore may bring the node back empty — and only a
+            // marked husk may. The husk records the dropped
+            // node's kind tag in its scalar, so a wrong-kind
+            // op cannot rebuild it as another kind.
             detail::node* holder = r->holder_node;
             if (holder->type == detail::node::kind::map) {
                 auto* entry = holder->entries.find(r->holder_key);
-                if (entry != nullptr && entry->child == r)
+                if (entry != nullptr && entry->child == r) {
                     entry->child = nullptr;
+                    entry->husk = true;
+                    entry->husk_id = r->id;
+                    entry->scalar.tag = tag_for_node_kind(r->type);
+                    entry->scalar.scalar = std::monostate{};
+                }
             } else {
                 detail::node::list_element* el = r->holder_element;
-                if (el != nullptr && el->child == r) el->child = nullptr;
+                if (el != nullptr && el->child == r) {
+                    el->child = nullptr;
+                    el->husk = true;
+                    el->scalar.tag = tag_for_node_kind(r->type);
+                    el->scalar.scalar = std::monostate{};
+                }
             }
             drop_subtree(r);
         }
@@ -2265,7 +2378,10 @@ struct doc::impl {
             const auto pos =
                 std::find(siblings->begin(), siblings->end(), el);
             if (pos != siblings->end()) siblings->erase(pos);
-            el->scalar = detail::payload{};
+            // A husk keeps its scalar: it is the dropped node's
+            // kind tag, the only record of what the element was.
+            // A scalar leaf's payload is freed as before.
+            if (!el->husk) el->scalar = detail::payload{};
             ++list->version;
             if (parent_el != nullptr && parent_el->tombstoned &&
                 parent_el->child == nullptr &&
@@ -2410,6 +2526,8 @@ struct doc::impl {
                             se.child = e->child->id;
                         } else {
                             se.scalar = e->scalar;
+                            se.husk = e->husk;
+                            se.husk_id = e->husk_id;
                         }
                         sn.entries.push_back(std::move(se));
                     }
@@ -2438,6 +2556,7 @@ struct doc::impl {
                             se.child = el->child->id;
                         } else {
                             se.scalar = el->scalar;
+                            se.husk = el->husk;
                         }
                         sn.elements.push_back(std::move(se));
                     }
@@ -2493,9 +2612,22 @@ struct doc::impl {
                         e.last_op = se.last_op;
                         e.removed = se.removed;
                         if (se.child != detail::k_root_id) {
-                            e.child = find_node(se.child);
+                            detail::node* child = find_node(se.child);
+                            if (child == nullptr) {
+                                // The snapshot names a child no
+                                // node in it carries: the entry is
+                                // a husk for that id. The codec
+                                // rejects this shape, so this is
+                                // defensive only.
+                                e.husk = true;
+                                e.husk_id = se.child;
+                            } else {
+                                e.child = child;
+                            }
                         } else {
                             e.scalar = se.scalar;
+                            e.husk = se.husk;
+                            e.husk_id = se.husk_id;
                         }
                     }
                     break;
@@ -2512,9 +2644,19 @@ struct doc::impl {
                         el.tombstoned = se.tombstoned;
                         el.removed_by = se.removed_by;
                         if (se.child != detail::k_root_id) {
-                            el.child = find_node(se.child);
+                            detail::node* child = find_node(se.child);
+                            if (child == nullptr) {
+                                // The snapshot names a child no
+                                // node in it carries: the element
+                                // is a husk. The codec rejects this
+                                // shape, so this is defensive only.
+                                el.husk = true;
+                            } else {
+                                el.child = child;
+                            }
                         } else {
                             el.scalar = se.scalar;
+                            el.husk = se.husk;
                         }
                         auto* stored = new (arena_.allocate(
                             sizeof(detail::node::list_element),
@@ -3197,6 +3339,16 @@ struct doc::impl {
                 if (el->child != nullptr) {
                     inverse.data.tag = tag_for_node_kind(el->child->type);
                 } else {
+                    // A husk restores as the container it was: when
+                    // its kind is no longer known (a snapshot that
+                    // did not record it), no correct restore can be
+                    // built, so the member is skipped like the map
+                    // cases above skip a dropped child.
+                    if (el->husk) {
+                        detail::node::kind husk_kind;
+                        if (!node_kind_for_tag(el->scalar.tag, husk_kind))
+                            return false;
+                    }
                     inverse.data = el->scalar;
                 }
                 redo.inverse = inverse.id;
@@ -3354,6 +3506,14 @@ struct doc::impl {
                         forward.data.tag =
                             tag_for_node_kind(el->child->type);
                     } else {
+                        // As in build_inverse: a husk whose kind
+                        // is no longer known builds no restore.
+                        if (el->husk) {
+                            detail::node::kind husk_kind;
+                            if (!node_kind_for_tag(el->scalar.tag,
+                                                   husk_kind))
+                                return false;
+                        }
                         forward.data = el->scalar;
                     }
                     rebuilt = m;
