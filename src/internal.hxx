@@ -7,6 +7,7 @@
 #include <limits>
 #include <map>
 #include <memory>
+#include <random>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -282,6 +283,213 @@ struct node {
         // Invalid until a count is computed for the list's current
         // version; max() never equals a real version.
         std::uint64_t count_version = (std::numeric_limits<std::uint64_t>::max)();
+        // Implicit-treap links for the visible sequence (see
+        // visible_seq): the element's position in RGA order is kept
+        // as a balanced tree, so rank/insert/erase are expected
+        // O(log n) instead of the O(depth) ancestor walk and the
+        // O(n) vector memmove a flat sequence paid on every remove.
+        list_element* seq_left = nullptr;
+        list_element* seq_right = nullptr;
+        list_element* seq_parent = nullptr;
+        std::size_t seq_size = 1;
+    };
+
+    // The visible sequence (live elements in RGA order) as an
+    // implicit treap: an order-statistic tree keyed by position,
+    // not by id. size/rank/select/insert/erase are expected O(log n);
+    // iteration is in-order. This replaces the flat vector, whose
+    // erase memmoved O(n) pointers and whose rank needed the O(depth)
+    // ancestor walk — removing N elements cost O(N^2) either way.
+    // Priorities are a hash of the element id mixed with a
+    // process-wide random salt, so a crafted log cannot arrange a
+    // degenerate tree (the salt is unknown to the peer that wrote
+    // the log). Elements are arena-owned: clear() only forgets the
+    // root, and insert() resets a (re)inserted element's links, so
+    // stale links on a dropped element are harmless. The treap
+    // allocates nothing.
+    struct visible_seq {
+        list_element* root = nullptr;
+
+        visible_seq() = default;
+        visible_seq(const visible_seq&) = delete;
+        visible_seq& operator=(const visible_seq&) = delete;
+        visible_seq(visible_seq&& o) noexcept : root(o.root) { o.root = nullptr; }
+        visible_seq& operator=(visible_seq&& o) noexcept {
+            root = o.root;
+            o.root = nullptr;
+            return *this;
+        }
+
+        static std::uint64_t seq_priority(const list_element* el) noexcept {
+            static const std::uint64_t salt = [] {
+                std::random_device rd;
+                return (static_cast<std::uint64_t>(rd()) << 32) |
+                       static_cast<std::uint64_t>(rd());
+            }();
+            return hash_mix(el->id.lamport ^
+                            (el->id.actor * 0x9e3779b97f4a7c15ULL) ^ salt);
+        }
+        static std::size_t seq_sz(const list_element* n) noexcept {
+            return n == nullptr ? 0 : n->seq_size;
+        }
+        static void seq_upd(list_element* n) noexcept {
+            if (n != nullptr)
+                n->seq_size = 1 + seq_sz(n->seq_left) + seq_sz(n->seq_right);
+        }
+        static void seq_set_parent(list_element* ch, list_element* p) noexcept {
+            if (ch != nullptr) ch->seq_parent = p;
+        }
+        // Split the first k elements to l, the rest to r.
+        static void split(list_element* n, std::size_t k, list_element*& l,
+                          list_element*& r) noexcept {
+            if (n == nullptr) {
+                l = nullptr;
+                r = nullptr;
+                return;
+            }
+            if (seq_sz(n->seq_left) >= k) {
+                split(n->seq_left, k, l, n->seq_left);
+                seq_set_parent(n->seq_left, n);
+                r = n;
+                r->seq_parent = nullptr;
+                seq_upd(r);
+            } else {
+                split(n->seq_right, k - seq_sz(n->seq_left) - 1, n->seq_right, r);
+                seq_set_parent(n->seq_right, n);
+                l = n;
+                l->seq_parent = nullptr;
+                seq_upd(l);
+            }
+        }
+        static list_element* merge(list_element* l, list_element* r) noexcept {
+            if (l == nullptr) {
+                seq_set_parent(r, nullptr);
+                return r;
+            }
+            if (r == nullptr) {
+                seq_set_parent(l, nullptr);
+                return l;
+            }
+            if (seq_priority(l) >= seq_priority(r)) {
+                l->seq_right = merge(l->seq_right, r);
+                seq_set_parent(l->seq_right, l);
+                seq_upd(l);
+                l->seq_parent = nullptr;
+                return l;
+            }
+            r->seq_left = merge(l, r->seq_left);
+            seq_set_parent(r->seq_left, r);
+            seq_upd(r);
+            r->seq_parent = nullptr;
+            return r;
+        }
+
+        std::size_t size() const noexcept { return seq_sz(root); }
+        bool empty() const noexcept { return root == nullptr; }
+
+        // Element at visible index i (nullptr when out of range;
+        // callers check size first, as they did with the vector).
+        list_element* operator[](std::size_t i) const noexcept {
+            list_element* n = root;
+            while (n != nullptr) {
+                const std::size_t left = seq_sz(n->seq_left);
+                if (i < left) {
+                    n = n->seq_left;
+                } else if (i == left) {
+                    return n;
+                } else {
+                    i -= left + 1;
+                    n = n->seq_right;
+                }
+            }
+            return nullptr;
+        }
+        list_element* back() const noexcept {
+            list_element* n = root;
+            while (n != nullptr && n->seq_right != nullptr) n = n->seq_right;
+            return n;
+        }
+        // Visible index of an element in the sequence.
+        std::size_t rank(const list_element* el) const noexcept {
+            std::size_t r = seq_sz(el->seq_left);
+            const list_element* cur = el;
+            const list_element* p = el->seq_parent;
+            while (p != nullptr) {
+                if (p->seq_right == cur) r += 1 + seq_sz(p->seq_left);
+                cur = p;
+                p = p->seq_parent;
+            }
+            return r;
+        }
+        void insert(std::size_t i, list_element* el) noexcept {
+            el->seq_left = nullptr;
+            el->seq_right = nullptr;
+            el->seq_parent = nullptr;
+            el->seq_size = 1;
+            list_element* l = nullptr;
+            list_element* r = nullptr;
+            split(root, i, l, r);
+            root = merge(merge(l, el), r);
+        }
+        void erase(std::size_t i) noexcept {
+            list_element* l = nullptr;
+            list_element* mid = nullptr;
+            list_element* r = nullptr;
+            split(root, i, l, mid);
+            split(mid, 1, mid, r);
+            if (mid != nullptr) {
+                mid->seq_left = nullptr;
+                mid->seq_right = nullptr;
+                mid->seq_parent = nullptr;
+                mid->seq_size = 1;
+            }
+            root = merge(l, r);
+        }
+        void erase_range(std::size_t a, std::size_t b) noexcept {
+            list_element* l = nullptr;
+            list_element* mid = nullptr;
+            list_element* r = nullptr;
+            split(root, a, l, mid);
+            split(mid, b - a, mid, r);
+            root = merge(l, r);
+        }
+        void push_back(list_element* el) noexcept { insert(size(), el); }
+        void clear() noexcept { root = nullptr; }
+
+        struct iterator {
+            list_element* cur = nullptr;
+            list_element* operator*() const noexcept { return cur; }
+            bool operator!=(const iterator& o) const noexcept { return cur != o.cur; }
+            bool operator==(const iterator& o) const noexcept { return cur == o.cur; }
+            iterator& operator++() noexcept {
+                cur = next(cur);
+                return *this;
+            }
+            static list_element* next(list_element* n) noexcept {
+                if (n == nullptr) return nullptr;
+                if (n->seq_right != nullptr) {
+                    n = n->seq_right;
+                    while (n->seq_left != nullptr) n = n->seq_left;
+                    return n;
+                }
+                list_element* p = n->seq_parent;
+                while (p != nullptr && p->seq_right == n) {
+                    n = p;
+                    p = p->seq_parent;
+                }
+                return p;
+            }
+        };
+        iterator begin() const noexcept {
+            list_element* n = root;
+            while (n != nullptr && n->seq_left != nullptr) n = n->seq_left;
+            return iterator{n};
+        }
+        iterator end() const noexcept { return iterator{nullptr}; }
+        // Iterator positioned at visible index i (end() past the end).
+        iterator seek(std::size_t i) const noexcept {
+            return iterator{(*this)[i]};
+        }
     };
     // list: the elements live in the doc's arena (see doc.cxx) and
     // the table holds pointers — a rehash moves the pointers, never
@@ -291,12 +499,13 @@ struct node {
     flat_map<op_id, list_element*, op_id_hash> elements;
 
     // The visible sequence (live elements in RGA order), maintained
-    // incrementally by apply_op. Pointers stay valid: elements live in
-    // a node-based map and are never moved. The root's children, sorted
+    // incrementally by apply_op as an implicit treap (see
+    // visible_seq). Pointers stay valid: elements live in a
+    // node-based map and are never moved. The root's children, sorted
     // by id descending, back the same order computation. `version` is
     // the list's mutation clock: it bumps on every insert/remove and
     // stamps the lazy subtree-count caches (see doc.cxx).
-    std::vector<list_element*> visible_;
+    visible_seq visible_;
     std::vector<list_element*> root_children;
     std::uint64_t version = 0;
 

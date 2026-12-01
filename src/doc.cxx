@@ -746,9 +746,7 @@ struct doc::impl {
             }
         }
         siblings->insert(siblings->begin() + static_cast<std::ptrdiff_t>(lo), el);
-        list->visible_.insert(list->visible_.begin() +
-                                  static_cast<std::ptrdiff_t>(index),
-                              el);
+        list->visible_.insert(index, el);
         ++list->version;
     }
 
@@ -778,11 +776,13 @@ struct doc::impl {
     // Tombstone a visible element: drop it from the cached visible
     // sequence and bump the version (lazy counts go stale).
     // The element itself keeps its subtree (its children stay live).
-    // Returns the element's visible index before removal.
+    // Returns the element's visible index before removal. The index
+    // comes from the sequence itself (a rank query on the treap),
+    // not from the ancestor walk: the walk is O(depth) and the
+    // vector erase O(n), so removing N elements cost O(N^2).
     std::size_t remove_visible(detail::node* list, detail::node::list_element* el) {
-        const std::size_t index = visible_index(list, el->parent, el->id);
-        list->visible_.erase(list->visible_.begin() +
-                             static_cast<std::ptrdiff_t>(index));
+        const std::size_t index = list->visible_.rank(el);
+        list->visible_.erase(index);
         el->tombstoned = true;
         ++list->version;
         return index;
@@ -796,9 +796,7 @@ struct doc::impl {
     std::size_t restore_visible(detail::node* list, detail::node::list_element* el) {
         el->tombstoned = false;
         const std::size_t index = visible_index(list, el->parent, el->id);
-        list->visible_.insert(list->visible_.begin() +
-                                  static_cast<std::ptrdiff_t>(index),
-                              el);
+        list->visible_.insert(index, el);
         ++list->version;
         return index;
     }
@@ -1534,6 +1532,7 @@ struct doc::impl {
                 // interleaving) this is exactly one patch.
                 std::size_t found = 0;
                 std::size_t scan = first_index;
+                auto it = parent->visible_.seek(first_index);
                 bool in_run = false;
                 std::size_t run_start = 0;
                 std::size_t run_first = 0;  // first char's offset in the run
@@ -1548,8 +1547,8 @@ struct doc::impl {
                                      (static_cast<std::uint64_t>(chars)
                                       << 32));
                 };
-                while (found < n && scan < parent->visible_.size()) {
-                    detail::node::list_element* el = parent->visible_[scan];
+                while (found < n && it != parent->visible_.end()) {
+                    detail::node::list_element* el = *it;
                     const bool mine =
                         el->id.actor == o.id.actor &&
                         el->id.lamport > base &&
@@ -1571,6 +1570,7 @@ struct doc::impl {
                         flush_run(run_start, run_first, run_len);
                         in_run = false;
                     }
+                    ++it;
                     ++scan;
                 }
                 if (in_run) flush_run(run_start, run_first, run_len);
@@ -1614,12 +1614,16 @@ struct doc::impl {
                 std::vector<std::pair<detail::node::list_element*,
                                       std::size_t>> live;
                 live.reserve(o.targets->size());
-                for (std::size_t idx = 0; idx < parent->visible_.size();
-                     ++idx) {
-                    detail::node::list_element* el = parent->visible_[idx];
+                // One in-order traversal (not an index lookup per
+                // element: select is O(log n), so indexing the
+                // sequence per element would make the scan O(n log n)
+                // with a pointer chase per step).
+                std::size_t idx = 0;
+                for (detail::node::list_element* el : parent->visible_) {
                     if (std::binary_search(sorted_targets.begin(),
                                            sorted_targets.end(), el->id))
                         live.emplace_back(el, idx);
+                    ++idx;
                 }
                 std::size_t tombstoned = 0;
                 std::size_t i = 0;
@@ -1642,13 +1646,8 @@ struct doc::impl {
                     // lazy subtree counts go stale on any change.
                     for (std::size_t k = i; k < j; ++k)
                         live[k].first->tombstoned = true;
-                    parent->visible_.erase(
-                        parent->visible_.begin() +
-                            static_cast<std::ptrdiff_t>(run_start -
-                                                        tombstoned),
-                        parent->visible_.begin() +
-                            static_cast<std::ptrdiff_t>(
-                                run_start - tombstoned + run_len));
+                    parent->visible_.erase_range(run_start - tombstoned,
+                                                 run_start - tombstoned + run_len);
                     ++parent->version;
                     tombstoned += run_len;
                     i = j;
@@ -2485,11 +2484,10 @@ struct doc::impl {
         if (const std::error_code ec = resolve_node(parent, p); ec) return ec;
         if (p->type != detail::node::kind::list)
             return make_error_code(errc::type_mismatch);
-        std::vector<detail::node::list_element*>& seq = p->visible_;
-        if (index > seq.size()) return make_error_code(errc::invalid_argument);
+        if (index > p->visible_.size()) return make_error_code(errc::invalid_argument);
         detail::op o = new_op(detail::op_kind::list_insert);
         o.parent = p->id;
-        o.after = index == 0 ? detail::k_root_id : seq[index - 1]->id;
+        o.after = index == 0 ? detail::k_root_id : p->visible_[index - 1]->id;
         o.data = data;
         undo_member m;
         m.kind = detail::op_kind::list_insert;
