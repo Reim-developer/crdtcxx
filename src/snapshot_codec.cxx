@@ -377,23 +377,38 @@ std::error_code decode_counter_slots(reader& r, snapshot_node& n) {
 // Every child id names a decoded node, and a child is always
 // created by an op with a strictly higher Lamport than its
 // holder's creating op (the creator had seen the holder): a
-// child link that violates either is corrupt.
+// child link that violates either is corrupt. A child is held by
+// exactly the entry or element that points at it — the child's
+// holder link must name that entry or element — so one node can
+// never render under two holders.
 std::error_code check_child_links(
     const std::vector<snapshot_node>& nodes,
     const detail::flat_set<op_id, op_id_hash>& node_ids) {
+    detail::flat_map<op_id, const snapshot_node*, op_id_hash> node_by_id;
+    node_by_id.reserve(nodes.size());
+    for (const snapshot_node& n : nodes) node_by_id.insert(n.id, &n);
     for (const snapshot_node& n : nodes) {
-        const auto check_child = [&](const op_id& child) {
+        const auto check_child = [&](const op_id& child,
+                                     const std::string& holder_key,
+                                     const op_id& holder_element) {
+            const auto* found = node_by_id.find(child);
+            if (found == nullptr) return false;
+            const snapshot_node* c = *found;
             return child.lamport > n.id.lamport &&
-                   node_ids.contains(child);
+                   node_ids.contains(child) && c->holder == n.id &&
+                   c->holder_key == holder_key &&
+                   c->holder_element == holder_element;
         };
         if (n.kind == node::kind::map) {
             for (const snapshot_entry& e : n.entries)
-                if (e.child != k_root_id && !check_child(e.child))
+                if (e.child != k_root_id &&
+                    !check_child(e.child, e.key, k_root_id))
                     return make_error_code(errc::bad_data);
         } else if (n.kind == node::kind::list ||
                    n.kind == node::kind::text) {
             for (const snapshot_element& e : n.elements)
-                if (e.child != k_root_id && !check_child(e.child))
+                if (e.child != k_root_id &&
+                    !check_child(e.child, std::string{}, e.id))
                     return make_error_code(errc::bad_data);
         }
     }
