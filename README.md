@@ -56,7 +56,7 @@ comment saying what it shows:
 include(FetchContent)
 FetchContent_Declare(crdtcxx
   GIT_REPOSITORY https://github.com/Reim-developer/crdtcxx.git
-  GIT_TAG v0.8.1)
+  GIT_TAG v0.9.0)
 FetchContent_MakeAvailable(crdtcxx)
 
 target_link_libraries(my_app PRIVATE crdtcxx)
