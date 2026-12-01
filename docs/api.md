@@ -478,6 +478,125 @@ drain can mix single ops and a whole group. And the failed commit
 removed nothing the direct mutation had not already removed: the
 staged `put` of `x` never applied, so `x` never appears.
 
+### Undo and redo
+
+`undo()` and `redo()` are local, per-doc operations: the undo and
+redo stacks live in this doc instance only and are never synced.
+`undo()` appends inverse ops to the op log — it never deletes
+history — so peers see ordinary ops, and sync, save/load and
+patches work unchanged.
+
+```cpp
+std::error_code undo();
+std::error_code redo();
+bool can_undo() const noexcept;
+bool can_redo() const noexcept;
+```
+
+Semantics:
+
+- **One step.** One undo step is one local op, or one committed
+  transaction group (a group undoes as a whole, never half). Only
+  this doc's own ops are undoable — a remote op is never undone by
+  my undo().
+- **Guard rule.** Each member of a step is inverted only if the
+  current visible state still reflects that op's effect. If a peer
+  has since changed the same spot, the member is skipped and the
+  peer's edit is never clobbered. If at least one member inverted,
+  the step moves to the redo stack (redo re-applies the inverted
+  members, under the same rule, in original order); if none
+  inverted, `undo()` returns `nothing_to_undo` and the step is
+  dropped.
+- **Identity.** Undoing a list remove restores the element with its
+  original identity, so a peer's concurrent edit inside the removed
+  subtree reappears. Undoing a make_map/make_list/make_text removes
+  the container, unless it has gained any children (then the member
+  is skipped). Undoing a text insert deletes only my run's
+  characters, by id; undoing a text delete re-inserts the stored run
+  at its original anchor. A counter inverse restores the pre-image
+  value, not the negated delta, which saturating clamping breaks.
+- **Local stacks.** Any new local mutation clears the redo stack;
+  remote ops applied by `load()` do not. `load_snapshot()` and
+  `compact()` clear both stacks: the snapshot is a new base, and the
+  pruned log cannot invert. `undo()` and `redo()` while a
+  transaction is open return `transaction_open`.
+- **Patches.** No new `patch_kind` values: undo/redo effects drain
+  through the existing `take_patches()` as individual patches.
+
+Wire: undo and redo ops are ordinary ops in the log. A save that
+contains no undo is byte-identical to the save the previous version
+would have written — old readers load it fine. A save that contains
+an undo of a list or map remove carries a restore op, which needs a
+reader of this version or later: the old decoder rejects it with a
+clean `bad_data` error and leaves the doc unchanged. See the Binary
+format section below.
+
+Example (verified against the real binary — the output below is
+what this program prints):
+
+```cpp
+#include <crdtcxx/crdtcxx.hxx>
+
+#include <cstdio>
+#include <string>
+#include <vector>
+
+namespace {
+
+using crdt::path_segment;
+
+crdt::path k(const char* a) { return {path_segment::key_of(a)}; }
+
+const char* err_name(const std::error_code& ec) {
+    if (!ec) return "ok";
+    return ec.message().c_str();
+}
+
+void show(const char* who, crdt::doc& d) {
+    std::string out;
+    (void)d.dump(out);
+    std::printf("%s: %s\n", who, out.c_str());
+}
+
+}  // namespace
+
+int main() {
+    crdt::doc alice(1);
+    (void)alice.put({}, "x", crdt::value{std::int64_t{1}});
+    show("alice after put", alice);
+    std::printf("undo: %s\n", err_name(alice.undo()));
+    show("alice after undo", alice);
+    std::printf("redo: %s\n", err_name(alice.redo()));
+    show("alice after redo", alice);
+
+    // A peer's concurrent put wins, so Carol's undo is skipped.
+    crdt::doc carol(1);
+    crdt::doc dave(2);
+    (void)carol.put({}, "x", crdt::value{std::int64_t{1}});
+    (void)dave.put({}, "x", crdt::value{std::int64_t{2}});
+    std::vector<std::uint8_t> bytes;
+    (void)carol.save(bytes);
+    (void)dave.load(bytes);
+    (void)dave.save(bytes);
+    (void)carol.load(bytes);
+    show("carol after sync", carol);
+    std::printf("undo: %s\n", err_name(carol.undo()));
+    show("carol after undo", carol);
+    return 0;
+}
+```
+
+```
+alice after put: {"x":1}
+undo: ok
+alice after undo: {}
+redo: ok
+alice after redo: {"x":1}
+carol after sync: {"x":2}
+undo: nothing to undo
+carol after undo: {"x":2}
+```
+
 ### Sync and persistence
 
 ```cpp
@@ -884,7 +1003,9 @@ and leaves the doc unchanged — it never silently drops the group or
 corrupts state. If you persist saves across versions, a save written
 by v0.6.0 after any transaction requires a v0.6.0+ reader. A save
 that contains text ops is likewise NOT readable by v0.4.0 or
-earlier, as in v0.5.0.
+earlier, as in v0.5.0. A save that contains a restore op (an undo of
+a list or map remove) is likewise NOT readable by v0.7.1 or
+earlier, as in this version.
 
 A snapshot is a separate format: magic `CRDS`, version `u16 = 1`,
 then the frontier and the materialized graph. It requires a

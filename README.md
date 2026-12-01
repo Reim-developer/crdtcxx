@@ -48,6 +48,7 @@ comment saying what it shows:
 - `examples/patches.cxx` — observing visible changes with `take_patches()`
 - `examples/sync.cxx` — full and incremental sync between two docs
 - `examples/snapshot.cxx` — snapshots, compaction, and `needs_snapshot` recovery
+- `examples/undo.cxx` — undo/redo round-trip, group undo, and the two-doc guard and identity cases
 
 ## Use in your project
 
