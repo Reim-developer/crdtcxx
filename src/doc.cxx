@@ -971,16 +971,17 @@ struct doc::impl {
     }
 
     // True when `o` (a map_put or list_insert with a container
-    // tag) would create a node whose id is already held by a node
-    // of another kind. A node id is its creating op's id, so an op
-    // that reuses one names a node its op could not have created
-    // — a snapshot's node, met through a below-frontier op. Reusing
-    // it would change the node's type under a peer that never saw
-    // the snapshot. A pruned id is not held here (find_node treats
-    // it as absent); that case is checked separately.
-    bool node_kind_mismatch(const detail::op& o) {
+    // tag) must not create its node: the id names a node compact()
+    // dropped — recreating it leaves a node the table treats as
+    // pruned (invisible to later ops, missing from snapshots, so
+    // the doc's own snapshot stops loading) — or a node of
+    // another kind (a snapshot's node, met through a
+    // below-frontier op; reusing it would change the node's type
+    // under a peer that never saw the snapshot).
+    bool bad_node_creation(const detail::op& o) {
         detail::node::kind want;
         if (!node_kind_for_tag(o.data.tag, want)) return false;
+        if (is_pruned(o.id)) return true;
         detail::node* existing = find_node(o.id);
         return existing != nullptr && existing->type != want;
     }
@@ -1049,14 +1050,14 @@ struct doc::impl {
                 if (kind != detail::node::kind::map)
                     return make_error_code(errc::invalid_argument);
                 if (o.kind == detail::op_kind::map_put &&
-                    node_kind_mismatch(o))
+                    bad_node_creation(o))
                     return make_error_code(errc::invalid_argument);
                 return std::error_code{};
             }
             case detail::op_kind::list_insert: {
                 if (kind != detail::node::kind::list)
                     return make_error_code(errc::invalid_argument);
-                if (node_kind_mismatch(o))
+                if (bad_node_creation(o))
                     return make_error_code(errc::invalid_argument);
                 if (o.after != detail::k_root_id &&
                     !element_exists(node, o.parent, o.after, ov))
