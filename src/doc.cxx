@@ -1830,15 +1830,48 @@ struct doc::impl {
         }
     }
 
+    // One step of a patch path chain for the node `cur`: the
+    // segment locating it under its holder, and the holder's id.
+    // Resolved through the node's holder link, not the op log:
+    // the creating op's key goes stale when a restore moves the
+    // node to another key, and the creating op is gone entirely
+    // when it was pruned by compact() or never in this doc's log
+    // (a loaded snapshot). The holder link is the node's current
+    // location, so the chain resolves for every surviving node.
+    // Returns false when the node is gone (pruned, or never in
+    // the table) or its holder link cannot hold a node (a counter
+    // or text holder). `is_map` says whether the step contributes
+    // a key (map-held) or an index (list-held, consumed from the
+    // record's slice by the caller).
+    bool chain_step(const detail::op_id& cur, detail::op_id& holder,
+                    bool& is_map, std::string& key) {
+        detail::node* n = find_node(cur);
+        if (n == nullptr || n->holder_node == nullptr) return false;
+        detail::node* h = n->holder_node;
+        holder = h->id;
+        if (h->type == detail::node::kind::map) {
+            is_map = true;
+            key = n->holder_key;
+            return true;
+        }
+        if (h->type == detail::node::kind::list) {
+            is_map = false;
+            return true;
+        }
+        return false;
+    }
+
     // Drop the patch records compact() is about to make
-    // unconvertible: a record whose op, or any op on its parent
-    // chain, is in `pruned`. take_patches() rebuilds the path from
-    // the log, so a record that names a pruned op (or a pruned
-    // ancestor) can never convert again. The record is marked
-    // dropped (op = k_root_id, which is never a real op id) and
-    // skipped at drain time; its indices stay in patch_indices_
-    // until the next drain clears them. Drain before compacting if
-    // you need the patches for the pruned ops.
+    // unconvertible: a record whose op is pruned, or whose parent
+    // chain names a node compact() dropped. take_patches()
+    // rebuilds the path from the holder links, so a record whose
+    // chain no longer resolves can never convert again. The
+    // record is marked dropped (op = k_root_id, which is never a
+    // real op id) and skipped at drain time; its indices stay in
+    // patch_indices_ until the next drain clears them. Drain
+    // before compacting if you need the patches for the pruned
+    // ops. Runs after the node drops, so the table it walks is
+    // the final one.
     void drop_pruned_patches(
         const detail::flat_set<detail::op_id, detail::op_id_hash>& pruned) {
         for (std::size_t base = 0; base < patch_count_;
@@ -1849,32 +1882,37 @@ struct doc::impl {
             for (std::size_t i = 0; i < n; ++i) {
                 patch_record& rec = patch_blocks_[block][i];
                 if (rec.op == detail::k_root_id) continue;
+                // The pruned check comes first: the op may already
+                // be erased from the log when this runs.
+                if (pruned.contains(rec.op)) {
+                    rec.op = detail::k_root_id;
+                    continue;
+                }
                 const auto found = log_.find(rec.op);
                 if (found == log_.end()) continue;
-                bool survives = !pruned.contains(rec.op);
+                bool survives = true;
                 detail::op_id cur =
                     found->second.kind == detail::op_kind::counter_inc
                         ? found->second.target
                         : found->second.parent;
                 std::size_t steps = 0;
                 while (survives && cur != detail::k_root_id) {
-                    if (++steps > log_.size() || pruned.contains(cur)) {
+                    // A chain visits distinct nodes (holder links
+                    // never cycle: restores reject ancestors, and
+                    // snapshots enforce the order), so the node
+                    // count bounds the walk.
+                    if (++steps > nodes_.size()) {
                         survives = false;
                         break;
                     }
-                    const auto parent_found = log_.find(cur);
-                    if (parent_found == log_.end()) {
+                    detail::op_id holder;
+                    bool is_map = false;
+                    std::string key;
+                    if (!chain_step(cur, holder, is_map, key)) {
                         survives = false;
                         break;
                     }
-                    const detail::op& pop = parent_found->second;
-                    if (pop.kind == detail::op_kind::map_put ||
-                        pop.kind == detail::op_kind::list_insert) {
-                        cur = pop.parent;
-                    } else {
-                        survives = false;
-                        break;
-                    }
+                    cur = holder;
                 }
                 if (!survives) rec.op = detail::k_root_id;
             }
@@ -2155,9 +2193,10 @@ struct doc::impl {
             }
             if (prune) pruned.insert(o.id);
         }
-        // Drop the patch records the prune makes unconvertible,
-        // then erase the pruned ops from the log.
-        drop_pruned_patches(pruned);
+        // Erase the pruned ops from the log, drop the tombstoned
+        // subtrees and leaves, then drop the patch records the
+        // prune makes unconvertible (it walks the node table, so
+        // it runs after the drops).
         for (auto it = log_.begin(); it != log_.end();) {
             if (pruned.contains(it->first)) {
                 it = log_.erase(it);
@@ -2169,6 +2208,7 @@ struct doc::impl {
         reachable_nodes(reachable);
         drop_tombstoned_subtrees(reachable, pruned_frontier_);
         drop_leaf_tombstones(pruned_frontier_);
+        drop_pruned_patches(pruned);
         ++generation_;
         // A pending op may now be resolvable: its dependency was a
         // pruned tombstone, or its parent is pruned and it applies
@@ -3746,8 +3786,8 @@ std::error_code doc::take_patches(std::vector<patch>& out) {
             // The op lives in the log (it was recorded after it
             // applied); it carries the kind, key and payload the
             // record deliberately does not copy on the hot path.
-            // compact() drops the record before pruning its op,
-            // so a record that reaches here always finds its op.
+            // compact() drops a record when it prunes its op, so
+            // a record that reaches here always finds its op.
             const auto found = impl_->log_.find(rec.op);
             if (found == impl_->log_.end())
                 return make_error_code(errc::internal_error);
@@ -3755,45 +3795,46 @@ std::error_code doc::take_patches(std::vector<patch>& out) {
             patch p;
             // Rebuild the path from the op's parent chain. Segments
             // are collected bottom-up, then reversed: a map-held
-            // ancestor contributes its creating op's key, a
-            // list-held ancestor contributes the apply-time index
-            // the record captured (indices shift, so they cannot be
-            // recomputed here). The chain follows the ops that
-            // created the containers, which is the path the change
-            // had when it applied — the mirror applies patches in
-            // order, so that is the path it needs even if a later op
-            // has since replaced an ancestor. Each step moves to a
-            // strictly smaller Lamport timestamp (a child op's parent
-            // is always created first), so the walk terminates; the
-            // step bound below is defence against a corrupt log.
+            // ancestor contributes the key it currently holds the
+            // node under, a list-held ancestor contributes the
+            // apply-time index the record captured (indices shift,
+            // so they cannot be recomputed here). The chain follows
+            // the holder links, which is the path the change has
+            // now — the mirror applies patches in order, so that
+            // is the path it needs even if a later op has since
+            // replaced an ancestor. The creating op's key goes
+            // stale when a restore moves the node to another key,
+            // and the creating op is gone entirely when it was
+            // pruned by compact() or never in this doc's log (a
+            // loaded snapshot), so the log cannot resolve the
+            // chain. A chain visits distinct nodes (holder links
+            // never cycle: restores reject ancestors, and
+            // snapshots enforce the order), so the node count
+            // bounds the walk.
             path prefix;
             std::size_t consumed = 0;
             std::size_t steps = 0;
             detail::op_id cur =
                 o.kind == detail::op_kind::counter_inc ? o.target : o.parent;
             while (cur != detail::k_root_id) {
-                if (++steps > impl_->log_.size())
+                if (++steps > impl_->nodes_.size())
                     return make_error_code(errc::internal_error);
-                const auto parent_found = impl_->log_.find(cur);
-                if (parent_found == impl_->log_.end())
+                detail::op_id holder;
+                bool is_map = false;
+                std::string key;
+                if (!impl_->chain_step(cur, holder, is_map, key))
                     return make_error_code(errc::internal_error);
-                const detail::op& pop = parent_found->second;
-                if (pop.kind == detail::op_kind::map_put) {
-                    prefix.push_back(path_segment::key_of(pop.key));
-                    cur = pop.parent;
-                } else if (pop.kind == detail::op_kind::list_insert) {
+                if (is_map) {
+                    prefix.push_back(path_segment::key_of(std::move(key)));
+                } else {
                     if (consumed >= rec.idx_count)
                         return make_error_code(errc::internal_error);
                     prefix.push_back(path_segment::index_of(
                         static_cast<std::size_t>(
                             impl_->patch_indices_[rec.idx_begin + consumed])));
                     ++consumed;
-                    cur = pop.parent;
-                } else {
-                    // A node is only ever created by a map_put or a
-                    // list_insert; anything else means a corrupt log.
-                    return make_error_code(errc::internal_error);
                 }
+                cur = holder;
             }
             if (consumed != rec.idx_count)
                 return make_error_code(errc::internal_error);
