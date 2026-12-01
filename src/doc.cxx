@@ -1141,6 +1141,25 @@ struct doc::impl {
                     return make_error_code(errc::not_found);
                 if (o.data.tag != tag_for_node_kind(child_kind))
                     return make_error_code(errc::invalid_argument);
+                // A restore must not create a holder cycle: the
+                // target cannot be the acted node or any of its
+                // ancestors, or the restored node would contain
+                // itself — the root included, since no op ever
+                // creates it. (A restore naming the root makes
+                // the root its own holder, and record_patch walks
+                // that chain forever.) The walk always ends at
+                // the root: every holder was set to an
+                // already-existing node, so a valid doc has no
+                // holder cycle. When the acted node exists only
+                // in the overlay (a group member), node is null
+                // and the check is skipped here — the member's
+                // apply-time re-validation sees the real parent
+                // and runs it.
+                for (detail::node* n = node; n != nullptr;
+                     n = n->holder_node) {
+                    if (n->id == o.target)
+                        return make_error_code(errc::invalid_argument);
+                }
                 return std::error_code{};
             }
         }
