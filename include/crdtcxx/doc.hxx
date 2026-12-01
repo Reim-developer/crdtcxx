@@ -4,21 +4,49 @@
 #include "crdtcxx/value.hxx"
 #include "crdtcxx/version.hxx"
 
+#include <concepts>
 #include <cstddef>
 #include <cstdint>
 #include <map>
 #include <memory>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <vector>
 
 namespace crdt {
 
 // One address step in the visible tree: a map key or a list index.
+//
+// Strings convert to key segments and integers to index segments,
+// so a path can be written inline: {"users", 2, "name"}. The
+// key_of/index_of factories remain the explicit forms. A negative
+// integer becomes the largest index and fails to resolve, like any
+// other out-of-range index.
 struct path_segment {
     std::string key;
     std::size_t index = 0;
     bool is_index = false;
+
+    path_segment() = default;
+    path_segment(std::string k) : key(std::move(k)) {}
+    path_segment(const char* k) : key(k != nullptr ? k : "") {}
+    path_segment(std::nullptr_t) = delete;
+
+    template <typename T>
+        requires std::integral<T> && (!std::same_as<T, bool>) &&
+                 (!std::same_as<T, char>) && (!std::same_as<T, wchar_t>) &&
+                 (!std::same_as<T, char8_t>) &&
+                 (!std::same_as<T, char16_t>) &&
+                 (!std::same_as<T, char32_t>)
+    path_segment(T i) : is_index(true) {
+        if constexpr (std::is_signed_v<T>) {
+            index = i < 0 ? static_cast<std::size_t>(-1)
+                          : static_cast<std::size_t>(i);
+        } else {
+            index = static_cast<std::size_t>(i);
+        }
+    }
 
     static path_segment key_of(std::string k) {
         path_segment s;
