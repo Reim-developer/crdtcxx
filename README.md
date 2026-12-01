@@ -35,6 +35,20 @@ Two peers sync by exchanging bytes: one saves, the other loads.
 See `examples/demo.cxx` for two peers editing concurrently and
 syncing incrementally.
 
+## Examples
+
+One small example per feature, each self-contained with a header
+comment saying what it shows:
+
+- `examples/basic.cxx` — a document from a map, a list, scalars, and a counter
+- `examples/counter.cxx` — a shared counter incremented from two docs
+- `examples/list.cxx` — inserts, removes, and visible indices
+- `examples/text.cxx` — collaborative text, concurrent inserts, delete
+- `examples/transaction.cxx` — staging, atomic commit, discard on destroy
+- `examples/patches.cxx` — observing visible changes with `take_patches()`
+- `examples/sync.cxx` — full and incremental sync between two docs
+- `examples/snapshot.cxx` — snapshots, compaction, and `needs_snapshot` recovery
+
 ## Use in your project
 
 ```cmake
