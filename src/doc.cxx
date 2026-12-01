@@ -381,12 +381,37 @@ struct doc::impl {
         // text_insert: the characters this op created.
         std::uint64_t text_base = 0;
         std::size_t text_n = 0;
+        // Copies of this run's characters, made when undoing a
+        // delete of them: undoing the delete re-inserts the run
+        // as new characters, and undoing the insert must delete
+        // those copies too, or they survive as a ghost of the run.
+        std::vector<detail::op_id> text_extra;
+        // Redo map for a rebuilt text_insert member: each
+        // character the redo re-created, from the id it had at
+        // undo time to the id the redo gave it. A later redo of
+        // a delete of this run resolves its (now dead) targets
+        // through this map, so the delete re-applies to the
+        // re-created characters instead of being skipped.
+        std::vector<std::pair<detail::op_id, detail::op_id>> text_remap;
         // text_delete: the deleted run, in order, with its anchor.
         std::vector<detail::op_id> text_targets;
         std::string text_run;
         detail::op_id text_after = detail::k_root_id;
     };
     using undo_step = std::vector<undo_member>;
+
+    // One character live when a text insert was undone, with the
+    // visible character before it: redoing the insert re-inserts
+    // exactly these characters, at these places, so a peer's
+    // concurrent delete or insert is not undone by the redo. In
+    // visible order; consecutive entries whose predecessor is the
+    // previous entry form one run at redo time.
+    struct text_char_record {
+        std::string ch;  // one UTF-8 character
+        detail::op_id orig{};  // the character's id at undo time
+        detail::op_id pred{};  // visible predecessor then
+                              // (k_root_id when first)
+    };
 
     // One member of a redo step: the undo member it re-applies, the
     // inverse op the undo created (the redo guard checks the state
@@ -396,6 +421,10 @@ struct doc::impl {
         detail::op_id inverse{};
         std::int64_t undo_value = 0;  // counter value after the undo
         std::int64_t undo_total = 0;  // my slot total after the undo
+        // text_insert redo: the characters live at undo time (see
+        // above). Empty when the member predates this recording,
+        // or when the insert had no live characters to record.
+        std::vector<text_char_record> text_deleted;
     };
     using redo_step = std::vector<redo_member>;
 
@@ -2846,6 +2875,112 @@ struct doc::impl {
         return std::error_code{};
     }
 
+    // True when the text_insert member's run holds this character
+    // id: one of its original characters, or a copy recorded on it
+    // when a delete of the run was undone.
+    static bool owns_text_char(const undo_member& m,
+                               const detail::op_id& id) {
+        if (m.kind != detail::op_kind::text_insert) return false;
+        if (id.actor == m.orig.actor && id.lamport > m.text_base &&
+            id.lamport <= m.text_base + m.text_n)
+            return true;
+        for (const detail::op_id& extra : m.text_extra)
+            if (extra == id) return true;
+        return false;
+    }
+
+    // Record the characters live just before a text insert is
+    // undone: redoing the insert re-inserts exactly these, at
+    // these places. `inverse` is the delete the undo applies; its
+    // targets are the run's characters as they are now. The list
+    // is in visible order, so consecutive entries whose
+    // predecessor is the previous entry form one run at redo
+    // time. A character already dead (a peer deleted it) is not
+    // recorded: the redo must not resurrect it.
+    void capture_text_deleted(redo_member& rm, const detail::op& inverse) {
+        detail::node* parent = find_node(rm.undo.parent);
+        if (parent == nullptr || inverse.targets == nullptr) return;
+        detail::flat_set<detail::op_id, detail::op_id_hash> targets;
+        for (const detail::op_id& id : *inverse.targets) targets.insert(id);
+        rm.text_deleted.clear();
+        detail::op_id pred = detail::k_root_id;
+        for (detail::node::list_element* el : parent->visible_) {
+            if (targets.contains(el->id)) {
+                text_char_record rec;
+                rec.ch = std::get<std::string>(el->scalar.scalar);
+                rec.orig = el->id;
+                rec.pred = pred;
+                rm.text_deleted.push_back(std::move(rec));
+            }
+            pred = el->id;
+        }
+    }
+
+    // Note the copies a text-insert inverse just made: undoing a
+    // delete re-inserts its run as new characters, and undoing the
+    // insert that created the run must delete those copies too.
+    // Each copy stands in for one deleted character, in run
+    // order, so copy j belongs to the insert whose run holds
+    // deleted target j. The insert may be an earlier step (still
+    // on the undo stack: record the copy on its member, for a
+    // later undo to delete) or an earlier member of this step
+    // (its inverse is built but not yet applied: extend the
+    // pending delete's targets directly, through `redos`).
+    void note_text_copies(const undo_member& deleted,
+                          const detail::op_id& inv_id,
+                          std::vector<detail::op>& inverses,
+                          std::vector<redo_member>& redos,
+                          std::size_t applied) {
+        const std::size_t n = deleted.text_targets.size();
+        if (n == 0) return;
+        const std::uint64_t base = inv_id.lamport - n;
+        for (std::size_t j = 0; j < n; ++j) {
+            const detail::op_id deleted_id = deleted.text_targets[j];
+            const detail::op_id copy{base + 1 + j, inv_id.actor};
+            for (undo_step& step : undo_stack_) {
+                for (undo_member& m : step) {
+                    if (owns_text_char(m, deleted_id))
+                        m.text_extra.push_back(copy);
+                }
+            }
+            for (std::size_t k = applied + 1; k < inverses.size(); ++k) {
+                if (owns_text_char(redos[k].undo, deleted_id)) {
+                    if (inverses[k].targets != nullptr)
+                        inverses[k].targets->push_back(copy);
+                    redos[k].undo.text_extra.push_back(copy);
+                }
+            }
+        }
+    }
+
+    // Where a redo re-created the character for `old`: in this
+    // step's rebuilt members (1: the character does not exist
+    // yet — its forward op applies later in this redo call) or on
+    // the undo stack (2: an earlier redo call re-created it, so
+    // it exists now). Returns 0 when no rebuilt member maps it.
+    int remap_text_char(const detail::op_id& old, detail::op_id& current,
+                        const std::vector<undo_member>& rebuilt) const {
+        for (const undo_member& m : rebuilt) {
+            for (const auto& [from, to] : m.text_remap) {
+                if (from == old) {
+                    current = to;
+                    return 1;
+                }
+            }
+        }
+        for (const undo_step& step : undo_stack_) {
+            for (const undo_member& m : step) {
+                for (const auto& [from, to] : m.text_remap) {
+                    if (from == old) {
+                        current = to;
+                        return 2;
+                    }
+                }
+            }
+        }
+        return 0;
+    }
+
     // Guard + build the inverse of one undo member. Returns false
     // when the member must be skipped (a peer has changed the same
     // spot, so inverting would clobber their edit); the caller drops
@@ -2982,9 +3117,20 @@ struct doc::impl {
             case detail::op_kind::text_insert: {
                 detail::node* parent = find_node(m.parent);
                 if (parent == nullptr || !is_visible(parent)) return false;
+                // Delete the run's characters as they are now: the
+                // originals, plus any copies undoing a delete made
+                // of them. A copy is a new character; deleting only
+                // the originals leaves the copies visible, so a
+                // second undo of the insert would leave a ghost
+                // of the run behind.
+                std::vector<detail::op_id> ids;
+                ids.reserve(m.text_n + m.text_extra.size());
+                for (std::size_t i = 0; i < m.text_n; ++i)
+                    ids.push_back({m.text_base + 1 + i, m.orig.actor});
+                for (const detail::op_id& id : m.text_extra)
+                    ids.push_back(id);
                 bool any_live = false;
-                for (std::size_t i = 0; i < m.text_n; ++i) {
-                    detail::op_id cid{m.text_base + 1 + i, m.orig.actor};
+                for (const detail::op_id& cid : ids) {
                     auto* found = parent->elements.find(cid);
                     if (found != nullptr && !(*found)->tombstoned) {
                         any_live = true;
@@ -2994,12 +3140,9 @@ struct doc::impl {
                 if (!any_live) return false;
                 inverse = new_op(detail::op_kind::text_delete);
                 inverse.parent = m.parent;
-                auto targets =
-                    std::make_unique<std::vector<detail::op_id>>();
-                targets->reserve(m.text_n);
-                for (std::size_t i = 0; i < m.text_n; ++i)
-                    targets->push_back({m.text_base + 1 + i, m.orig.actor});
-                inverse.targets = std::move(targets);
+                inverse.targets =
+                    std::make_unique<std::vector<detail::op_id>>(
+                        std::move(ids));
                 redo.inverse = inverse.id;
                 return true;
             }
@@ -3033,13 +3176,15 @@ struct doc::impl {
     }
 
     // Guard + build the forward op that re-applies one redo member.
-    // Returns false when the member must be skipped (the state no
-    // longer reflects the undo's effect). On success, `forward` is
-    // the op to apply and `rebuilt` is the undo member for it (for
-    // the undo stack, if the redo succeeds). Nothing here mutates
-    // the visible state.
-    bool build_redo(const redo_member& rm, detail::op& forward,
-                     undo_member& rebuilt) {
+    // Single-pair helper for the non-text kinds (and the defensive
+    // text_insert fallback in build_redo): returns false when the
+    // member must be skipped (the state no longer reflects the
+    // undo's effect). On success, `forward` is the op to apply
+    // and `rebuilt` is the undo member for it (for the undo stack,
+    // if the redo succeeds). Nothing here mutates the visible
+    // state.
+    bool build_redo_one(const redo_member& rm, detail::op& forward,
+                        undo_member& rebuilt) {
         const undo_member& m = rm.undo;
         switch (m.kind) {
             case detail::op_kind::map_put: {
@@ -3194,44 +3339,172 @@ struct doc::impl {
                 rebuilt.text_n = n;
                 return true;
             }
-            case detail::op_kind::text_delete: {
-                detail::node* parent = find_node(m.parent);
-                if (parent == nullptr || !is_visible(parent)) return false;
-                // The undo re-inserted the run as new characters;
-                // the inverse op (a text_insert) is in the log. At
-                // least one of them must still be live.
-                const auto inv = log_.find(rm.inverse);
-                if (inv == log_.end() ||
-                    inv->second.data.tag != detail::payload_tag::string)
-                    return false;
-                const std::string& run =
-                    std::get<std::string>(inv->second.data.scalar);
-                const std::size_t n = detail::utf8_count(run);
-                if (n == 0) return false;
-                const std::uint64_t base = inv->second.id.lamport - n;
-                bool any_live = false;
-                std::vector<detail::op_id> targets;
-                targets.reserve(n);
-                for (std::size_t i = 0; i < n; ++i) {
-                    detail::op_id cid{base + 1 + i, inv->second.id.actor};
-                    auto* found = parent->elements.find(cid);
-                    if (found != nullptr && !(*found)->tombstoned)
-                        any_live = true;
-                    targets.push_back(cid);
-                }
-                if (!any_live) return false;
-                forward = new_op(detail::op_kind::text_delete);
-                forward.parent = m.parent;
-                forward.targets = std::make_unique<std::vector<detail::op_id>>(
-                    std::move(targets));
-                rebuilt = m;
-                rebuilt.orig = forward.id;
-                rebuilt.text_targets = *forward.targets;
-                return true;
-            }
+            case detail::op_kind::text_delete:
+                // Handled by build_redo: the targets may have been
+                // re-created by an insert redo, so they resolve
+                // through the redo map (see build_redo_text_delete).
+                return false;
             default:
                 return false;  // a restore op is never redoable
         }
+    }
+
+    // Rebuild a text insert's forward ops from the characters the
+    // undo recorded as live, grouped into runs. Appends one
+    // (forward, rebuilt) pair per run. Returns false when the
+    // member must be skipped.
+    bool build_redo_text_insert(const redo_member& rm,
+                                std::vector<detail::op>& forwards,
+                                std::vector<undo_member>& rebuilt) {
+        const undo_member& m = rm.undo;
+        detail::node* parent = find_node(m.parent);
+        if (parent == nullptr || !is_visible(parent)) return false;
+        // Guard: every recorded character must still be
+        // tombstoned. Nothing resurrects a character id, so this
+        // is defence against a corrupt redo member, not a live
+        // check.
+        for (const text_char_record& rec : rm.text_deleted) {
+            auto* found = parent->elements.find(rec.orig);
+            if (found == nullptr || !(*found)->tombstoned) return false;
+        }
+        // Group consecutive recorded characters into runs: a
+        // character continues the run when its recorded
+        // predecessor is the previous recorded character (it
+        // followed it with nothing visible between them); any
+        // other predecessor starts a new run anchored there. A
+        // run's first character's predecessor is never a recorded
+        // character, by the grouping rule, so the anchor is the
+        // same visible neighbour the undo saw (a peer may have
+        // tombstoned it since; a text_insert anchors after a
+        // tombstoned character fine).
+        std::vector<detail::op> fresh;
+        std::vector<undo_member> members;
+        std::size_t i = 0;
+        while (i < rm.text_deleted.size()) {
+            std::size_t j = i + 1;
+            while (j < rm.text_deleted.size() &&
+                   rm.text_deleted[j].pred == rm.text_deleted[j - 1].orig)
+                ++j;
+            const std::size_t n = j - i;
+            if (clock > (std::numeric_limits<std::uint64_t>::max)() - n)
+                return false;
+            std::string run;
+            for (std::size_t k = i; k < j; ++k)
+                run += rm.text_deleted[k].ch;
+            detail::op fwd;
+            fwd.kind = detail::op_kind::text_insert;
+            fwd.id = {clock + n, actor_id};
+            fwd.parent = m.parent;
+            fwd.after = rm.text_deleted[i].pred;
+            fwd.data.tag = detail::payload_tag::string;
+            fwd.data.scalar = run;
+            clock = fwd.id.lamport;
+            undo_member member = m;
+            member.orig = fwd.id;
+            member.after = fwd.after;
+            member.text_base = fwd.id.lamport - n;
+            member.text_n = n;
+            member.text_extra.clear();
+            member.text_remap.clear();
+            for (std::size_t k = i; k < j; ++k) {
+                detail::op_id cid{fwd.id.lamport - n + 1 + (k - i),
+                                  fwd.id.actor};
+                member.text_remap.emplace_back(rm.text_deleted[k].orig, cid);
+            }
+            fresh.push_back(std::move(fwd));
+            members.push_back(std::move(member));
+            i = j;
+        }
+        for (std::size_t k = 0; k < fresh.size(); ++k) {
+            forwards.push_back(std::move(fresh[k]));
+            rebuilt.push_back(std::move(members[k]));
+        }
+        return true;
+    }
+
+    // Rebuild a text delete's forward op: delete the characters
+    // the undo re-inserted, as they are now. A copy still live is
+    // deleted as-is; a copy the insert's undo deleted was
+    // re-created by the insert's redo, so it is deleted through
+    // the redo map (an earlier member of this step, or an earlier
+    // redo call). A character nobody re-created is already gone.
+    // Appends one pair; returns false when nothing is left to
+    // delete.
+    bool build_redo_text_delete(const redo_member& rm,
+                                std::vector<detail::op>& forwards,
+                                std::vector<undo_member>& rebuilt) {
+        const undo_member& m = rm.undo;
+        detail::node* parent = find_node(m.parent);
+        if (parent == nullptr || !is_visible(parent)) return false;
+        // The undo re-inserted the run as new characters; the
+        // inverse op (a text_insert) is in the log.
+        const auto inv = log_.find(rm.inverse);
+        if (inv == log_.end() ||
+            inv->second.data.tag != detail::payload_tag::string)
+            return false;
+        const std::string& run =
+            std::get<std::string>(inv->second.data.scalar);
+        const std::size_t n = detail::utf8_count(run);
+        if (n == 0) return false;
+        const std::uint64_t base = inv->second.id.lamport - n;
+        std::vector<detail::op_id> targets;
+        targets.reserve(n);
+        for (std::size_t i = 0; i < n; ++i) {
+            detail::op_id cid{base + 1 + i, inv->second.id.actor};
+            auto* found = parent->elements.find(cid);
+            if (found != nullptr && !(*found)->tombstoned) {
+                targets.push_back(cid);
+                continue;
+            }
+            detail::op_id current;
+            const int where = remap_text_char(cid, current, rebuilt);
+            if (where == 0) continue;
+            if (where == 1) {
+                // Re-created by an earlier member of this step:
+                // its forward applies before this delete, so the
+                // character will be live then (it cannot be
+                // checked yet — it does not exist until then).
+                targets.push_back(current);
+                continue;
+            }
+            found = parent->elements.find(current);
+            if (found != nullptr && !(*found)->tombstoned)
+                targets.push_back(current);
+        }
+        if (targets.empty()) return false;
+        detail::op forward = new_op(detail::op_kind::text_delete);
+        forward.parent = m.parent;
+        forward.targets =
+            std::make_unique<std::vector<detail::op_id>>(targets);
+        undo_member member = m;
+        member.orig = forward.id;
+        member.text_targets = targets;
+        forwards.push_back(std::move(forward));
+        rebuilt.push_back(std::move(member));
+        return true;
+    }
+
+    // Guard + build the forward ops that re-apply one redo member.
+    // Returns false when the member must be skipped. On success
+    // appends one (forward, rebuilt) pair per op — exactly one,
+    // except a text insert, which appends one per run the undo
+    // recorded (see build_redo_text_insert). Nothing here mutates
+    // the visible state.
+    bool build_redo(const redo_member& rm,
+                    std::vector<detail::op>& forwards,
+                    std::vector<undo_member>& rebuilt) {
+        const undo_member& m = rm.undo;
+        if (m.kind == detail::op_kind::text_insert &&
+            !rm.text_deleted.empty())
+            return build_redo_text_insert(rm, forwards, rebuilt);
+        if (m.kind == detail::op_kind::text_delete)
+            return build_redo_text_delete(rm, forwards, rebuilt);
+        detail::op forward;
+        undo_member member;
+        if (!build_redo_one(rm, forward, member)) return false;
+        forwards.push_back(std::move(forward));
+        rebuilt.push_back(std::move(member));
+        return true;
     }
 
     // Undo the top step: invert its members in reverse order, in
@@ -3253,7 +3526,45 @@ struct doc::impl {
         for (auto it = step.rbegin(); it != step.rend(); ++it) {
             detail::op inverse;
             redo_member rm;
-            if (!build_inverse(*it, inverse, rm)) continue;
+            if (!build_inverse(*it, inverse, rm)) {
+                // A text insert whose characters are all dead is
+                // normally nothing to undo — unless a later member
+                // of this step (already inverted, above) deleted
+                // part of its run: undoing that delete re-inserts
+                // the run as copies, and this insert's inverse
+                // must exist to delete them (its targets are
+                // extended with the copies when the delete's
+                // inverse applies). Without it the copies survive
+                // the undo.
+                if (it->kind != detail::op_kind::text_insert) continue;
+                bool copies_coming = false;
+                for (const redo_member& earlier : redos) {
+                    if (earlier.undo.kind != detail::op_kind::text_delete)
+                        continue;
+                    for (const detail::op_id& t :
+                         earlier.undo.text_targets) {
+                        if (owns_text_char(*it, t)) {
+                            copies_coming = true;
+                            break;
+                        }
+                    }
+                    if (copies_coming) break;
+                }
+                if (!copies_coming) continue;
+                inverse = new_op(detail::op_kind::text_delete);
+                inverse.parent = it->parent;
+                auto targets =
+                    std::make_unique<std::vector<detail::op_id>>();
+                targets->reserve(it->text_n + it->text_extra.size());
+                for (std::size_t i = 0; i < it->text_n; ++i)
+                    targets->push_back(
+                        {it->text_base + 1 + i, it->orig.actor});
+                for (const detail::op_id& id : it->text_extra)
+                    targets->push_back(id);
+                inverse.targets = std::move(targets);
+                rm.undo = *it;
+                rm.inverse = inverse.id;
+            }
             inverses.push_back(std::move(inverse));
             redos.push_back(std::move(rm));
         }
@@ -3263,6 +3574,12 @@ struct doc::impl {
         created.reserve(inverses.size());
         for (std::size_t k = 0; k < inverses.size(); ++k) {
             detail::op& inv = inverses[k];
+            if (inv.kind == detail::op_kind::text_delete &&
+                redos[k].undo.kind == detail::op_kind::text_insert) {
+                // Record what the delete is about to remove, before
+                // it applies: the redo re-inserts exactly this.
+                capture_text_deleted(redos[k], inv);
+            }
             if (const std::error_code ec = apply_op(inv, false); ec) {
                 // A guard that passed and an apply that fails is an
                 // internal bug. Push the partial redo step (the
@@ -3282,6 +3599,13 @@ struct doc::impl {
                     redos[k].undo_value = counter->counter_value();
             }
             created.push_back(inv.id);
+            if (inv.kind == detail::op_kind::text_insert &&
+                redos[k].undo.kind == detail::op_kind::text_delete) {
+                // Undoing the delete re-inserted its run as new
+                // characters: the insert that created the run must
+                // delete these copies when it is undone.
+                note_text_copies(redos[k].undo, inv.id, inverses, redos, k);
+            }
             record(std::move(inv));
         }
         if (created.size() >= 2) {
@@ -3311,11 +3635,7 @@ struct doc::impl {
         forwards.reserve(step.size());
         rebuilt.reserve(step.size());
         for (const redo_member& rm : step) {
-            detail::op forward;
-            undo_member member;
-            if (!build_redo(rm, forward, member)) continue;
-            forwards.push_back(std::move(forward));
-            rebuilt.push_back(std::move(member));
+            if (!build_redo(rm, forwards, rebuilt)) continue;
         }
         if (forwards.empty())
             return make_error_code(errc::nothing_to_redo);
