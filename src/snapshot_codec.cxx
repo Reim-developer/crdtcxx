@@ -440,15 +440,21 @@ std::error_code check_holder_links(
             return make_error_code(errc::bad_data);
         const auto* holder = node_by_id.find(n.holder);
         if (holder == nullptr) return make_error_code(errc::bad_data);
-        const bool by_key = !n.holder_key.empty();
-        const bool by_element = n.holder_element != k_root_id;
-        if (by_key == by_element) return make_error_code(errc::bad_data);
+        const bool by_key = (*holder)->kind == node::kind::map;
+        const bool by_element =
+            (*holder)->kind == node::kind::list ||
+            (*holder)->kind == node::kind::text;
+        // The holder's kind decides which link holds the node: a
+        // map-held node's key may be empty, so key emptiness cannot
+        // tell a missing key from an empty one.
+        if (!by_key && !by_element)
+            return make_error_code(errc::bad_data);
         if (by_key) {
-            if ((*holder)->kind != node::kind::map)
+            if (n.holder_element != k_root_id)
                 return make_error_code(errc::bad_data);
         } else {
-            if ((*holder)->kind != node::kind::list &&
-                (*holder)->kind != node::kind::text)
+            if (!n.holder_key.empty() ||
+                n.holder_element == k_root_id)
                 return make_error_code(errc::bad_data);
             const auto* ids = elements_by_node.find(n.holder);
             if (ids == nullptr || !ids->contains(n.holder_element))
