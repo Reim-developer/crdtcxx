@@ -49,6 +49,7 @@ if(CRDTCXX_BUILD_TESTS)
         tests/test_text.cxx
         tests/test_transaction.cxx
         tests/test_snapshot.cxx
+        tests/test_undo.cxx
     )
     target_link_libraries(crdtcxx_tests PRIVATE crdtcxx GTest::gtest_main)
     # test_patches.cxx / test_text.cxx share the test-only UTF-8
@@ -63,6 +64,20 @@ if(CRDTCXX_BUILD_TESTS)
     include(GoogleTest)
     gtest_discover_tests(crdtcxx_tests)
 
+    # Regression tests: one file per bug, named NNN_Description.cxx
+    # (see tests/regressions/README.md). The directory is globbed at
+    # configure time, so adding a case needs only the new file.
+    file(GLOB CRDTCXX_REGRESSION_FILES LIST_DIRECTORIES false
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/regressions/*.cxx")
+    add_executable(crdtcxx_regressions ${CRDTCXX_REGRESSION_FILES})
+    target_link_libraries(crdtcxx_regressions PRIVATE crdtcxx GTest::gtest_main)
+    if(MSVC)
+        target_compile_options(crdtcxx_regressions PRIVATE /W4 /WX)
+    else()
+        target_compile_options(crdtcxx_regressions PRIVATE -Wall -Wextra -Werror)
+    endif()
+    gtest_discover_tests(crdtcxx_regressions)
+
     add_executable(crdtcxx_demo examples/demo.cxx)
     target_link_libraries(crdtcxx_demo PRIVATE crdtcxx)
     if(MSVC)
@@ -71,6 +86,24 @@ if(CRDTCXX_BUILD_TESTS)
         target_compile_options(crdtcxx_demo PRIVATE -Wall -Wextra -Werror)
     endif()
     add_test(NAME demo COMMAND crdtcxx_demo)
+
+    # One small example per feature (see examples/). Each is its own
+    # executable and its own ctest entry, like crdtcxx_demo above.
+    foreach(CRDTCXX_EXAMPLE basic counter list text transaction patches sync snapshot)
+        add_executable(crdtcxx_example_${CRDTCXX_EXAMPLE}
+            examples/${CRDTCXX_EXAMPLE}.cxx)
+        target_link_libraries(crdtcxx_example_${CRDTCXX_EXAMPLE}
+            PRIVATE crdtcxx)
+        if(MSVC)
+            target_compile_options(crdtcxx_example_${CRDTCXX_EXAMPLE}
+                PRIVATE /W4 /WX)
+        else()
+            target_compile_options(crdtcxx_example_${CRDTCXX_EXAMPLE}
+                PRIVATE -Wall -Wextra -Werror)
+        endif()
+        add_test(NAME example_${CRDTCXX_EXAMPLE}
+            COMMAND crdtcxx_example_${CRDTCXX_EXAMPLE})
+    endforeach()
 
     # Corpus replay: every fuzz seed (hex text, see fuzz/corpus/) is run
     # through the same invariants the libFuzzer harness checks, as an

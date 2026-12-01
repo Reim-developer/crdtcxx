@@ -160,7 +160,15 @@ enum class op_kind : std::uint8_t {
     list_remove,
     counter_inc,
     text_insert,
-    text_delete
+    text_delete,
+    // Restore ops: re-attach a previously removed node or list
+    // element under its ORIGINAL id, so a peer's concurrent edit
+    // inside the removed subtree reappears when the remove is
+    // undone. A fresh put/insert would create a new node and lose
+    // that edit. The payload carries the element's value (list) or
+    // the child's kind tag (map) for patch reporting.
+    list_restore,
+    map_restore
 };
 
 struct op {
@@ -183,12 +191,16 @@ struct op {
     // leaves; the group Lamport is the 8 bytes the size grows by.
     std::uint32_t group_size = 0;
     std::uint64_t group_lamport = 0;
-    op_id parent{};  // map_put/map_remove/list_insert/list_remove
-    std::string key;  // map_put/map_remove
+    op_id parent{};  // map_put/map_remove/map_restore/list_insert/
+                      // list_remove/list_restore
+    std::string key;  // map_put/map_remove/map_restore
     op_id after{};    // list_insert/text_insert: element to insert after
                       // (k_root_id = head)
-    op_id target{};   // list_remove: element id; counter_inc: counter id
-    payload data;     // map_put/list_insert value; text_insert run
+    op_id target{};   // list_remove/list_restore: element id;
+                      // counter_inc: counter id; map_restore: child id
+    payload data;     // map_put/list_insert value; text_insert run;
+                      // list_restore: the element's value;
+                      // map_restore: the child's kind tag
     std::int64_t delta = 0;  // counter_inc
     std::int64_t total = 0;  // counter_inc: creator's running total
     // text_delete only: the character element ids to tombstone, in

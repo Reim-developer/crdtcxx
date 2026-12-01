@@ -20,6 +20,8 @@ public:
             case errc::needs_snapshot:
                 return "the peer is behind the pruned frontier; "
                        "send a snapshot instead";
+            case errc::nothing_to_undo: return "nothing to undo";
+            case errc::nothing_to_redo: return "nothing to redo";
         }
         return "unknown error";
     }

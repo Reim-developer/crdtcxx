@@ -18,6 +18,8 @@ enum class errc {
     needs_snapshot = 8,    // save_incremental cannot serve this peer:
                            // its state vector is behind the pruned
                            // frontier — send a snapshot instead
+    nothing_to_undo = 9,   // undo() with an empty undo stack
+    nothing_to_redo = 10,  // redo() with an empty redo stack
 };
 
 const std::error_category& error_category() noexcept;

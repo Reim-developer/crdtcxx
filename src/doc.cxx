@@ -127,6 +127,19 @@ bool node_kind_for_tag(detail::payload_tag tag, detail::node::kind& kind) {
     }
 }
 
+// The payload tag for a node kind (the reverse of
+// node_kind_for_tag). Used by undo: a restore op carries the
+// restored child's kind tag.
+detail::payload_tag tag_for_node_kind(detail::node::kind kind) {
+    switch (kind) {
+        case detail::node::kind::map: return detail::payload_tag::map;
+        case detail::node::kind::list: return detail::payload_tag::list;
+        case detail::node::kind::counter: return detail::payload_tag::counter;
+        case detail::node::kind::text: return detail::payload_tag::text;
+    }
+    return detail::payload_tag::null;
+}
+
 // One staged mutation in a transaction: what to do, with the
 // arguments as the caller gave them. Totals (counter_inc) and
 // target character ids (text_delete) are recomputed at commit time,
@@ -337,6 +350,76 @@ struct doc::impl {
     // doc::begin_transaction). The transaction clears it on commit
     // or discard; a second begin while it is set fails.
     bool tx_open_ = false;
+
+    // One undoable local mutation: what to invert, and the pre-image
+    // needed to invert it exactly. A step is a vector of members
+    // (one per op, in apply order); a committed transaction group is
+    // one step. Remote ops never create members: only the *_impl
+    // mutation methods append them, and load()/retry_pending() apply
+    // ops directly.
+    struct undo_member {
+        detail::op_id orig{};  // the op being inverted
+        detail::op_kind kind = detail::op_kind::map_put;
+        detail::op_id parent{};  // parent node id (map/list/text ops)
+        std::string key;         // map ops
+        detail::op_id target{};  // list ops: element id;
+                                 // counter_inc: counter id
+        detail::op_id after{};   // list_insert/text_insert anchor
+        detail::payload payload;  // map_put/list_insert value
+        detail::op_id node = detail::k_root_id;  // container node the
+                                 // op created (put/insert), if any
+        // Map pre-image: what the entry held before the op.
+        bool pre_absent = true;  // entry was absent or removed
+        detail::payload pre_scalar;  // valid when pre is a scalar
+        detail::op_id pre_child = detail::k_root_id;  // valid when
+                                 // pre is a child node
+        // Counter pre/post image: my slot total, and the clamped
+        // value, before and after the op.
+        std::int64_t pre_total = 0;
+        std::int64_t post_total = 0;
+        std::int64_t post_value = 0;
+        // text_insert: the characters this op created.
+        std::uint64_t text_base = 0;
+        std::size_t text_n = 0;
+        // text_delete: the deleted run, in order, with its anchor.
+        std::vector<detail::op_id> text_targets;
+        std::string text_run;
+        detail::op_id text_after = detail::k_root_id;
+    };
+    using undo_step = std::vector<undo_member>;
+
+    // One member of a redo step: the undo member it re-applies, the
+    // inverse op the undo created (the redo guard checks the state
+    // still reflects it), and the counter state after the undo.
+    struct redo_member {
+        undo_member undo;
+        detail::op_id inverse{};
+        std::int64_t undo_value = 0;  // counter value after the undo
+        std::int64_t undo_total = 0;  // my slot total after the undo
+    };
+    using redo_step = std::vector<redo_member>;
+
+    // The undo and redo stacks. Per-doc-instance and local: never
+    // synced, never in a save. load_snapshot() swaps in a fresh
+    // impl (empty stacks); compact() clears both (see below).
+    std::vector<undo_step> undo_stack_;
+    std::vector<redo_step> redo_stack_;
+    undo_step pending_undo_;  // members of the step being built
+
+    // Close the step being built (a local mutation created ops) and
+    // clear the redo stack: a new local mutation makes the redo
+    // stack stale. `before` is the log size before the mutation; a
+    // mutation that created no op (an empty insert/delete) clears
+    // nothing. Called by the public mutation methods and by
+    // transaction::commit, never by the *_impl methods (a
+    // transaction's intents must close as ONE step, at commit).
+    void note_local_mutation(std::size_t before) {
+        if (!pending_undo_.empty()) {
+            undo_stack_.push_back(std::move(pending_undo_));
+            pending_undo_.clear();
+        }
+        if (log_.size() > before) redo_stack_.clear();
+    }
 
     // One queued visible-effect patch, in minimal form. The hot
     // path stores ONLY what cannot be recovered at drain time:
@@ -705,6 +788,21 @@ struct doc::impl {
         return index;
     }
 
+    // Re-add a tombstoned element to the visible sequence (the
+    // inverse of remove_visible). The element is already in its
+    // parent's children list (a remove only drops it from the
+    // visible sequence), so only the visible sequence changes.
+    // Returns the element's visible index after restoration.
+    std::size_t restore_visible(detail::node* list, detail::node::list_element* el) {
+        el->tombstoned = false;
+        const std::size_t index = visible_index(list, el->parent, el->id);
+        list->visible_.insert(list->visible_.begin() +
+                                  static_cast<std::ptrdiff_t>(index),
+                              el);
+        ++list->version;
+        return index;
+    }
+
     // Resolve a path to a container node. Empty path = root.
     std::error_code resolve_node(const path& p, detail::node*& out) {
         detail::node* cur = root();
@@ -999,6 +1097,52 @@ struct doc::impl {
                 }
                 return std::error_code{};
             }
+            case detail::op_kind::list_restore: {
+                if (kind != detail::node::kind::list)
+                    return make_error_code(errc::invalid_argument);
+                if (!element_exists(node, o.parent, o.target, ov))
+                    return make_error_code(errc::not_found);
+                // The payload must match the element it names: the
+                // element's scalar, or its kind tag when it holds
+                // a node. An element whose create op is at or below
+                // the pruned frontier may have been husk-dropped
+                // by compact() (its scalar freed), so the check is
+                // skipped there — the payload is then the only
+                // source of the value, and apply restores it from
+                // the op (see apply_op).
+                if (node != nullptr) {
+                    auto* found = node->elements.find(o.target);
+                    if (found != nullptr) {
+                        detail::node::list_element* el = *found;
+                        const auto fit =
+                            pruned_frontier_.find(el->id.actor);
+                        const std::uint64_t frontier =
+                            fit == pruned_frontier_.end() ? 0 : fit->second;
+                        if (el->id.lamport > frontier &&
+                            (o.data.tag != el->scalar.tag ||
+                             o.data.scalar != el->scalar.scalar))
+                            return make_error_code(errc::invalid_argument);
+                    }
+                }
+                return std::error_code{};
+            }
+            case detail::op_kind::map_restore: {
+                if (kind != detail::node::kind::map)
+                    return make_error_code(errc::invalid_argument);
+                // A pruned child is gone: the restore has no visible
+                // effect, so it validates as a no-op.
+                if (is_pruned(o.target)) return std::error_code{};
+                // The child must exist (in the real table or the
+                // overlay): a restore names a node an earlier op
+                // created. The payload tag must be the child's kind.
+                detail::node::kind child_kind;
+                detail::node* child = nullptr;
+                if (!resolve_node(o.target, ov, child_kind, &child))
+                    return make_error_code(errc::not_found);
+                if (o.data.tag != tag_for_node_kind(child_kind))
+                    return make_error_code(errc::invalid_argument);
+                return std::error_code{};
+            }
         }
         return make_error_code(errc::invalid_argument);
     }
@@ -1175,6 +1319,53 @@ struct doc::impl {
                     const std::size_t index = remove_visible(parent, el);
                     record_patch(parent, o, static_cast<std::uint64_t>(index),
                                  known_visible);
+                }
+                return std::error_code{};
+            }
+            case detail::op_kind::list_restore: {
+                detail::node* parent = resolved;
+                auto* found = parent->elements.find(o.target);
+                detail::node::list_element* el = *found;
+                if (!el->tombstoned) return std::error_code{};
+                // An element compact() husk-dropped (its scalar
+                // freed) comes back with the value the op carries;
+                // an intact element's scalar is the same value, so
+                // this is a no-op there. A container element keeps
+                // its child (and its tag scalar) untouched.
+                if (el->child == nullptr) {
+                    const auto fit =
+                        pruned_frontier_.find(el->id.actor);
+                    const std::uint64_t frontier =
+                        fit == pruned_frontier_.end() ? 0 : fit->second;
+                    if (el->id.lamport <= frontier) el->scalar = o.data;
+                }
+                const std::size_t index = restore_visible(parent, el);
+                record_patch(parent, o, static_cast<std::uint64_t>(index),
+                             known_visible);
+                return std::error_code{};
+            }
+            case detail::op_kind::map_restore: {
+                detail::node* parent = resolved;
+                detail::node* child = find_node(o.target);
+                if (child == nullptr) return std::error_code{};  // pruned: no-op
+                // Where this node would be visible. The link goes
+                // stale if the restore loses the LWW race;
+                // record_patch verifies it, so a stale link never
+                // yields a patch for an orphaned subtree.
+                child->holder_node = parent;
+                child->holder_key = o.key;
+                child->holder_element = nullptr;
+                detail::node::map_entry& entry = parent->entries[o.key];
+                if (entry.last_op < o.id) {
+                    // A restore only changes the visible tree when
+                    // the entry does not already hold this child.
+                    const bool same_child =
+                        !entry.removed && entry.child == child;
+                    entry.last_op = o.id;
+                    entry.removed = false;
+                    entry.child = child;
+                    if (!same_child)
+                        record_patch(parent, o, 0, known_visible);
                 }
                 return std::error_code{};
             }
@@ -1904,6 +2095,14 @@ struct doc::impl {
         // pruned tombstone, or its parent is pruned and it applies
         // as a no-op.
         retry_pending();
+        // Compaction prunes the log the undo/redo stacks invert
+        // against, so both stacks are cleared: the pruned history
+        // cannot be undone or redone. The snapshot is a new base
+        // for the same reason (see load_snapshot: it swaps in a
+        // fresh impl with empty stacks).
+        undo_stack_.clear();
+        redo_stack_.clear();
+        pending_undo_.clear();
         return std::error_code{};
     }
 
@@ -2167,13 +2366,34 @@ struct doc::impl {
         if (const std::error_code ec = resolve_node(parent, p); ec) return ec;
         if (p->type != detail::node::kind::map)
             return make_error_code(errc::type_mismatch);
+        // Capture the entry's pre-image before the op applies: the
+        // undo of this put restores it.
+        undo_member m;
+        m.kind = detail::op_kind::map_put;
+        m.parent = p->id;
+        m.key = key;
+        m.payload = data;
+        const auto* entry = p->entries.find(key);
+        if (entry == nullptr || entry->removed) {
+            m.pre_absent = true;
+        } else if (entry->child != nullptr) {
+            m.pre_absent = false;
+            m.pre_child = entry->child->id;
+        } else {
+            m.pre_absent = false;
+            m.pre_scalar = entry->scalar;
+        }
         detail::op o = new_op(detail::op_kind::map_put);
         o.parent = p->id;
         o.key = key;
         o.data = data;
+        m.orig = o.id;
+        detail::node::kind created_kind;
+        if (node_kind_for_tag(data.tag, created_kind)) m.node = o.id;
         // Local op: the parent was resolved through the visible tree.
         if (const std::error_code ec = apply_op(o, true); ec) return ec;
         record(std::move(o));
+        pending_undo_.push_back(std::move(m));
         return std::error_code{};
     }
 
@@ -2189,9 +2409,19 @@ struct doc::impl {
         o.parent = p->id;
         o.after = index == 0 ? detail::k_root_id : seq[index - 1]->id;
         o.data = data;
+        undo_member m;
+        m.kind = detail::op_kind::list_insert;
+        m.parent = p->id;
+        m.after = o.after;
+        m.payload = data;
+        m.target = o.id;  // the element's id is the op's id
+        m.orig = o.id;
+        detail::node::kind created_kind;
+        if (node_kind_for_tag(data.tag, created_kind)) m.node = o.id;
         // Local op: the parent was resolved through the visible tree.
         if (const std::error_code ec = apply_op(o, true); ec) return ec;
         record(std::move(o));
+        pending_undo_.push_back(std::move(m));
         return std::error_code{};
     }
 
@@ -2225,9 +2455,17 @@ struct doc::impl {
                       : node->visible_[index - 1]->id;
         o.data.tag = detail::payload_tag::string;
         o.data.scalar = std::string(text);
+        undo_member m;
+        m.kind = detail::op_kind::text_insert;
+        m.parent = node->id;
+        m.after = o.after;
+        m.orig = o.id;
+        m.text_base = o.id.lamport - n;
+        m.text_n = n;
         // Local op: the target was resolved through the visible tree.
         if (const std::error_code ec = apply_op(o, true); ec) return ec;
         record(std::move(o));
+        pending_undo_.push_back(std::move(m));
         return std::error_code{};
     }
 
@@ -2241,22 +2479,55 @@ struct doc::impl {
             return make_error_code(errc::invalid_argument);
         const std::size_t count =
             std::min(length, node->visible_.size() - index);
-        auto targets = std::make_unique<std::vector<detail::op_id>>();
-        targets->reserve(count);
-        for (std::size_t i = 0; i < count; ++i)
-            targets->push_back(node->visible_[index + i]->id);
+        // Capture the run before the op applies: the undo re-inserts
+        // these characters at their original anchor.
+        undo_member m;
+        m.kind = detail::op_kind::text_delete;
+        m.parent = node->id;
+        m.text_after = index == 0
+                           ? detail::k_root_id
+                           : node->visible_[index - 1]->id;
+        m.text_targets.reserve(count);
+        for (std::size_t i = 0; i < count; ++i) {
+            detail::node::list_element* el = node->visible_[index + i];
+            m.text_targets.push_back(el->id);
+            m.text_run += std::get<std::string>(el->scalar.scalar);
+        }
         detail::op o = new_op(detail::op_kind::text_delete);
         o.parent = node->id;
-        o.targets = std::move(targets);
+        o.targets =
+            std::make_unique<std::vector<detail::op_id>>(m.text_targets);
+        m.orig = o.id;
         // Local op: the target was resolved through the visible tree.
         if (const std::error_code ec = apply_op(o, true); ec) return ec;
         record(std::move(o));
+        pending_undo_.push_back(std::move(m));
         return std::error_code{};
     }
 
     std::error_code remove_impl(const path& target_path) {
         impl::target t;
         if (const std::error_code ec = resolve_target(target_path, t); ec) return ec;
+        undo_member m;
+        if (t.is_key) {
+            m.kind = detail::op_kind::map_remove;
+            m.parent = t.parent->id;
+            m.key = t.key;
+            // Pre-image: the entry's current value (or absent).
+            if (t.entry == nullptr || t.entry->removed) {
+                m.pre_absent = true;
+            } else if (t.entry->child != nullptr) {
+                m.pre_absent = false;
+                m.pre_child = t.entry->child->id;
+            } else {
+                m.pre_absent = false;
+                m.pre_scalar = t.entry->scalar;
+            }
+        } else {
+            m.kind = detail::op_kind::list_remove;
+            m.parent = t.parent->id;
+            m.target = t.element->id;
+        }
         detail::op o;
         if (t.is_key) {
             o = new_op(detail::op_kind::map_remove);
@@ -2267,9 +2538,11 @@ struct doc::impl {
             o.parent = t.parent->id;
             o.target = t.element->id;
         }
+        m.orig = o.id;
         // Local op: the target was resolved through the visible tree.
         if (const std::error_code ec = apply_op(o, true); ec) return ec;
         record(std::move(o));
+        pending_undo_.push_back(std::move(m));
         return std::error_code{};
     }
 
@@ -2292,9 +2565,20 @@ struct doc::impl {
         o.target = counter->id;
         o.delta = delta;
         o.total = detail::saturating_add(mine, delta);
+        undo_member m;
+        m.kind = detail::op_kind::counter_inc;
+        m.target = counter->id;
+        m.orig = o.id;
+        m.pre_total = mine;
+        m.post_total = o.total;
         // Local op: the counter was resolved through the visible tree.
         if (const std::error_code ec = apply_op(o, true); ec) return ec;
+        m.post_value = counter->counter_value();
         record(std::move(o));
+        // An increment that changes nothing (already saturated) has
+        // nothing to undo: no member.
+        if (m.pre_total != m.post_total)
+            pending_undo_.push_back(std::move(m));
         return std::error_code{};
     }
 
@@ -2369,6 +2653,583 @@ struct doc::impl {
         }
         return std::error_code{};
     }
+
+    // -- undo / redo --
+    // True when the node is reachable from the root through live
+    // links: every holder link on the chain points at the node. A
+    // node that left the visible tree (a lost LWW race, a remove, a
+    // tombstoned ancestor) is not visible, and an inverse op into
+    // it would be invisible too. The walk mirrors record_patch's
+    // verification, so the two can never disagree about visibility.
+    bool is_visible(detail::node* n) const {
+        detail::node* cur = n;
+        while (cur->holder_node != nullptr) {
+            detail::node* holder = cur->holder_node;
+            if (holder->type == detail::node::kind::map) {
+                const auto* entry =
+                    holder->entries.find(cur->holder_key);
+                if (entry == nullptr || entry->removed ||
+                    entry->child != cur)
+                    return false;
+            } else if (holder->type == detail::node::kind::list) {
+                detail::node::list_element* el = cur->holder_element;
+                if (el == nullptr || el->child != cur || el->tombstoned)
+                    return false;
+            } else {
+                return false;  // a counter or text node holds no node
+            }
+            cur = holder;
+        }
+        return true;
+    }
+
+    // True when the node holds any visible content: a live map entry,
+    // a visible list/text element, or a counter slot. Undoing the op
+    // that created a container is skipped while it holds content —
+    // removing it would hide that work.
+    bool node_has_visible_content(detail::node* n) const {
+        switch (n->type) {
+            case detail::node::kind::map:
+                for (auto& [k, e] : n->entries) {
+                    (void)k;
+                    if (!e.removed) return true;
+                }
+                return false;
+            case detail::node::kind::list:
+            case detail::node::kind::text:
+                return !n->visible_.empty();
+            case detail::node::kind::counter:
+                // A counter's visible content is its value, not its
+                // slots: a slot whose total is 0 (an increment undone
+                // back to its pre-image) contributes nothing, and a
+                // zero-valued counter is indistinguishable from a
+                // fresh one. Removing it hides nothing.
+                return n->counter_value() != 0;
+        }
+        return false;
+    }
+
+    // Tag a set of just-created ops as one group, so peers see them
+    // atomically. `created` are the op ids, in apply order; the first
+    // member's lamport is the group id. Only called with >= 2 ops.
+    std::error_code tag_group(const std::vector<detail::op_id>& created) {
+        const std::uint64_t group_lamport = created[0].lamport;
+        const std::uint32_t size =
+            static_cast<std::uint32_t>(created.size());
+        for (const detail::op_id& id : created) {
+            const auto found = log_.find(id);
+            if (found == log_.end())
+                return make_error_code(errc::internal_error);
+            found->second.group_lamport = group_lamport;
+            found->second.group_size = size;
+        }
+        return std::error_code{};
+    }
+
+    // Guard + build the inverse of one undo member. Returns false
+    // when the member must be skipped (a peer has changed the same
+    // spot, so inverting would clobber their edit); the caller drops
+    // it. On success, `inverse` is the op to apply and `redo` is the
+    // redo member for it (its counter fields are filled in by the
+    // caller after the inverse applies). Nothing here mutates the
+    // visible state — new_op only advances the Lamport clock, which
+    // is harmless if the inverse is never applied.
+    bool build_inverse(const undo_member& m, detail::op& inverse,
+                       redo_member& redo) {
+        redo.undo = m;
+        switch (m.kind) {
+            case detail::op_kind::map_put: {
+                detail::node* parent = find_node(m.parent);
+                if (parent == nullptr || !is_visible(parent)) return false;
+                const auto* entry = parent->entries.find(m.key);
+                if (entry == nullptr || entry->removed ||
+                    entry->last_op != m.orig)
+                    return false;
+                if (m.node != detail::k_root_id) {
+                    detail::node* created = find_node(m.node);
+                    if (created == nullptr ||
+                        node_has_visible_content(created))
+                        return false;
+                }
+                // Inverse: restore the pre-image (absent -> remove).
+                if (m.pre_absent) {
+                    inverse = new_op(detail::op_kind::map_remove);
+                    inverse.parent = m.parent;
+                    inverse.key = m.key;
+                } else if (m.pre_child != detail::k_root_id) {
+                    detail::node* child = find_node(m.pre_child);
+                    if (child == nullptr) return false;
+                    inverse = new_op(detail::op_kind::map_restore);
+                    inverse.parent = m.parent;
+                    inverse.key = m.key;
+                    inverse.target = m.pre_child;
+                    inverse.data.tag = tag_for_node_kind(child->type);
+                } else {
+                    inverse = new_op(detail::op_kind::map_put);
+                    inverse.parent = m.parent;
+                    inverse.key = m.key;
+                    inverse.data = m.pre_scalar;
+                }
+                redo.inverse = inverse.id;
+                return true;
+            }
+            case detail::op_kind::map_remove: {
+                detail::node* parent = find_node(m.parent);
+                if (parent == nullptr || !is_visible(parent)) return false;
+                const auto* entry = parent->entries.find(m.key);
+                if (entry == nullptr || !entry->removed ||
+                    entry->last_op != m.orig)
+                    return false;
+                // Removing a key that was not there changed nothing:
+                // there is nothing to restore.
+                if (m.pre_absent) return false;
+                if (m.pre_child != detail::k_root_id) {
+                    detail::node* child = find_node(m.pre_child);
+                    if (child == nullptr) return false;
+                    inverse = new_op(detail::op_kind::map_restore);
+                    inverse.parent = m.parent;
+                    inverse.key = m.key;
+                    inverse.target = m.pre_child;
+                    inverse.data.tag = tag_for_node_kind(child->type);
+                } else {
+                    inverse = new_op(detail::op_kind::map_put);
+                    inverse.parent = m.parent;
+                    inverse.key = m.key;
+                    inverse.data = m.pre_scalar;
+                }
+                redo.inverse = inverse.id;
+                return true;
+            }
+            case detail::op_kind::list_insert: {
+                detail::node* parent = find_node(m.parent);
+                if (parent == nullptr || !is_visible(parent)) return false;
+                auto* found = parent->elements.find(m.target);
+                if (found == nullptr) return false;
+                detail::node::list_element* el = *found;
+                if (el->tombstoned) return false;
+                if (m.node != detail::k_root_id) {
+                    detail::node* created = find_node(m.node);
+                    if (created == nullptr ||
+                        node_has_visible_content(created))
+                        return false;
+                }
+                inverse = new_op(detail::op_kind::list_remove);
+                inverse.parent = m.parent;
+                inverse.target = m.target;
+                redo.inverse = inverse.id;
+                return true;
+            }
+            case detail::op_kind::list_remove: {
+                detail::node* parent = find_node(m.parent);
+                if (parent == nullptr || !is_visible(parent)) return false;
+                auto* found = parent->elements.find(m.target);
+                if (found == nullptr) return false;
+                detail::node::list_element* el = *found;
+                if (!el->tombstoned) return false;
+                // Restore the element under its original id, so a
+                // peer's concurrent edit inside the removed subtree
+                // reappears. A fresh insert would create a new node
+                // and lose that edit.
+                inverse = new_op(detail::op_kind::list_restore);
+                inverse.parent = m.parent;
+                inverse.target = m.target;
+                if (el->child != nullptr) {
+                    inverse.data.tag = tag_for_node_kind(el->child->type);
+                } else {
+                    inverse.data = el->scalar;
+                }
+                redo.inverse = inverse.id;
+                return true;
+            }
+            case detail::op_kind::counter_inc: {
+                detail::node* counter = find_node(m.target);
+                if (counter == nullptr || !is_visible(counter)) return false;
+                if (counter->type != detail::node::kind::counter)
+                    return false;
+                if (counter->counter_value() != m.post_value) return false;
+                if (m.pre_total == m.post_total) return false;
+                // The inverse restores MY slot to its pre-image
+                // total — not the negated original delta, which
+                // saturating clamping breaks.
+                inverse = new_op(detail::op_kind::counter_inc);
+                inverse.target = m.target;
+                inverse.delta = clamped_diff(m.pre_total, m.post_total);
+                inverse.total = m.pre_total;
+                redo.inverse = inverse.id;
+                redo.undo_total = m.pre_total;
+                return true;
+            }
+            case detail::op_kind::text_insert: {
+                detail::node* parent = find_node(m.parent);
+                if (parent == nullptr || !is_visible(parent)) return false;
+                bool any_live = false;
+                for (std::size_t i = 0; i < m.text_n; ++i) {
+                    detail::op_id cid{m.text_base + 1 + i, m.orig.actor};
+                    auto* found = parent->elements.find(cid);
+                    if (found != nullptr && !(*found)->tombstoned) {
+                        any_live = true;
+                        break;
+                    }
+                }
+                if (!any_live) return false;
+                inverse = new_op(detail::op_kind::text_delete);
+                inverse.parent = m.parent;
+                auto targets =
+                    std::make_unique<std::vector<detail::op_id>>();
+                targets->reserve(m.text_n);
+                for (std::size_t i = 0; i < m.text_n; ++i)
+                    targets->push_back({m.text_base + 1 + i, m.orig.actor});
+                inverse.targets = std::move(targets);
+                redo.inverse = inverse.id;
+                return true;
+            }
+            case detail::op_kind::text_delete: {
+                detail::node* parent = find_node(m.parent);
+                if (parent == nullptr || !is_visible(parent)) return false;
+                for (const detail::op_id& id : m.text_targets) {
+                    auto* found = parent->elements.find(id);
+                    if (found == nullptr || !(*found)->tombstoned)
+                        return false;
+                }
+                const std::size_t n = detail::utf8_count(m.text_run);
+                if (n == 0) return false;
+                if (clock > (std::numeric_limits<std::uint64_t>::max)() - n)
+                    return false;
+                detail::op inv;
+                inv.kind = detail::op_kind::text_insert;
+                inv.id = {clock + n, actor_id};
+                inv.parent = m.parent;
+                inv.after = m.text_after;
+                inv.data.tag = detail::payload_tag::string;
+                inv.data.scalar = m.text_run;
+                clock = inv.id.lamport;  // reserve the range
+                inverse = std::move(inv);
+                redo.inverse = inverse.id;
+                return true;
+            }
+            default:
+                return false;  // a restore op is never undoable
+        }
+    }
+
+    // Guard + build the forward op that re-applies one redo member.
+    // Returns false when the member must be skipped (the state no
+    // longer reflects the undo's effect). On success, `forward` is
+    // the op to apply and `rebuilt` is the undo member for it (for
+    // the undo stack, if the redo succeeds). Nothing here mutates
+    // the visible state.
+    bool build_redo(const redo_member& rm, detail::op& forward,
+                     undo_member& rebuilt) {
+        const undo_member& m = rm.undo;
+        switch (m.kind) {
+            case detail::op_kind::map_put: {
+                detail::node* parent = find_node(m.parent);
+                if (parent == nullptr || !is_visible(parent)) return false;
+                const auto* entry = parent->entries.find(m.key);
+                // The state must still reflect the undo: the entry
+                // holds the undo's effect (the pre-image restored,
+                // or the key removed when it was absent before).
+                if (entry == nullptr || entry->last_op != rm.inverse ||
+                    entry->removed != m.pre_absent)
+                    return false;
+                if (m.node != detail::k_root_id) {
+                    // The put created a container: re-attach the
+                    // original node, so a peer's concurrent edit
+                    // inside it (made while it was orphaned)
+                    // reappears.
+                    detail::node* node = find_node(m.node);
+                    if (node == nullptr) return false;
+                    forward = new_op(detail::op_kind::map_restore);
+                    forward.parent = m.parent;
+                    forward.key = m.key;
+                    forward.target = m.node;
+                    forward.data.tag = tag_for_node_kind(node->type);
+                } else {
+                    forward = new_op(detail::op_kind::map_put);
+                    forward.parent = m.parent;
+                    forward.key = m.key;
+                    forward.data = m.payload;
+                }
+                rebuilt = m;
+                rebuilt.orig = forward.id;
+                return true;
+            }
+            case detail::op_kind::map_remove: {
+                detail::node* parent = find_node(m.parent);
+                if (parent == nullptr || !is_visible(parent)) return false;
+                const auto* entry = parent->entries.find(m.key);
+                if (entry == nullptr || entry->removed ||
+                    entry->last_op != rm.inverse)
+                    return false;
+                forward = new_op(detail::op_kind::map_remove);
+                forward.parent = m.parent;
+                forward.key = m.key;
+                rebuilt = m;
+                rebuilt.orig = forward.id;
+                return true;
+            }
+            case detail::op_kind::list_insert: {
+                detail::node* parent = find_node(m.parent);
+                if (parent == nullptr || !is_visible(parent)) return false;
+                auto* found = parent->elements.find(m.target);
+                if (found == nullptr) return false;
+                detail::node::list_element* el = *found;
+                if (!el->tombstoned) return false;
+                if (m.node != detail::k_root_id) {
+                    forward = new_op(detail::op_kind::list_restore);
+                    forward.parent = m.parent;
+                    forward.target = m.target;
+                    if (el->child != nullptr) {
+                        forward.data.tag =
+                            tag_for_node_kind(el->child->type);
+                    } else {
+                        forward.data = el->scalar;
+                    }
+                    rebuilt = m;
+                    rebuilt.orig = forward.id;
+                    // The element keeps its original id.
+                } else {
+                    forward = new_op(detail::op_kind::list_insert);
+                    forward.parent = m.parent;
+                    forward.after = m.after;
+                    forward.data = m.payload;
+                    rebuilt = m;
+                    rebuilt.orig = forward.id;
+                    rebuilt.target = forward.id;  // the new element's id
+                }
+                return true;
+            }
+            case detail::op_kind::list_remove: {
+                detail::node* parent = find_node(m.parent);
+                if (parent == nullptr || !is_visible(parent)) return false;
+                auto* found = parent->elements.find(m.target);
+                if (found == nullptr) return false;
+                detail::node::list_element* el = *found;
+                if (el->tombstoned) return false;
+                forward = new_op(detail::op_kind::list_remove);
+                forward.parent = m.parent;
+                forward.target = m.target;
+                rebuilt = m;
+                rebuilt.orig = forward.id;
+                return true;
+            }
+            case detail::op_kind::counter_inc: {
+                detail::node* counter = find_node(m.target);
+                if (counter == nullptr || !is_visible(counter)) return false;
+                if (counter->type != detail::node::kind::counter)
+                    return false;
+                const auto* slot = counter->slots.find(actor_id);
+                const std::int64_t mine = slot == nullptr ? 0 : slot->second;
+                if (mine != rm.undo_total) return false;
+                if (counter->counter_value() != rm.undo_value) return false;
+                forward = new_op(detail::op_kind::counter_inc);
+                forward.target = m.target;
+                forward.delta = clamped_diff(m.post_total, rm.undo_total);
+                forward.total = m.post_total;
+                rebuilt = m;
+                rebuilt.orig = forward.id;
+                rebuilt.pre_total = rm.undo_total;
+                rebuilt.post_total = m.post_total;
+                // post_value is filled in by the caller after apply.
+                return true;
+            }
+            case detail::op_kind::text_insert: {
+                detail::node* parent = find_node(m.parent);
+                if (parent == nullptr || !is_visible(parent)) return false;
+                // The undo deleted this op's characters; they must
+                // still be tombstoned. The inverse op (a
+                // text_delete) is in the log: its targets are the
+                // characters.
+                const auto inv = log_.find(rm.inverse);
+                if (inv == log_.end() || inv->second.targets == nullptr)
+                    return false;
+                for (const detail::op_id& id : *inv->second.targets) {
+                    auto* found = parent->elements.find(id);
+                    if (found == nullptr || !(*found)->tombstoned)
+                        return false;
+                }
+                // The run comes from the original op, in the log.
+                const auto orig = log_.find(m.orig);
+                if (orig == log_.end() ||
+                    orig->second.data.tag != detail::payload_tag::string)
+                    return false;
+                const std::string& run =
+                    std::get<std::string>(orig->second.data.scalar);
+                const std::size_t n = detail::utf8_count(run);
+                if (n == 0) return false;
+                if (clock > (std::numeric_limits<std::uint64_t>::max)() - n)
+                    return false;
+                detail::op fwd;
+                fwd.kind = detail::op_kind::text_insert;
+                fwd.id = {clock + n, actor_id};
+                fwd.parent = m.parent;
+                fwd.after = m.after;
+                fwd.data.tag = detail::payload_tag::string;
+                fwd.data.scalar = run;
+                clock = fwd.id.lamport;
+                forward = std::move(fwd);
+                rebuilt = m;
+                rebuilt.orig = forward.id;
+                rebuilt.text_base = forward.id.lamport - n;
+                rebuilt.text_n = n;
+                return true;
+            }
+            case detail::op_kind::text_delete: {
+                detail::node* parent = find_node(m.parent);
+                if (parent == nullptr || !is_visible(parent)) return false;
+                // The undo re-inserted the run as new characters;
+                // the inverse op (a text_insert) is in the log. At
+                // least one of them must still be live.
+                const auto inv = log_.find(rm.inverse);
+                if (inv == log_.end() ||
+                    inv->second.data.tag != detail::payload_tag::string)
+                    return false;
+                const std::string& run =
+                    std::get<std::string>(inv->second.data.scalar);
+                const std::size_t n = detail::utf8_count(run);
+                if (n == 0) return false;
+                const std::uint64_t base = inv->second.id.lamport - n;
+                bool any_live = false;
+                std::vector<detail::op_id> targets;
+                targets.reserve(n);
+                for (std::size_t i = 0; i < n; ++i) {
+                    detail::op_id cid{base + 1 + i, inv->second.id.actor};
+                    auto* found = parent->elements.find(cid);
+                    if (found != nullptr && !(*found)->tombstoned)
+                        any_live = true;
+                    targets.push_back(cid);
+                }
+                if (!any_live) return false;
+                forward = new_op(detail::op_kind::text_delete);
+                forward.parent = m.parent;
+                forward.targets = std::make_unique<std::vector<detail::op_id>>(
+                    std::move(targets));
+                rebuilt = m;
+                rebuilt.orig = forward.id;
+                rebuilt.text_targets = *forward.targets;
+                return true;
+            }
+            default:
+                return false;  // a restore op is never redoable
+        }
+    }
+
+    // Undo the top step: invert its members in reverse order, in
+    // two passes. Pass one builds every inverse (no mutation): a
+    // guard that fails or a build that throws leaves the step on
+    // the stack. Pass two applies the inverses as ordinary ops
+    // (peers see them as normal edits) and moves the inverted
+    // members to the redo stack, in original order. A step none of
+    // whose members inverted is dropped with nothing_to_undo.
+    std::error_code undo() {
+        if (undo_stack_.empty())
+            return make_error_code(errc::nothing_to_undo);
+        undo_step step = std::move(undo_stack_.back());
+        undo_stack_.pop_back();
+        std::vector<detail::op> inverses;
+        std::vector<redo_member> redos;  // in reverse (apply) order
+        inverses.reserve(step.size());
+        redos.reserve(step.size());
+        for (auto it = step.rbegin(); it != step.rend(); ++it) {
+            detail::op inverse;
+            redo_member rm;
+            if (!build_inverse(*it, inverse, rm)) continue;
+            inverses.push_back(std::move(inverse));
+            redos.push_back(std::move(rm));
+        }
+        if (inverses.empty())
+            return make_error_code(errc::nothing_to_undo);
+        std::vector<detail::op_id> created;
+        created.reserve(inverses.size());
+        for (std::size_t k = 0; k < inverses.size(); ++k) {
+            detail::op& inv = inverses[k];
+            if (const std::error_code ec = apply_op(inv, false); ec) {
+                // A guard that passed and an apply that fails is an
+                // internal bug. Push the partial redo step (the
+                // members that did invert, in original order) and
+                // report the error.
+                redo_step partial;
+                for (std::size_t j = k; j-- > 0;)
+                    partial.push_back(std::move(redos[j]));
+                if (!partial.empty())
+                    redo_stack_.push_back(std::move(partial));
+                return ec;
+            }
+            if (redos[k].undo.kind == detail::op_kind::counter_inc) {
+                detail::node* counter =
+                    find_node(redos[k].undo.target);
+                if (counter != nullptr)
+                    redos[k].undo_value = counter->counter_value();
+            }
+            created.push_back(inv.id);
+            record(std::move(inv));
+        }
+        if (created.size() >= 2) {
+            if (const std::error_code ec = tag_group(created); ec)
+                return ec;
+        }
+        redo_step out;
+        out.reserve(redos.size());
+        for (auto it = redos.rbegin(); it != redos.rend(); ++it)
+            out.push_back(std::move(*it));
+        redo_stack_.push_back(std::move(out));
+        return std::error_code{};
+    }
+
+    // Redo the top step: re-apply its members in original order.
+    // The mirror of undo(): pass one builds every forward op, pass
+    // two applies them and pushes the rebuilt members onto the undo
+    // stack, in original order. A step none of whose members
+    // re-applied is dropped with nothing_to_redo.
+    std::error_code redo() {
+        if (redo_stack_.empty())
+            return make_error_code(errc::nothing_to_redo);
+        redo_step step = std::move(redo_stack_.back());
+        redo_stack_.pop_back();
+        std::vector<detail::op> forwards;
+        std::vector<undo_member> rebuilt;  // in original (apply) order
+        forwards.reserve(step.size());
+        rebuilt.reserve(step.size());
+        for (const redo_member& rm : step) {
+            detail::op forward;
+            undo_member member;
+            if (!build_redo(rm, forward, member)) continue;
+            forwards.push_back(std::move(forward));
+            rebuilt.push_back(std::move(member));
+        }
+        if (forwards.empty())
+            return make_error_code(errc::nothing_to_redo);
+        std::vector<detail::op_id> created;
+        created.reserve(forwards.size());
+        for (std::size_t k = 0; k < forwards.size(); ++k) {
+            detail::op& fwd = forwards[k];
+            if (const std::error_code ec = apply_op(fwd, false); ec) {
+                // A guard that passed and an apply that fails is an
+                // internal bug. Push the partial undo step (the
+                // members that did re-apply, in original order) and
+                // report the error.
+                undo_step partial;
+                for (std::size_t j = 0; j < k; ++j)
+                    partial.push_back(std::move(rebuilt[j]));
+                if (!partial.empty())
+                    undo_stack_.push_back(std::move(partial));
+                return ec;
+            }
+            if (rebuilt[k].kind == detail::op_kind::counter_inc) {
+                detail::node* counter = find_node(rebuilt[k].target);
+                if (counter != nullptr)
+                    rebuilt[k].post_value = counter->counter_value();
+            }
+            created.push_back(fwd.id);
+            record(std::move(fwd));
+        }
+        if (created.size() >= 2) {
+            if (const std::error_code ec = tag_group(created); ec)
+                return ec;
+        }
+        undo_stack_.push_back(std::move(rebuilt));
+        return std::error_code{};
+    }
 };
 
 doc::doc() : impl_(new impl()) { impl_->actor_id = random_actor_id(); }
@@ -2396,7 +3257,10 @@ std::error_code doc::put(const path& parent, const std::string& key,
     return guard([&] {
         if (!impl_) return make_error_code(errc::internal_error);
         if (!scalar.is_scalar()) return make_error_code(errc::invalid_argument);
-        return impl_->put_impl(parent, key, payload_from_value(scalar));
+        const std::size_t before = impl_->log_.size();
+        const std::error_code ec = impl_->put_impl(parent, key, payload_from_value(scalar));
+        if (!ec) impl_->note_local_mutation(before);
+        return ec;
     });
 }
 
@@ -2405,7 +3269,10 @@ std::error_code doc::put_counter(const path& parent, const std::string& key) {
         if (!impl_) return make_error_code(errc::internal_error);
         detail::payload data;
         data.tag = detail::payload_tag::counter;
-        return impl_->put_impl(parent, key, data);
+        const std::size_t before = impl_->log_.size();
+        const std::error_code ec = impl_->put_impl(parent, key, data);
+        if (!ec) impl_->note_local_mutation(before);
+        return ec;
     });
 }
 
@@ -2414,7 +3281,10 @@ std::error_code doc::make_map(const path& parent, const std::string& key) {
         if (!impl_) return make_error_code(errc::internal_error);
         detail::payload data;
         data.tag = detail::payload_tag::map;
-        return impl_->put_impl(parent, key, data);
+        const std::size_t before = impl_->log_.size();
+        const std::error_code ec = impl_->put_impl(parent, key, data);
+        if (!ec) impl_->note_local_mutation(before);
+        return ec;
     });
 }
 
@@ -2423,7 +3293,10 @@ std::error_code doc::make_list(const path& parent, const std::string& key) {
         if (!impl_) return make_error_code(errc::internal_error);
         detail::payload data;
         data.tag = detail::payload_tag::list;
-        return impl_->put_impl(parent, key, data);
+        const std::size_t before = impl_->log_.size();
+        const std::error_code ec = impl_->put_impl(parent, key, data);
+        if (!ec) impl_->note_local_mutation(before);
+        return ec;
     });
 }
 
@@ -2432,7 +3305,10 @@ std::error_code doc::insert(const path& parent, std::size_t index,
     return guard([&] {
         if (!impl_) return make_error_code(errc::internal_error);
         if (!scalar.is_scalar()) return make_error_code(errc::invalid_argument);
-        return impl_->insert_impl(parent, index, payload_from_value(scalar));
+        const std::size_t before = impl_->log_.size();
+        const std::error_code ec = impl_->insert_impl(parent, index, payload_from_value(scalar));
+        if (!ec) impl_->note_local_mutation(before);
+        return ec;
     });
 }
 
@@ -2441,7 +3317,10 @@ std::error_code doc::insert_counter(const path& parent, std::size_t index) {
         if (!impl_) return make_error_code(errc::internal_error);
         detail::payload data;
         data.tag = detail::payload_tag::counter;
-        return impl_->insert_impl(parent, index, data);
+        const std::size_t before = impl_->log_.size();
+        const std::error_code ec = impl_->insert_impl(parent, index, data);
+        if (!ec) impl_->note_local_mutation(before);
+        return ec;
     });
 }
 
@@ -2450,7 +3329,10 @@ std::error_code doc::make_map_at(const path& parent, std::size_t index) {
         if (!impl_) return make_error_code(errc::internal_error);
         detail::payload data;
         data.tag = detail::payload_tag::map;
-        return impl_->insert_impl(parent, index, data);
+        const std::size_t before = impl_->log_.size();
+        const std::error_code ec = impl_->insert_impl(parent, index, data);
+        if (!ec) impl_->note_local_mutation(before);
+        return ec;
     });
 }
 
@@ -2459,7 +3341,10 @@ std::error_code doc::make_list_at(const path& parent, std::size_t index) {
         if (!impl_) return make_error_code(errc::internal_error);
         detail::payload data;
         data.tag = detail::payload_tag::list;
-        return impl_->insert_impl(parent, index, data);
+        const std::size_t before = impl_->log_.size();
+        const std::error_code ec = impl_->insert_impl(parent, index, data);
+        if (!ec) impl_->note_local_mutation(before);
+        return ec;
     });
 }
 
@@ -2468,7 +3353,10 @@ std::error_code doc::make_text(const path& parent, const std::string& key) {
         if (!impl_) return make_error_code(errc::internal_error);
         detail::payload data;
         data.tag = detail::payload_tag::text;
-        return impl_->put_impl(parent, key, data);
+        const std::size_t before = impl_->log_.size();
+        const std::error_code ec = impl_->put_impl(parent, key, data);
+        if (!ec) impl_->note_local_mutation(before);
+        return ec;
     });
 }
 
@@ -2477,7 +3365,10 @@ std::error_code doc::make_text_at(const path& parent, std::size_t index) {
         if (!impl_) return make_error_code(errc::internal_error);
         detail::payload data;
         data.tag = detail::payload_tag::text;
-        return impl_->insert_impl(parent, index, data);
+        const std::size_t before = impl_->log_.size();
+        const std::error_code ec = impl_->insert_impl(parent, index, data);
+        if (!ec) impl_->note_local_mutation(before);
+        return ec;
     });
 }
 
@@ -2485,7 +3376,10 @@ std::error_code doc::insert_text(const path& target, std::size_t index,
                                  std::string_view text) {
     return guard([&] {
         if (!impl_) return make_error_code(errc::internal_error);
-        return impl_->insert_text_impl(target, index, text);
+        const std::size_t before = impl_->log_.size();
+        const std::error_code ec = impl_->insert_text_impl(target, index, text);
+        if (!ec) impl_->note_local_mutation(before);
+        return ec;
     });
 }
 
@@ -2493,22 +3387,57 @@ std::error_code doc::delete_text(const path& target, std::size_t index,
                                  std::size_t length) {
     return guard([&] {
         if (!impl_) return make_error_code(errc::internal_error);
-        return impl_->delete_text_impl(target, index, length);
+        const std::size_t before = impl_->log_.size();
+        const std::error_code ec = impl_->delete_text_impl(target, index, length);
+        if (!ec) impl_->note_local_mutation(before);
+        return ec;
     });
 }
 
 std::error_code doc::remove(const path& target) {
     return guard([&] {
         if (!impl_) return make_error_code(errc::internal_error);
-        return impl_->remove_impl(target);
+        const std::size_t before = impl_->log_.size();
+        const std::error_code ec = impl_->remove_impl(target);
+        if (!ec) impl_->note_local_mutation(before);
+        return ec;
     });
 }
 
 std::error_code doc::increment(const path& target, std::int64_t delta) {
     return guard([&] {
         if (!impl_) return make_error_code(errc::internal_error);
-        return impl_->increment_impl(target, delta);
+        const std::size_t before = impl_->log_.size();
+        const std::error_code ec = impl_->increment_impl(target, delta);
+        if (!ec) impl_->note_local_mutation(before);
+        return ec;
     });
+}
+
+std::error_code doc::undo() {
+    return guard([&] {
+        if (!impl_) return make_error_code(errc::internal_error);
+        if (impl_->tx_open_)
+            return make_error_code(errc::transaction_open);
+        return impl_->undo();
+    });
+}
+
+std::error_code doc::redo() {
+    return guard([&] {
+        if (!impl_) return make_error_code(errc::internal_error);
+        if (impl_->tx_open_)
+            return make_error_code(errc::transaction_open);
+        return impl_->redo();
+    });
+}
+
+bool doc::can_undo() const noexcept {
+    return impl_ != nullptr && !impl_->undo_stack_.empty();
+}
+
+bool doc::can_redo() const noexcept {
+    return impl_ != nullptr && !impl_->redo_stack_.empty();
 }
 
 std::error_code doc::get(const path& target, value& out) const {
@@ -2809,6 +3738,21 @@ std::error_code doc::take_patches(std::vector<patch>& out) {
                     p.kind = patch_kind::remove;
                     p.target.push_back(path_segment::index_of(
                         static_cast<std::size_t>(rec.list_index)));
+                    break;
+                case detail::op_kind::list_restore:
+                    // The restored element's value comes from the
+                    // op, not the table: the element may have been
+                    // husk-dropped by compact() (its scalar freed)
+                    // while the op survives.
+                    p.kind = insert_kind(o.data.tag);
+                    p.target.push_back(path_segment::index_of(
+                        static_cast<std::size_t>(rec.list_index)));
+                    p.new_value = value_from_payload(o.data);
+                    break;
+                case detail::op_kind::map_restore:
+                    p.kind = put_kind(o.data.tag);
+                    p.target.push_back(path_segment::key_of(o.key));
+                    p.new_value = value_from_payload(o.data);
                     break;
                 case detail::op_kind::counter_inc:
                     p.kind = patch_kind::counter_inc;
@@ -3133,6 +4077,12 @@ std::error_code transaction::commit() {
         if (impl_->closed) return make_error_code(errc::invalid_argument);
         impl_->close();  // closed whether commit succeeds or fails
         if (impl_->intents.empty()) return std::error_code{};
+        // The owner's log size before the commit: the commit closes
+        // the staged intents as ONE undo step and clears the redo
+        // stack (see impl::note_local_mutation). On failure the
+        // partial members are dropped instead.
+        const std::size_t before = impl_->owner->log_.size();
+        std::error_code ec;
         // Fast path: no direct mutation since the scratch was built.
         // The log only grows, so the op count is a sound "changed"
         // watermark — a load that only buffers a pending op advances
@@ -3144,26 +4094,33 @@ std::error_code transaction::commit() {
         if (impl_->scratch != nullptr &&
             impl_->owner->log_.size() == impl_->base_op_count &&
             impl_->owner->generation_ == impl_->base_generation) {
-            return impl_->owner->apply_intents(impl_->intents);
+            ec = impl_->owner->apply_intents(impl_->intents);
+        } else {
+            // Slow path: re-validate everything against the CURRENT doc
+            // state, on a fresh scratch. Any failure leaves the real
+            // doc untouched.
+            std::unique_ptr<doc> probe;
+            if (const std::error_code pec =
+                    impl_->owner->clone_for_validation(probe);
+                pec)
+                return pec;
+            if (const std::error_code pec =
+                    probe->impl_->apply_intents(impl_->intents);
+                pec)
+                return pec;
+            // Validated: apply to the real doc. The probe and the real
+            // doc share state and clock, so the same op ids result. A
+            // failure here is a bad_alloc (or an internal bug), not a
+            // validation failure — the doc may be partially modified,
+            // the same residual as a single op's bad_alloc.
+            ec = impl_->owner->apply_intents(impl_->intents);
         }
-        // Slow path: re-validate everything against the CURRENT doc
-        // state, on a fresh scratch. Any failure leaves the real
-        // doc untouched.
-        std::unique_ptr<doc> probe;
-        if (const std::error_code ec =
-                impl_->owner->clone_for_validation(probe);
-            ec)
-            return ec;
-        if (const std::error_code ec =
-                probe->impl_->apply_intents(impl_->intents);
-            ec)
-            return ec;
-        // Validated: apply to the real doc. The probe and the real
-        // doc share state and clock, so the same op ids result. A
-        // failure here is a bad_alloc (or an internal bug), not a
-        // validation failure — the doc may be partially modified,
-        // the same residual as a single op's bad_alloc.
-        return impl_->owner->apply_intents(impl_->intents);
+        if (!ec) {
+            impl_->owner->note_local_mutation(before);
+        } else {
+            impl_->owner->pending_undo_.clear();
+        }
+        return ec;
     });
 }
 

@@ -24,6 +24,8 @@
 //     counter_inc: target id, delta i64, total i64
 //     text_insert: parent id, after id, value (string run)
 //     text_delete: parent id, count u32, count x target id
+//     list_restore: parent id, target id, value
+//     map_restore: parent id, key, target id, value (tag only)
 //   value: tag u8 (0 null, 1 bool, 2 int, 3 double, 4 string, 5 map,
 //   6 list, 7 counter, 8 text) + payload (bool u8, int i64, double
 //   u64 bits, string u32 len + bytes; containers/counter/text carry
@@ -34,7 +36,12 @@
 // it does not know (kind > 4) with a clean bad_data, so a save that
 // contains text ops fails loudly on old readers instead of silently
 // corrupting or dropping. A save with no text ops is byte-identical
-// to what v0.4.0 would have written and loads on old readers.
+// to what v0.4.0 would have written and loads on old readers. The
+// restore kinds (bytes 8 and 9) are the same extension point one
+// level up: a reader from v0.7.1 or earlier rejects them with
+// bad_data, so a save that contains undo ops fails loudly there;
+// a save with no restore ops is byte-identical to what v0.7.1
+// would have written.
 
 #include "codec_util.hxx"
 #include "internal.hxx"
@@ -66,6 +73,18 @@ constexpr std::uint8_t k_op_text_delete = 6;
 // break, with no version bump (the format version stays 1) because
 // no old reader can mistake a grouped op for a plain one.
 constexpr std::uint8_t k_op_grouped = 7;
+// Restore kinds (see internal.hxx): their wire bytes start at 8
+// because byte 7 is the grouped-op marker. The enum values differ
+// (list_restore = 7, map_restore = 8), so the codec translates
+// between the wire byte and the enum at the boundary below.
+constexpr std::uint8_t k_op_list_restore = 8;
+constexpr std::uint8_t k_op_map_restore = 9;
+
+inline op_kind kind_from_wire(std::uint8_t b) {
+    if (b == k_op_list_restore) return op_kind::list_restore;
+    if (b == k_op_map_restore) return op_kind::map_restore;
+    return static_cast<op_kind>(b);
+}
 
 // One payload encoder per tag. The tag is a compile-time constant
 // inside each handler, so std::get reads a known variant index.
@@ -184,8 +203,23 @@ void encode_op_typed<op_kind::text_delete>(byte_writer& w, const op& o) {
     if (o.targets != nullptr)
         for (const op_id& id : *o.targets) w.id(id);
 }
+template <>
+void encode_op_typed<op_kind::list_restore>(byte_writer& w, const op& o) {
+    w.u8(k_op_list_restore);
+    w.id(o.parent);
+    w.id(o.target);
+    encode_payload(w, o.data);
+}
+template <>
+void encode_op_typed<op_kind::map_restore>(byte_writer& w, const op& o) {
+    w.u8(k_op_map_restore);
+    w.id(o.parent);
+    w.str(o.key);
+    w.id(o.target);
+    encode_payload(w, o.data);
+}
 
-// Table order matches op_kind (map_put..text_delete = 0..6).
+// Table order matches op_kind (map_put..map_restore = 0..8).
 inline constexpr void (*k_op_encoders[])(byte_writer&, const op&) = {
     encode_op_typed<op_kind::map_put>,
     encode_op_typed<op_kind::map_remove>,
@@ -194,6 +228,8 @@ inline constexpr void (*k_op_encoders[])(byte_writer&, const op&) = {
     encode_op_typed<op_kind::counter_inc>,
     encode_op_typed<op_kind::text_insert>,
     encode_op_typed<op_kind::text_delete>,
+    encode_op_typed<op_kind::list_restore>,
+    encode_op_typed<op_kind::map_restore>,
 };
 
 inline void encode_op(byte_writer& w, const op& o) {
@@ -332,8 +368,17 @@ bool decode_op_typed<op_kind::text_delete>(reader& r, op& o) {
     o.targets = std::move(targets);
     return true;
 }
+template <>
+bool decode_op_typed<op_kind::list_restore>(reader& r, op& o) {
+    return r.id(o.parent) && r.id(o.target) && read_payload(r, o.data);
+}
+template <>
+bool decode_op_typed<op_kind::map_restore>(reader& r, op& o) {
+    return r.id(o.parent) && r.str(o.key) && r.id(o.target) &&
+           read_payload(r, o.data);
+}
 
-// Table order matches op_kind (map_put..text_delete = 0..6).
+// Table order matches op_kind (map_put..map_restore = 0..8).
 inline constexpr bool (*k_op_decoders[])(reader&, op&) = {
     decode_op_typed<op_kind::map_put>,
     decode_op_typed<op_kind::map_remove>,
@@ -342,6 +387,8 @@ inline constexpr bool (*k_op_decoders[])(reader&, op&) = {
     decode_op_typed<op_kind::counter_inc>,
     decode_op_typed<op_kind::text_insert>,
     decode_op_typed<op_kind::text_delete>,
+    decode_op_typed<op_kind::list_restore>,
+    decode_op_typed<op_kind::map_restore>,
 };
 
 }  // namespace
@@ -426,7 +473,7 @@ std::error_code decode_ops(const std::uint8_t* data, std::size_t size,
         if (!seen.insert(o.id))
             return make_error_code(errc::bad_data);
         std::uint8_t kind = 0;
-        if (!r.u8(kind) || kind > k_op_grouped)
+        if (!r.u8(kind) || kind > k_op_map_restore)
             return make_error_code(errc::bad_data);
         if (kind == k_op_grouped) {
             // Grouped op: group lamport + group size, then the real
@@ -444,17 +491,20 @@ std::error_code decode_ops(const std::uint8_t* data, std::size_t size,
             // next member's lamport jump by 5). The index is not
             // needed anywhere — member order is lamport order, and
             // completeness is held == size — so it is neither stored
-            // nor validated. Anything else is corrupt.
+            // nor validated. Anything else is corrupt. The real
+            // kind byte is never the marker again (no nesting).
             if (group_lamport == 0 || group_size < 2 ||
                 group_lamport > o.id.lamport)
                 return make_error_code(errc::bad_data);
             o.group_lamport = group_lamport;
             o.group_size = group_size;
-            if (!r.u8(kind) || kind > k_op_text_delete)
+            if (!r.u8(kind) || kind > k_op_map_restore ||
+                kind == k_op_grouped)
                 return make_error_code(errc::bad_data);
         }
-        o.kind = static_cast<op_kind>(kind);
-        if (!k_op_decoders[kind](r, o)) return make_error_code(errc::bad_data);
+        o.kind = kind_from_wire(kind);
+        if (!k_op_decoders[static_cast<std::size_t>(o.kind)](r, o))
+            return make_error_code(errc::bad_data);
         out.push_back(std::move(o));
     }
     if (r.n != 0) return make_error_code(errc::bad_data);  // trailing bytes

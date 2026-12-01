@@ -231,6 +231,36 @@ public:
     // returns errc::transaction_open.
     transaction begin_transaction();
 
+    // -- undo / redo --
+    // Undo and redo are local, per-doc operations: the undo and redo
+    // stacks live in this doc instance only and are never synced.
+    // undo() appends inverse ops to the op log (it never deletes
+    // history): peers see ordinary ops, so sync, save/load and
+    // patches work unchanged. One undo step is one local op, or one
+    // committed transaction group (a group undoes as a whole, never
+    // half). Only this doc's own ops are undoable — a remote op is
+    // never undone by my undo().
+    //
+    // Each member of a step is inverted only if the current visible
+    // state still reflects that op's effect: if a peer has since
+    // changed the same spot, the member is skipped and the peer's
+    // edit is never clobbered. If at least one member inverted, the
+    // step moves to the redo stack (redo re-applies the inverted
+    // members, under the same rule, in original order); if none
+    // inverted, undo() returns nothing_to_undo and the step is
+    // dropped. Undoing a list remove restores the element with its
+    // original identity, so a peer's concurrent edit inside the
+    // removed subtree reappears.
+    //
+    // Any new local mutation clears the redo stack; remote ops
+    // applied by load() do not. load_snapshot() and compact() clear
+    // both stacks. undo() and redo() while a transaction is open
+    // return transaction_open.
+    std::error_code undo();
+    std::error_code redo();
+    bool can_undo() const noexcept;
+    bool can_redo() const noexcept;
+
     // -- sync & persistence (implemented in the next step) --
     // actor -> highest lamport applied from that actor.
     std::error_code state_vector(
