@@ -255,6 +255,12 @@ struct node {
         op_id id{};
         op_id after{};
         bool tombstoned = false;
+        // The op that last set the tombstone state: a list_remove or
+        // list_restore wins only when its id exceeds this, so the
+        // pair converges no matter which arrives first (the list
+        // analogue of map_entry.last_op). The creation op is the
+        // baseline: only a later op can change the state.
+        op_id removed_by{};
         payload scalar;  // valid when child == nullptr
         node* child = nullptr;
         // RGA order maintenance (see doc.cxx): this element's children,
@@ -355,6 +361,8 @@ struct snapshot_element {
     op_id id{};
     op_id after{};
     bool tombstoned = false;
+    // The op that last set the tombstone state (see list_element).
+    op_id removed_by{};
     payload scalar;
     op_id child = k_root_id;
 };

@@ -1007,9 +1007,9 @@ earlier, as in v0.5.0. A save that contains a restore op (an undo of
 a list or map remove) is likewise NOT readable by v0.7.1 or
 earlier, as in this version.
 
-A snapshot is a separate format: magic `CRDS`, version `u16 = 1`,
-then the frontier and the materialized graph. It requires a
-v0.7.0+ reader: a v0.6.0 binary's `load()` rejects snapshot bytes
+A snapshot is a separate format: magic `CRDS`, version `u16 = 2`,
+then the frontier and the materialized graph. Version 1 snapshots
+still load. It requires a v0.7.0+ reader: a v0.6.0 binary's `load()` rejects snapshot bytes
 with a clean `bad_data` (magic mismatch) and leaves the doc
 unchanged. A snapshot never cuts a transaction group.
 

@@ -18,8 +18,12 @@ namespace {
 
 // Snapshot magic + version (its own magic so an op-log reader and
 // a snapshot reader can never mistake each other's bytes).
+// Version 2 adds the list element's tombstone winner (removed_by);
+// version 1 snapshots still load, with the winner defaulting to
+// the element's own id.
 constexpr std::uint8_t k_snapshot_magic[4] = {'C', 'R', 'D', 'S'};
-constexpr std::uint16_t k_snapshot_version = 1;
+constexpr std::uint16_t k_snapshot_version = 2;
+constexpr std::uint16_t k_snapshot_version_v1 = 1;
 
 // Scalar payload encoding, the same wire form as the op log's
 // payload (tag byte + value). Local to the snapshot codec so the
@@ -155,6 +159,7 @@ std::vector<std::uint8_t> encode_snapshot(const snapshot_data& snap) {
                     w.id(e.id);
                     w.id(e.after);
                     w.u8(e.tombstoned ? 1 : 0);
+                    w.id(e.removed_by);
                     if (e.child != k_root_id) {
                         w.u8(1);
                         w.id(e.child);
@@ -192,7 +197,8 @@ std::error_code decode_snapshot(const std::uint8_t* data, std::size_t size,
     if (std::memcmp(magic, k_snapshot_magic, 4) != 0)
         return make_error_code(errc::bad_data);
     std::uint16_t version = 0;
-    if (!r.u16(version) || version != k_snapshot_version)
+    if (!r.u16(version) || (version != k_snapshot_version &&
+                            version != k_snapshot_version_v1))
         return make_error_code(errc::bad_data);
     std::uint32_t frontier_count = 0;
     if (!r.u32(frontier_count)) return make_error_code(errc::bad_data);
@@ -289,8 +295,11 @@ std::error_code decode_snapshot(const std::uint8_t* data, std::size_t size,
             case node::kind::text: {
                 std::uint32_t count = 0;
                 if (!r.u32(count)) return make_error_code(errc::bad_data);
-                // One element is at least 35 bytes.
-                if (static_cast<std::size_t>(count) * 35 > r.n)
+                // One element is at least 35 bytes in version 1,
+                // 51 in version 2 (the tombstone winner is 16 more).
+                const std::size_t min_element =
+                    version == k_snapshot_version ? 51 : 35;
+                if (static_cast<std::size_t>(count) * min_element > r.n)
                     return make_error_code(errc::bad_data);
                 n.elements.reserve(count);
                 detail::flat_set<op_id, op_id_hash> element_ids;
@@ -304,6 +313,16 @@ std::error_code decode_snapshot(const std::uint8_t* data, std::size_t size,
                     std::uint8_t has_child = 0;
                     if (!r.u8(tombstoned) || tombstoned > 1)
                         return make_error_code(errc::bad_data);
+                    // A version 1 snapshot carries no winner: the
+                    // element's own id is the creation baseline.
+                    e.removed_by = e.id;
+                    if (version == k_snapshot_version) {
+                        if (!r.id(e.removed_by))
+                            return make_error_code(errc::bad_data);
+                        if (e.removed_by.lamport == 0 ||
+                            e.removed_by.actor == 0)
+                            return make_error_code(errc::bad_data);
+                    }
                     if (!r.u8(has_child) || has_child > 1)
                         return make_error_code(errc::bad_data);
                     e.tombstoned = tombstoned != 0;

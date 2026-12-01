@@ -1280,6 +1280,7 @@ struct doc::impl {
                 detail::node::list_element el;
                 el.id = o.id;
                 el.after = o.after;
+                el.removed_by = o.id;
                 el.scalar = o.data;
                 if (o.data.tag == detail::payload_tag::map) {
                     el.child = create_node(o.id, detail::node::kind::map);
@@ -1315,6 +1316,11 @@ struct doc::impl {
                 detail::node* parent = resolved;
                 auto* found = parent->elements.find(o.target);
                 detail::node::list_element* el = *found;
+                // The tombstone state is last-writer-wins on the
+                // op id: an older remove arriving after a newer
+                // restore must not re-hide the element.
+                if (!(el->removed_by < o.id)) return std::error_code{};
+                el->removed_by = o.id;
                 if (!el->tombstoned) {
                     const std::size_t index = remove_visible(parent, el);
                     record_patch(parent, o, static_cast<std::uint64_t>(index),
@@ -1326,6 +1332,11 @@ struct doc::impl {
                 detail::node* parent = resolved;
                 auto* found = parent->elements.find(o.target);
                 detail::node::list_element* el = *found;
+                // The tombstone state is last-writer-wins on the
+                // op id: an older restore arriving after a newer
+                // remove must not re-show the element.
+                if (!(el->removed_by < o.id)) return std::error_code{};
+                el->removed_by = o.id;
                 if (!el->tombstoned) return std::error_code{};
                 // An element compact() husk-dropped (its scalar
                 // freed) comes back with the value the op carries;
@@ -1425,6 +1436,7 @@ struct doc::impl {
                         static_cast<unsigned char>(run[pos]));
                     detail::node::list_element el;
                     el.id = {base + 1 + i, o.id.actor};
+                    el.removed_by = el.id;
                     el.after = prev == nullptr ? detail::k_root_id
                                                : prev->id;
                     el.scalar.tag = detail::payload_tag::string;
@@ -2179,6 +2191,7 @@ struct doc::impl {
                         se.id = el->id;
                         se.after = el->after;
                         se.tombstoned = el->tombstoned;
+                        se.removed_by = el->removed_by;
                         if (el->child != nullptr) {
                             se.child = el->child->id;
                         } else {
@@ -2255,6 +2268,7 @@ struct doc::impl {
                         el.id = se.id;
                         el.after = se.after;
                         el.tombstoned = se.tombstoned;
+                        el.removed_by = se.removed_by;
                         if (se.child != detail::k_root_id) {
                             el.child = find_node(se.child);
                         } else {
