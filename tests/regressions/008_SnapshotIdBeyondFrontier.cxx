@@ -21,6 +21,7 @@
 #include <gtest/gtest.h>
 
 #include <cstdint>
+#include <cstring>
 #include <string>
 #include <vector>
 
@@ -43,7 +44,7 @@ void u64(std::vector<std::uint8_t>& b, std::uint64_t v) {
 
 void i64(std::vector<std::uint8_t>& b, std::int64_t v) {
     std::uint64_t bits = 0;
-    __builtin_memcpy(&bits, &v, 8);
+    std::memcpy(&bits, &v, 8);
     u64(b, bits);
 }
 
