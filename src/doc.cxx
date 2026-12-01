@@ -1180,6 +1180,26 @@ struct doc::impl {
                 // A pruned child is gone: the restore has no visible
                 // effect, so it validates as a no-op.
                 if (is_pruned(o.target)) return std::error_code{};
+                // Or the child is a husk: its entry is still here
+                // (removed, no child, no scalar — the node was
+                // dropped by compact or never materialized after a
+                // snapshot), so the restore brings the node back
+                // empty and later ops fill it. The entry is the
+                // proof the node was real: a restore for a key with
+                // no entry, or one still holding a scalar, is not
+                // this case. (When the parent exists only in the
+                // overlay, node is null and this is skipped — the
+                // member's apply-time re-validation sees the real
+                // parent and runs it.)
+                if (node != nullptr) {
+                    const auto* entry = node->entries.find(o.key);
+                    detail::node::kind husk_kind;
+                    if (entry != nullptr && entry->removed &&
+                        entry->child == nullptr &&
+                        entry->scalar.tag == detail::payload_tag::null &&
+                        node_kind_for_tag(o.data.tag, husk_kind))
+                        return std::error_code{};
+                }
                 // The child must exist (in the real table or the
                 // overlay): a restore names a node an earlier op
                 // created. The payload tag must be the child's kind.
@@ -1370,8 +1390,31 @@ struct doc::impl {
             }
             case detail::op_kind::list_insert: {
                 detail::node* parent = resolved;
-                if (parent->elements.find(o.id) != nullptr)
+                if (parent->elements.find(o.id) != nullptr) {
+                    // The element is already here: a duplicate
+                    // insert is a no-op — except when it is a husk
+                    // whose child was dropped (by compact, or
+                    // never materialized after a snapshot) and this
+                    // op creates that child. The node must be
+                    // materialized, or an op into it (a pending
+                    // put, say) can never apply. The element
+                    // itself stays as it is: a tombstoned husk is
+                    // not restored by an older insert.
+                    detail::node::list_element* el =
+                        *parent->elements.find(o.id);
+                    detail::node::kind kind;
+                    // A husk carries no kind: after a snapshot its
+                    // scalar is the default (the builder stored
+                    // the child id, which did not resolve), so the
+                    // op's tag is the only source for the node.
+                    if (el->child == nullptr &&
+                        node_kind_for_tag(o.data.tag, kind)) {
+                        el->child = create_node(o.id, kind);
+                        el->child->holder_node = parent;
+                        el->child->holder_element = el;
+                    }
                     return std::error_code{};
+                }
                 detail::node::list_element el;
                 el.id = o.id;
                 el.after = o.after;
@@ -1437,13 +1480,25 @@ struct doc::impl {
                 // freed) comes back with the value the op carries;
                 // an intact element's scalar is the same value, so
                 // this is a no-op there. A container element keeps
-                // its child (and its tag scalar) untouched.
+                // its child (and its tag scalar) untouched — unless
+                // the child was dropped (by compact, or never
+                // materialized after a snapshot), in which case the
+                // node comes back empty from the op's tag, or the
+                // restored element is a container the doc cannot
+                // write into.
                 if (el->child == nullptr) {
-                    const auto fit =
-                        pruned_frontier_.find(el->id.actor);
-                    const std::uint64_t frontier =
-                        fit == pruned_frontier_.end() ? 0 : fit->second;
-                    if (el->id.lamport <= frontier) el->scalar = o.data;
+                    detail::node::kind kind;
+                    if (node_kind_for_tag(o.data.tag, kind)) {
+                        el->child = create_node(o.target, kind);
+                        el->child->holder_node = parent;
+                        el->child->holder_element = el;
+                    } else {
+                        const auto fit =
+                            pruned_frontier_.find(el->id.actor);
+                        const std::uint64_t frontier =
+                            fit == pruned_frontier_.end() ? 0 : fit->second;
+                        if (el->id.lamport <= frontier) el->scalar = o.data;
+                    }
                 }
                 const std::size_t index = restore_visible(parent, el);
                 record_patch(parent, o, static_cast<std::uint64_t>(index),
@@ -1453,7 +1508,16 @@ struct doc::impl {
             case detail::op_kind::map_restore: {
                 detail::node* parent = resolved;
                 detail::node* child = find_node(o.target);
-                if (child == nullptr) return std::error_code{};  // pruned: no-op
+                if (child == nullptr) {
+                    // Pruned: no-op. Otherwise the entry is a husk
+                    // (validate accepted it): bring the node back
+                    // empty from the op's tag; later ops fill it.
+                    if (is_pruned(o.target)) return std::error_code{};
+                    detail::node::kind kind;
+                    if (!node_kind_for_tag(o.data.tag, kind))
+                        return std::error_code{};
+                    child = create_node(o.target, kind);
+                }
                 // Where this node would be visible. The link goes
                 // stale if the restore loses the LWW race;
                 // record_patch verifies it, so a stale link never
@@ -1796,6 +1860,48 @@ struct doc::impl {
                     if (t == id) return true;
         }
         return false;
+    }
+
+    // True when the op's effect is already in the materialized
+    // state, so a below-frontier op is a real duplicate even
+    // though a pending op references it: the pending op resolves
+    // against the state without this op, at the next
+    // retry_pending(). Only creators can be referenced (a node or
+    // element id is its creating op's id; a text_insert's id is
+    // its last character's), so only they are checked — every
+    // other kind returns false and keeps the current behaviour. A
+    // container counts only when its node is in the table: an
+    // element left behind as a husk after its child was dropped
+    // is not the node, and a pending op waiting on the node would
+    // never resolve against it.
+    bool op_effect_present(const detail::op& o) {
+        switch (o.kind) {
+            case detail::op_kind::map_put: {
+                if (o.data.tag != detail::payload_tag::map &&
+                    o.data.tag != detail::payload_tag::list &&
+                    o.data.tag != detail::payload_tag::counter &&
+                    o.data.tag != detail::payload_tag::text)
+                    return false;  // a scalar put is never referenced
+                return find_node(o.id) != nullptr;
+            }
+            case detail::op_kind::list_insert: {
+                if (o.data.tag == detail::payload_tag::map ||
+                    o.data.tag == detail::payload_tag::list ||
+                    o.data.tag == detail::payload_tag::counter ||
+                    o.data.tag == detail::payload_tag::text)
+                    return find_node(o.id) != nullptr;
+                detail::node* parent = find_node(o.parent);
+                if (parent == nullptr) return false;
+                return parent->elements.find(o.id) != nullptr;
+            }
+            case detail::op_kind::text_insert: {
+                detail::node* parent = find_node(o.parent);
+                if (parent == nullptr) return false;
+                return parent->elements.find(o.id) != nullptr;
+            }
+            default:
+                return false;
+        }
     }
 
     void retry_pending() {
@@ -3973,8 +4079,13 @@ std::error_code doc::load(const std::uint8_t* data, std::size_t size) {
             // NOT in the state: a member of a group this doc
             // already holds in part (the group must complete, not
             // stall forever on a member that will never arrive
-            // twice), and an op a pending op depends on (it was
-            // never applied, so the pending op needs it).
+            // twice), and an op a pending op depends on whose
+            // effect is not already here (it was never applied,
+            // so the pending op needs it). A dependency whose
+            // effect is already in the state (a node materialized
+            // by a loaded snapshot, say) is a plain duplicate:
+            // applying it again would only record a no-op and
+            // inflate the log.
             {
                 const auto pit = impl_->pruned_frontier_.find(o.id.actor);
                 const std::uint64_t frontier_for_actor =
@@ -3986,7 +4097,8 @@ std::error_code doc::load(const std::uint8_t* data, std::size_t size) {
                             impl_->groups_.end())
                         needed = true;
                     if (!needed && !impl_->pending_.empty() &&
-                        impl_->op_needed_by_pending(o.id))
+                        impl_->op_needed_by_pending(o.id) &&
+                        !impl_->op_effect_present(o))
                         needed = true;
                     if (!needed) continue;
                 }
