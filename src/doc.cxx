@@ -1160,6 +1160,34 @@ struct doc::impl {
                     if (n->id == o.target)
                         return make_error_code(errc::invalid_argument);
                 }
+                // A restore must not steal a node another holder
+                // still points at: the node would render under
+                // both holders. The only holder that may still
+                // point at it is the restore's own (parent, key)
+                // — the entry it restores into. A removed map
+                // entry or a tombstoned list element still points
+                // at its node, so those count too: the element
+                // may be restored later. When the target exists
+                // only in the overlay (a group member), child is
+                // null and the check is skipped here — the
+                // member's apply-time re-validation runs it.
+                if (child != nullptr && child->holder_node != nullptr) {
+                    detail::node* old = child->holder_node;
+                    if (old->type == detail::node::kind::map) {
+                        const auto* entry =
+                            old->entries.find(child->holder_key);
+                        if (entry != nullptr && entry->child == child &&
+                            !(old == node &&
+                              child->holder_key == o.key))
+                            return make_error_code(errc::invalid_argument);
+                    } else if (old->type == detail::node::kind::list ||
+                               old->type == detail::node::kind::text) {
+                        detail::node::list_element* el =
+                            child->holder_element;
+                        if (el != nullptr && el->child == child)
+                            return make_error_code(errc::invalid_argument);
+                    }
+                }
                 return std::error_code{};
             }
         }
