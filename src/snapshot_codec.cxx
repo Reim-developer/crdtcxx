@@ -479,6 +479,50 @@ std::error_code check_holder_links(
     return std::error_code{};
 }
 
+// Every op id in a snapshot is an op the snapshot's frontier
+// already covers: node and element ids, holder links, entry
+// last_ops, tombstone winners, and counter slot lamports are all
+// ids of applied ops, so each must sit at or below the frontier
+// for its actor. An id above it contradicts the snapshot's own
+// frontier — and a last_op or removed_by above it would freeze
+// that key or element forever, since no later op's id can pass it
+// (the clock only advances from the frontier).
+std::error_code check_id_bounds(
+    const std::vector<snapshot_node>& nodes,
+    const std::map<std::uint64_t, std::uint64_t>& frontier) {
+    const auto within = [&](const op_id& id) {
+        if (id == k_root_id) return true;
+        const auto fit = frontier.find(id.actor);
+        const std::uint64_t bound = fit == frontier.end() ? 0 : fit->second;
+        return id.lamport <= bound;
+    };
+    for (const snapshot_node& n : nodes) {
+        if (!within(n.id) || !within(n.holder) ||
+            !within(n.holder_element))
+            return make_error_code(errc::bad_data);
+        if (n.kind == node::kind::map) {
+            for (const snapshot_entry& e : n.entries)
+                if (!within(e.last_op) || !within(e.child))
+                    return make_error_code(errc::bad_data);
+        } else if (n.kind == node::kind::list ||
+                   n.kind == node::kind::text) {
+            for (const snapshot_element& e : n.elements)
+                if (!within(e.id) || !within(e.after) ||
+                    !within(e.removed_by) || !within(e.child))
+                    return make_error_code(errc::bad_data);
+        } else {  // counter
+            for (const auto& [actor, slot] : n.slots) {
+                const auto fit = frontier.find(actor);
+                const std::uint64_t bound =
+                    fit == frontier.end() ? 0 : fit->second;
+                if (slot.first > bound)
+                    return make_error_code(errc::bad_data);
+            }
+        }
+    }
+    return std::error_code{};
+}
+
 }  // namespace
 
 std::vector<std::uint8_t> encode_snapshot(const snapshot_data& snap) {
@@ -562,6 +606,7 @@ std::error_code decode_snapshot(const std::uint8_t* data, std::size_t size,
     }
     if (r.n != 0) return make_error_code(errc::bad_data);  // trailing bytes
     if (!have_root) return make_error_code(errc::bad_data);
+    if (auto ec = check_id_bounds(out.nodes, out.frontier); ec) return ec;
     if (auto ec = check_child_links(out.nodes, node_ids); ec) return ec;
     if (auto ec = check_holder_links(out.nodes, node_ids); ec) return ec;
     return std::error_code{};
