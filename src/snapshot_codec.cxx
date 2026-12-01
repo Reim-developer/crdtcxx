@@ -25,6 +25,21 @@ constexpr std::uint8_t k_snapshot_magic[4] = {'C', 'R', 'D', 'S'};
 constexpr std::uint16_t k_snapshot_version = 2;
 constexpr std::uint16_t k_snapshot_version_v1 = 1;
 
+// A flag byte is 0 or 1; anything else is corrupt.
+bool read_flag(reader& r, bool& out) {
+    std::uint8_t v = 0;
+    if (!r.u8(v) || v > 1) return false;
+    out = v != 0;
+    return true;
+}
+
+// A scalar slot holds a scalar: a container tag is a state no real
+// doc can be in (a container payload always creates a child node
+// instead).
+bool is_scalar_tag(payload_tag tag) {
+    return tag <= payload_tag::string;
+}
+
 // Scalar payload encoding, the same wire form as the op log's
 // payload (tag byte + value). Local to the snapshot codec so the
 // op-log codec's encode_payload keeps its call sites.
@@ -116,90 +131,69 @@ bool read_scalar(reader& r, payload& out) {
     }
 }
 
-}  // namespace
-
-std::vector<std::uint8_t> encode_snapshot(const snapshot_data& snap) {
-    std::vector<std::uint8_t> out;
-    byte_writer w(out);
-    w.bytes(k_snapshot_magic, 4);
-    w.u16(k_snapshot_version);
-    w.u32(static_cast<std::uint32_t>(snap.frontier.size()));
-    for (const auto& [actor, lamport] : snap.frontier) {
-        w.u64(actor);
-        w.u64(lamport);
+// Validates a list/text element's scalar slot once read. A live
+// text element holds exactly one Unicode scalar; a tombstoned
+// one's payload is freed by compaction, so its scalar is unread
+// and unchecked — only live elements are ever rendered.
+std::error_code validate_text_element(node::kind kind,
+                                      const snapshot_element& e) {
+    if (kind == node::kind::text && !e.tombstoned) {
+        if (e.scalar.tag != payload_tag::string)
+            return make_error_code(errc::bad_data);
+        const std::string& ch =
+            std::get<std::string>(e.scalar.scalar);
+        if (!utf8_valid(ch) || utf8_count(ch) != 1)
+            return make_error_code(errc::bad_data);
+        return std::error_code{};
     }
-    w.u32(static_cast<std::uint32_t>(snap.nodes.size()));
-    for (const snapshot_node& n : snap.nodes) {
-        w.id(n.id);
-        w.u8(static_cast<std::uint8_t>(n.kind));
-        w.id(n.holder);
-        w.str(n.holder_key);
-        w.id(n.holder_element);
-        switch (n.kind) {
-            case node::kind::map: {
-                w.u32(static_cast<std::uint32_t>(n.entries.size()));
-                for (const snapshot_entry& e : n.entries) {
-                    w.str(e.key);
-                    w.id(e.last_op);
-                    w.u8(e.removed ? 1 : 0);
-                    if (e.child != k_root_id) {
-                        w.u8(1);
-                        w.id(e.child);
-                    } else {
-                        w.u8(0);
-                        write_scalar(w, e.scalar);
-                    }
-                }
-                break;
-            }
-            case node::kind::list:
-            case node::kind::text: {
-                w.u32(static_cast<std::uint32_t>(n.elements.size()));
-                for (const snapshot_element& e : n.elements) {
-                    w.id(e.id);
-                    w.id(e.after);
-                    w.u8(e.tombstoned ? 1 : 0);
-                    w.id(e.removed_by);
-                    if (e.child != k_root_id) {
-                        w.u8(1);
-                        w.id(e.child);
-                    } else {
-                        w.u8(0);
-                        write_scalar(w, e.scalar);
-                    }
-                }
-                break;
-            }
-            case node::kind::counter: {
-                w.u32(static_cast<std::uint32_t>(n.slots.size()));
-                for (const auto& [actor, slot] : n.slots) {
-                    w.u64(actor);
-                    w.u64(slot.first);
-                    w.i64(slot.second);
-                }
-                break;
-            }
-        }
-    }
-    return out;
+    if (!is_scalar_tag(e.scalar.tag))
+        return make_error_code(errc::bad_data);
+    return std::error_code{};
 }
 
-std::error_code decode_snapshot(const std::uint8_t* data, std::size_t size,
-                                snapshot_data& out) {
-    out.frontier.clear();
-    out.nodes.clear();
-    if (data == nullptr && size != 0)
-        return make_error_code(errc::invalid_argument);
-    reader r{data, size};
-    std::uint8_t magic[4] = {};
-    for (int i = 0; i < 4; ++i)
-        if (!r.u8(magic[i])) return make_error_code(errc::bad_data);
-    if (std::memcmp(magic, k_snapshot_magic, 4) != 0)
-        return make_error_code(errc::bad_data);
-    std::uint16_t version = 0;
-    if (!r.u16(version) || (version != k_snapshot_version &&
-                            version != k_snapshot_version_v1))
-        return make_error_code(errc::bad_data);
+void encode_map_entries(byte_writer& w, const snapshot_node& n) {
+    w.u32(static_cast<std::uint32_t>(n.entries.size()));
+    for (const snapshot_entry& e : n.entries) {
+        w.str(e.key);
+        w.id(e.last_op);
+        w.u8(e.removed ? 1 : 0);
+        if (e.child != k_root_id) {
+            w.u8(1);
+            w.id(e.child);
+        } else {
+            w.u8(0);
+            write_scalar(w, e.scalar);
+        }
+    }
+}
+
+void encode_list_elements(byte_writer& w, const snapshot_node& n) {
+    w.u32(static_cast<std::uint32_t>(n.elements.size()));
+    for (const snapshot_element& e : n.elements) {
+        w.id(e.id);
+        w.id(e.after);
+        w.u8(e.tombstoned ? 1 : 0);
+        w.id(e.removed_by);
+        if (e.child != k_root_id) {
+            w.u8(1);
+            w.id(e.child);
+        } else {
+            w.u8(0);
+            write_scalar(w, e.scalar);
+        }
+    }
+}
+
+void encode_counter_slots(byte_writer& w, const snapshot_node& n) {
+    w.u32(static_cast<std::uint32_t>(n.slots.size()));
+    for (const auto& [actor, slot] : n.slots) {
+        w.u64(actor);
+        w.u64(slot.first);
+        w.i64(slot.second);
+    }
+}
+
+std::error_code decode_frontier(reader& r, snapshot_data& out) {
     std::uint32_t frontier_count = 0;
     if (!r.u32(frontier_count)) return make_error_code(errc::bad_data);
     // One frontier entry is 16 bytes; a larger count cannot be real.
@@ -217,209 +211,177 @@ std::error_code decode_snapshot(const std::uint8_t* data, std::size_t size,
         if (!out.frontier.emplace(actor, lamport).second)
             return make_error_code(errc::bad_data);  // repeated actor
     }
-    std::uint32_t node_count = 0;
-    if (!r.u32(node_count)) return make_error_code(errc::bad_data);
-    // One node is at least 57 bytes (id + kind + holder + key len +
-    // holder element + count).
-    if (static_cast<std::size_t>(node_count) * 57 > r.n)
+    return std::error_code{};
+}
+
+std::error_code decode_node_header(
+    reader& r, snapshot_node& n, bool& have_root,
+    detail::flat_set<op_id, op_id_hash>& node_ids) {
+    if (!r.id(n.id)) return make_error_code(errc::bad_data);
+    std::uint8_t kind = 0;
+    if (!r.u8(kind) || kind > 3) return make_error_code(errc::bad_data);
+    n.kind = static_cast<node::kind>(kind);
+    if (!r.id(n.holder) || !r.str(n.holder_key) ||
+        !r.id(n.holder_element))
         return make_error_code(errc::bad_data);
-    out.nodes.reserve(node_count);
-    detail::flat_set<op_id, op_id_hash> node_ids;
-    node_ids.reserve(node_count);
-    bool have_root = false;
-    for (std::uint32_t i = 0; i < node_count; ++i) {
-        snapshot_node n;
-        if (!r.id(n.id)) return make_error_code(errc::bad_data);
-        std::uint8_t kind = 0;
-        if (!r.u8(kind) || kind > 3) return make_error_code(errc::bad_data);
-        n.kind = static_cast<node::kind>(kind);
-        if (!r.id(n.holder) || !r.str(n.holder_key) ||
-            !r.id(n.holder_element))
+    if (n.id == k_root_id) {
+        if (n.kind != node::kind::map || have_root)
             return make_error_code(errc::bad_data);
-        if (n.id == k_root_id) {
-            if (n.kind != node::kind::map || have_root)
-                return make_error_code(errc::bad_data);
-            have_root = true;
-        } else if (n.id.lamport == 0 || n.id.actor == 0) {
-            return make_error_code(errc::bad_data);
-        }
-        if (!node_ids.insert(n.id))
-            return make_error_code(errc::bad_data);  // repeated node id
-        switch (n.kind) {
-            case node::kind::map: {
-                std::uint32_t count = 0;
-                if (!r.u32(count)) return make_error_code(errc::bad_data);
-                // One entry is at least 23 bytes.
-                if (static_cast<std::size_t>(count) * 23 > r.n)
-                    return make_error_code(errc::bad_data);
-                n.entries.reserve(count);
-                detail::flat_set<std::string> keys;
-                keys.reserve(count);
-                for (std::uint32_t j = 0; j < count; ++j) {
-                    snapshot_entry e;
-                    if (!r.str(e.key)) return make_error_code(errc::bad_data);
-                    // Keys are unique in a map.
-                    if (!keys.insert(e.key))
-                        return make_error_code(errc::bad_data);
-                    if (!r.id(e.last_op))
-                        return make_error_code(errc::bad_data);
-                    if (e.last_op.lamport == 0 || e.last_op.actor == 0)
-                        return make_error_code(errc::bad_data);
-                    std::uint8_t removed = 0;
-                    std::uint8_t has_child = 0;
-                    if (!r.u8(removed) || removed > 1)
-                        return make_error_code(errc::bad_data);
-                    if (!r.u8(has_child) || has_child > 1)
-                        return make_error_code(errc::bad_data);
-                    e.removed = removed != 0;
-                    if (has_child != 0) {
-                        if (!r.id(e.child))
-                            return make_error_code(errc::bad_data);
-                        if (e.child == k_root_id)
-                            return make_error_code(errc::bad_data);
-                    } else {
-                        if (!read_scalar(r, e.scalar))
-                            return make_error_code(errc::bad_data);
-                        // A scalar slot holds a scalar: a container
-                        // tag here is a state no real doc can be in
-                        // (a container payload always creates a child
-                        // node instead).
-                        if (e.scalar.tag > payload_tag::string)
-                            return make_error_code(errc::bad_data);
-                    }
-                    n.entries.push_back(std::move(e));
-                }
-                break;
-            }
-            case node::kind::list:
-            case node::kind::text: {
-                std::uint32_t count = 0;
-                if (!r.u32(count)) return make_error_code(errc::bad_data);
-                // One element is at least 35 bytes in version 1,
-                // 51 in version 2 (the tombstone winner is 16 more).
-                const std::size_t min_element =
-                    version == k_snapshot_version ? 51 : 35;
-                if (static_cast<std::size_t>(count) * min_element > r.n)
-                    return make_error_code(errc::bad_data);
-                n.elements.reserve(count);
-                detail::flat_set<op_id, op_id_hash> element_ids;
-                element_ids.reserve(count);
-                for (std::uint32_t j = 0; j < count; ++j) {
-                    snapshot_element e;
-                    if (!r.id(e.id)) return make_error_code(errc::bad_data);
-                    if (!r.id(e.after))
-                        return make_error_code(errc::bad_data);
-                    std::uint8_t tombstoned = 0;
-                    std::uint8_t has_child = 0;
-                    if (!r.u8(tombstoned) || tombstoned > 1)
-                        return make_error_code(errc::bad_data);
-                    // A version 1 snapshot carries no winner: the
-                    // element's own id is the creation baseline.
-                    e.removed_by = e.id;
-                    if (version == k_snapshot_version) {
-                        if (!r.id(e.removed_by))
-                            return make_error_code(errc::bad_data);
-                        if (e.removed_by.lamport == 0 ||
-                            e.removed_by.actor == 0)
-                            return make_error_code(errc::bad_data);
-                    }
-                    if (!r.u8(has_child) || has_child > 1)
-                        return make_error_code(errc::bad_data);
-                    e.tombstoned = tombstoned != 0;
-                    // A text element is one character, never a child
-                    // node: the reader renders it with
-                    // std::get<std::string>, so a child or a
-                    // non-string scalar is a corrupt snapshot, not a
-                    // state a real doc can be in.
-                    if (n.kind == node::kind::text && has_child != 0)
-                        return make_error_code(errc::bad_data);
-                    if (has_child != 0) {
-                        if (!r.id(e.child))
-                            return make_error_code(errc::bad_data);
-                        if (e.child == k_root_id)
-                            return make_error_code(errc::bad_data);
-                    } else {
-                        if (!read_scalar(r, e.scalar))
-                            return make_error_code(errc::bad_data);
-                        // A scalar slot holds a scalar: a container
-                        // tag here is a state no real doc can be in
-                        // (a container payload always creates a child
-                        // node instead). A live text element holds
-                        // exactly one Unicode scalar; a tombstoned
-                        // one's payload is freed by compaction, so its
-                        // scalar is unread and unchecked — only the
-                        // live elements are ever rendered.
-                        if (n.kind == node::kind::text &&
-                            !e.tombstoned) {
-                            if (e.scalar.tag != payload_tag::string)
-                                return make_error_code(errc::bad_data);
-                            const std::string& ch =
-                                std::get<std::string>(e.scalar.scalar);
-                            if (!utf8_valid(ch) || utf8_count(ch) != 1)
-                                return make_error_code(errc::bad_data);
-                        } else if (e.scalar.tag > payload_tag::string) {
-                            return make_error_code(errc::bad_data);
-                        }
-                    }
-                    if (e.id.lamport == 0 || e.id.actor == 0)
-                        return make_error_code(errc::bad_data);
-                    if (!element_ids.insert(e.id))
-                        return make_error_code(errc::bad_data);
-                    n.elements.push_back(std::move(e));
-                }
-                // An element's `after` is the head or another
-                // element of the same list, with a strictly smaller
-                // Lamport (the creator had seen it): the chain is
-                // acyclic by construction, and a forged cycle is
-                // rejected here, not during the rebuild.
-                for (const snapshot_element& e : n.elements) {
-                    if (e.after == k_root_id) continue;
-                    if (e.after == e.id ||
-                        e.after.lamport >= e.id.lamport ||
-                        !element_ids.contains(e.after))
-                        return make_error_code(errc::bad_data);
-                }
-                break;
-            }
-            case node::kind::counter: {
-                std::uint32_t count = 0;
-                if (!r.u32(count)) return make_error_code(errc::bad_data);
-                // One slot is 24 bytes.
-                if (static_cast<std::size_t>(count) * 24 > r.n)
-                    return make_error_code(errc::bad_data);
-                n.slots.reserve(count);
-                detail::flat_set<std::uint64_t, u64_hash> slot_actors;
-                slot_actors.reserve(count);
-                for (std::uint32_t j = 0; j < count; ++j) {
-                    std::uint64_t actor = 0;
-                    std::uint64_t lamport = 0;
-                    std::int64_t total = 0;
-                    if (!r.u64(actor) || !r.u64(lamport) || !r.i64(total))
-                        return make_error_code(errc::bad_data);
-                    if (actor == 0 || lamport == 0)
-                        return make_error_code(errc::bad_data);
-                    // One slot per actor.
-                    if (!slot_actors.insert(actor))
-                        return make_error_code(errc::bad_data);
-                    n.slots.emplace_back(
-                        actor, std::make_pair(lamport, total));
-                }
-                break;
-            }
-        }
-        out.nodes.push_back(std::move(n));
+        have_root = true;
+    } else if (n.id.lamport == 0 || n.id.actor == 0) {
+        return make_error_code(errc::bad_data);
     }
-    if (r.n != 0) return make_error_code(errc::bad_data);  // trailing bytes
-    if (!have_root) return make_error_code(errc::bad_data);
-    // Index the nodes by id for the link checks below.
-    detail::flat_map<op_id, const snapshot_node*, op_id_hash> node_by_id;
-    node_by_id.reserve(out.nodes.size());
-    for (const snapshot_node& n : out.nodes) node_by_id.insert(n.id, &n);
-    // Every child id names a decoded node, and a child is always
-    // created by an op with a strictly higher Lamport than its
-    // holder's creating op (the creator had seen the holder): a
-    // child link that violates either is corrupt.
-    for (const snapshot_node& n : out.nodes) {
+    if (!node_ids.insert(n.id))
+        return make_error_code(errc::bad_data);  // repeated node id
+    return std::error_code{};
+}
+
+std::error_code decode_map_entries(reader& r, snapshot_node& n) {
+    std::uint32_t count = 0;
+    if (!r.u32(count)) return make_error_code(errc::bad_data);
+    // One entry is at least 23 bytes.
+    if (static_cast<std::size_t>(count) * 23 > r.n)
+        return make_error_code(errc::bad_data);
+    n.entries.reserve(count);
+    detail::flat_set<std::string> keys;
+    keys.reserve(count);
+    for (std::uint32_t j = 0; j < count; ++j) {
+        snapshot_entry e;
+        if (!r.str(e.key)) return make_error_code(errc::bad_data);
+        // Keys are unique in a map.
+        if (!keys.insert(e.key))
+            return make_error_code(errc::bad_data);
+        if (!r.id(e.last_op))
+            return make_error_code(errc::bad_data);
+        if (e.last_op.lamport == 0 || e.last_op.actor == 0)
+            return make_error_code(errc::bad_data);
+        bool removed = false;
+        bool has_child = false;
+        if (!read_flag(r, removed))
+            return make_error_code(errc::bad_data);
+        if (!read_flag(r, has_child))
+            return make_error_code(errc::bad_data);
+        e.removed = removed;
+        if (has_child) {
+            if (!r.id(e.child))
+                return make_error_code(errc::bad_data);
+            if (e.child == k_root_id)
+                return make_error_code(errc::bad_data);
+        } else {
+            if (!read_scalar(r, e.scalar))
+                return make_error_code(errc::bad_data);
+            if (!is_scalar_tag(e.scalar.tag))
+                return make_error_code(errc::bad_data);
+        }
+        n.entries.push_back(std::move(e));
+    }
+    return std::error_code{};
+}
+
+std::error_code decode_list_elements(reader& r, snapshot_node& n,
+                                     std::uint16_t version) {
+    std::uint32_t count = 0;
+    if (!r.u32(count)) return make_error_code(errc::bad_data);
+    // One element is at least 35 bytes in version 1,
+    // 51 in version 2 (the tombstone winner is 16 more).
+    const std::size_t min_element =
+        version == k_snapshot_version ? 51 : 35;
+    if (static_cast<std::size_t>(count) * min_element > r.n)
+        return make_error_code(errc::bad_data);
+    n.elements.reserve(count);
+    detail::flat_set<op_id, op_id_hash> element_ids;
+    element_ids.reserve(count);
+    for (std::uint32_t j = 0; j < count; ++j) {
+        snapshot_element e;
+        if (!r.id(e.id)) return make_error_code(errc::bad_data);
+        if (!r.id(e.after))
+            return make_error_code(errc::bad_data);
+        bool tombstoned = false;
+        if (!read_flag(r, tombstoned))
+            return make_error_code(errc::bad_data);
+        // A version 1 snapshot carries no winner: the
+        // element's own id is the creation baseline.
+        e.removed_by = e.id;
+        if (version == k_snapshot_version) {
+            if (!r.id(e.removed_by))
+                return make_error_code(errc::bad_data);
+            if (e.removed_by.lamport == 0 ||
+                e.removed_by.actor == 0)
+                return make_error_code(errc::bad_data);
+        }
+        bool has_child = false;
+        if (!read_flag(r, has_child))
+            return make_error_code(errc::bad_data);
+        e.tombstoned = tombstoned;
+        // A text element is one character, never a child node: the
+        // reader renders it with std::get<std::string>, so a child
+        // is a corrupt snapshot, not a state a real doc can be in.
+        if (n.kind == node::kind::text && has_child)
+            return make_error_code(errc::bad_data);
+        if (has_child) {
+            if (!r.id(e.child))
+                return make_error_code(errc::bad_data);
+            if (e.child == k_root_id)
+                return make_error_code(errc::bad_data);
+        } else {
+            if (!read_scalar(r, e.scalar))
+                return make_error_code(errc::bad_data);
+            if (auto ec = validate_text_element(n.kind, e); ec)
+                return ec;
+        }
+        if (e.id.lamport == 0 || e.id.actor == 0)
+            return make_error_code(errc::bad_data);
+        if (!element_ids.insert(e.id))
+            return make_error_code(errc::bad_data);
+        n.elements.push_back(std::move(e));
+    }
+    // An element's `after` is the head or another element of the
+    // same list, with a strictly smaller Lamport (the creator had
+    // seen it): the chain is acyclic by construction, and a forged
+    // cycle is rejected here, not during the rebuild.
+    for (const snapshot_element& e : n.elements) {
+        if (e.after == k_root_id) continue;
+        if (e.after == e.id ||
+            e.after.lamport >= e.id.lamport ||
+            !element_ids.contains(e.after))
+            return make_error_code(errc::bad_data);
+    }
+    return std::error_code{};
+}
+
+std::error_code decode_counter_slots(reader& r, snapshot_node& n) {
+    std::uint32_t count = 0;
+    if (!r.u32(count)) return make_error_code(errc::bad_data);
+    // One slot is 24 bytes.
+    if (static_cast<std::size_t>(count) * 24 > r.n)
+        return make_error_code(errc::bad_data);
+    n.slots.reserve(count);
+    detail::flat_set<std::uint64_t, u64_hash> slot_actors;
+    slot_actors.reserve(count);
+    for (std::uint32_t j = 0; j < count; ++j) {
+        std::uint64_t actor = 0;
+        std::uint64_t lamport = 0;
+        std::int64_t total = 0;
+        if (!r.u64(actor) || !r.u64(lamport) || !r.i64(total))
+            return make_error_code(errc::bad_data);
+        if (actor == 0 || lamport == 0)
+            return make_error_code(errc::bad_data);
+        // One slot per actor.
+        if (!slot_actors.insert(actor))
+            return make_error_code(errc::bad_data);
+        n.slots.emplace_back(actor, std::make_pair(lamport, total));
+    }
+    return std::error_code{};
+}
+
+// Every child id names a decoded node, and a child is always
+// created by an op with a strictly higher Lamport than its
+// holder's creating op (the creator had seen the holder): a
+// child link that violates either is corrupt.
+std::error_code check_child_links(
+    const std::vector<snapshot_node>& nodes,
+    const detail::flat_set<op_id, op_id_hash>& node_ids) {
+    for (const snapshot_node& n : nodes) {
         const auto check_child = [&](const op_id& child) {
             return child.lamport > n.id.lamport &&
                    node_ids.contains(child);
@@ -435,17 +397,27 @@ std::error_code decode_snapshot(const std::uint8_t* data, std::size_t size,
                     return make_error_code(errc::bad_data);
         }
     }
-    // Every holder link names a decoded node that was created
-    // before the child, holds it by exactly one of a key (map) or
-    // an element (list/text), and — for a list holder — names an
-    // element of that list. The root has no holder. A stale link
-    // (the holder no longer points back) is legal and is not
-    // checked here: the rebuild restores it as stored.
+    return std::error_code{};
+}
+
+// Every holder link names a decoded node that was created before
+// the child, holds it by exactly one of a key (map) or an element
+// (list/text), and — for a list holder — names an element of that
+// list. The root has no holder. A stale link (the holder no longer
+// points back) is legal and is not checked here: the rebuild
+// restores it as stored.
+std::error_code check_holder_links(
+    const std::vector<snapshot_node>& nodes,
+    const detail::flat_set<op_id, op_id_hash>& node_ids) {
+    // Index the nodes by id for the link checks below.
+    detail::flat_map<op_id, const snapshot_node*, op_id_hash> node_by_id;
+    node_by_id.reserve(nodes.size());
+    for (const snapshot_node& n : nodes) node_by_id.insert(n.id, &n);
     detail::flat_map<op_id,
                      detail::flat_set<op_id, op_id_hash>,
                      op_id_hash>
         elements_by_node;
-    for (const snapshot_node& n : out.nodes) {
+    for (const snapshot_node& n : nodes) {
         if (n.kind != node::kind::list && n.kind != node::kind::text)
             continue;
         detail::flat_set<op_id, op_id_hash> ids;
@@ -453,7 +425,7 @@ std::error_code decode_snapshot(const std::uint8_t* data, std::size_t size,
         for (const snapshot_element& e : n.elements) ids.insert(e.id);
         elements_by_node.insert(n.id, std::move(ids));
     }
-    for (const snapshot_node& n : out.nodes) {
+    for (const snapshot_node& n : nodes) {
         if (n.id == k_root_id) {
             if (n.holder != k_root_id || !n.holder_key.empty() ||
                 n.holder_element != k_root_id)
@@ -483,6 +455,94 @@ std::error_code decode_snapshot(const std::uint8_t* data, std::size_t size,
                 return make_error_code(errc::bad_data);
         }
     }
+    return std::error_code{};
+}
+
+}  // namespace
+
+std::vector<std::uint8_t> encode_snapshot(const snapshot_data& snap) {
+    std::vector<std::uint8_t> out;
+    byte_writer w(out);
+    w.bytes(k_snapshot_magic, 4);
+    w.u16(k_snapshot_version);
+    w.u32(static_cast<std::uint32_t>(snap.frontier.size()));
+    for (const auto& [actor, lamport] : snap.frontier) {
+        w.u64(actor);
+        w.u64(lamport);
+    }
+    w.u32(static_cast<std::uint32_t>(snap.nodes.size()));
+    for (const snapshot_node& n : snap.nodes) {
+        w.id(n.id);
+        w.u8(static_cast<std::uint8_t>(n.kind));
+        w.id(n.holder);
+        w.str(n.holder_key);
+        w.id(n.holder_element);
+        switch (n.kind) {
+            case node::kind::map:
+                encode_map_entries(w, n);
+                break;
+            case node::kind::list:
+            case node::kind::text:
+                encode_list_elements(w, n);
+                break;
+            case node::kind::counter:
+                encode_counter_slots(w, n);
+                break;
+        }
+    }
+    return out;
+}
+
+std::error_code decode_snapshot(const std::uint8_t* data, std::size_t size,
+                                snapshot_data& out) {
+    out.frontier.clear();
+    out.nodes.clear();
+    if (data == nullptr && size != 0)
+        return make_error_code(errc::invalid_argument);
+    reader r{data, size};
+    std::uint8_t magic[4] = {};
+    for (int i = 0; i < 4; ++i)
+        if (!r.u8(magic[i])) return make_error_code(errc::bad_data);
+    if (std::memcmp(magic, k_snapshot_magic, 4) != 0)
+        return make_error_code(errc::bad_data);
+    std::uint16_t version = 0;
+    if (!r.u16(version) || (version != k_snapshot_version &&
+                            version != k_snapshot_version_v1))
+        return make_error_code(errc::bad_data);
+    if (auto ec = decode_frontier(r, out); ec) return ec;
+    std::uint32_t node_count = 0;
+    if (!r.u32(node_count)) return make_error_code(errc::bad_data);
+    // One node is at least 57 bytes (id + kind + holder + key len +
+    // holder element + count).
+    if (static_cast<std::size_t>(node_count) * 57 > r.n)
+        return make_error_code(errc::bad_data);
+    out.nodes.reserve(node_count);
+    detail::flat_set<op_id, op_id_hash> node_ids;
+    node_ids.reserve(node_count);
+    bool have_root = false;
+    for (std::uint32_t i = 0; i < node_count; ++i) {
+        snapshot_node n;
+        if (auto ec = decode_node_header(r, n, have_root, node_ids); ec)
+            return ec;
+        switch (n.kind) {
+            case node::kind::map:
+                if (auto ec = decode_map_entries(r, n); ec) return ec;
+                break;
+            case node::kind::list:
+            case node::kind::text:
+                if (auto ec = decode_list_elements(r, n, version); ec)
+                    return ec;
+                break;
+            case node::kind::counter:
+                if (auto ec = decode_counter_slots(r, n); ec) return ec;
+                break;
+        }
+        out.nodes.push_back(std::move(n));
+    }
+    if (r.n != 0) return make_error_code(errc::bad_data);  // trailing bytes
+    if (!have_root) return make_error_code(errc::bad_data);
+    if (auto ec = check_child_links(out.nodes, node_ids); ec) return ec;
+    if (auto ec = check_holder_links(out.nodes, node_ids); ec) return ec;
     return std::error_code{};
 }
 
