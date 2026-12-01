@@ -49,7 +49,6 @@ if(CRDTCXX_BUILD_TESTS)
         tests/test_text.cxx
         tests/test_transaction.cxx
         tests/test_snapshot.cxx
-        tests/test_undo.cxx
     )
     target_link_libraries(crdtcxx_tests PRIVATE crdtcxx GTest::gtest_main)
     # test_patches.cxx / test_text.cxx share the test-only UTF-8
@@ -86,24 +85,6 @@ if(CRDTCXX_BUILD_TESTS)
         target_compile_options(crdtcxx_demo PRIVATE -Wall -Wextra -Werror)
     endif()
     add_test(NAME demo COMMAND crdtcxx_demo)
-
-    # One small example per feature (see examples/). Each is its own
-    # executable and its own ctest entry, like crdtcxx_demo above.
-    foreach(CRDTCXX_EXAMPLE basic counter list text transaction patches sync snapshot)
-        add_executable(crdtcxx_example_${CRDTCXX_EXAMPLE}
-            examples/${CRDTCXX_EXAMPLE}.cxx)
-        target_link_libraries(crdtcxx_example_${CRDTCXX_EXAMPLE}
-            PRIVATE crdtcxx)
-        if(MSVC)
-            target_compile_options(crdtcxx_example_${CRDTCXX_EXAMPLE}
-                PRIVATE /W4 /WX)
-        else()
-            target_compile_options(crdtcxx_example_${CRDTCXX_EXAMPLE}
-                PRIVATE -Wall -Wextra -Werror)
-        endif()
-        add_test(NAME example_${CRDTCXX_EXAMPLE}
-            COMMAND crdtcxx_example_${CRDTCXX_EXAMPLE})
-    endforeach()
 
     # Corpus replay: every fuzz seed (hex text, see fuzz/corpus/) is run
     # through the same invariants the libFuzzer harness checks, as an

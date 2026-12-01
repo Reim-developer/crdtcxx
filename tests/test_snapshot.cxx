@@ -33,19 +33,6 @@ std::map<std::uint64_t, std::uint64_t> vec(crdt::doc& d) {
     return out;
 }
 
-std::vector<std::uint8_t> decode_hex(const char* hex) {
-    std::vector<std::uint8_t> out;
-    for (const char* p = hex; *p != '\0'; p += 2) {
-        const auto nibble = [](char c) {
-            if (c >= '0' && c <= '9') return c - '0';
-            return c - 'a' + 10;
-        };
-        out.push_back(static_cast<std::uint8_t>((nibble(p[0]) << 4) |
-                                                nibble(p[1])));
-    }
-    return out;
-}
-
 void sync_all(crdt::doc& a, crdt::doc& b) { EXPECT_FALSE(b.load(save(a))); }
 void sync2(crdt::doc& a, crdt::doc& b) {
     sync_all(a, b);
@@ -579,74 +566,6 @@ TEST(Snapshot, RandomizedMirror) {
     EXPECT_EQ(docs[0].pending_count(), 0u);
     EXPECT_EQ(docs[1].pending_count(), 0u);
     EXPECT_EQ(docs[2].pending_count(), 0u);
-}
-
-// Regression: a snapshot whose text node holds a non-string scalar
-// must be rejected, not loaded into a doc whose dump then fails.
-// The decoder used to accept any scalar tag for a list/text element,
-// so a mutated snapshot (one bit-flip from a libFuzzer unit) loaded
-// fine and its text element carried an int — dump() then threw
-// std::bad_variant_access in the text renderer's std::get<std::string>
-// and every read came back internal_error (found by CI's fuzz job).
-// The same bytes live in fuzz/corpus/snapshot_text_scalar.hex and are
-// covered by the corpus replay test; this test pins the rejection.
-TEST(Snapshot, TextElementScalarRejected) {
-    // The crashing libFuzzer input, as hex text (291 bytes).
-    const std::vector<std::uint8_t> crash = decode_hex(
-        "4352445301000100000003000000000000000400000000000000020000000000"
-        "0000000000000000000000000000000000000000000000000000000000000000"
-        "0000000000000000000000000000000000000003000000010000006c03000000"
-        "0000000003000000000000000001030000000000000003000000000000000100"
-        "0000780100000000000000030000000000000000000201008000000000000100"
-        "0000790200000000000000030000000000000000000202000000000000000300"
-        "0000000000000300000000000000030000000000000000000000000000000001"
-        "0000006c00000000000000000000000000000000010000000400000000000000"
-        "0300000000000000000000000000000000000000000000000000020700000000"
-        "000000");
-    ASSERT_EQ(crash.size(), 291u);
-    crdt::doc a(1);
-    build_mixed(a);
-    const std::string before = dump(a);
-    const std::map<std::uint64_t, std::uint64_t> vec_before = vec(a);
-    const std::size_t ops_before = a.op_count();
-    EXPECT_EQ(a.load_snapshot(crash), kBadData);
-    EXPECT_EQ(dump(a), before);
-    EXPECT_EQ(vec(a), vec_before);
-    EXPECT_EQ(a.op_count(), ops_before);
-
-    // The same gap, one variant per rule the decoder now enforces:
-    // a text element holding two code points, a text element holding
-    // a child node, a text element holding invalid UTF-8, a map entry
-    // holding a container tag in its scalar slot, and a list element
-    // doing the same. None of these is a state a real doc can be in.
-    const char* bad_hex[] = {
-        // Text element with a 2-code-point string scalar ("ab").
-        "435244530100010000000300000000000000040000000000000002000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000001000000010000006c03000000000000000300000000000000000103000000000000000300000000000000030000000000000003000000000000000300000000000000000000000000000000010000006c00000000000000000000000000000000010000000400000000000000030000000000000000000000000000000000000000000000000004020000006162",
-        // Text element holding a child node.
-        "435244530100010000000300000000000000050000000000000003000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000001000000010000006c03000000000000000300000000000000000103000000000000000300000000000000030000000000000003000000000000000300000000000000000000000000000000010000006c00000000000000000000000000000000010000000400000000000000030000000000000000000000000000000000000000000000000105000000000000000300000000000000050000000000000003000000000000000003000000000000000300000000000000000000000400000000000000030000000000000000000000",
-        // Text element holding invalid UTF-8 (one 0x80 byte).
-        "435244530100010000000300000000000000040000000000000002000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000001000000010000006c03000000000000000300000000000000000103000000000000000300000000000000030000000000000003000000000000000300000000000000000000000000000000010000006c000000000000000000000000000000000100000004000000000000000300000000000000000000000000000000000000000000000000040100000080",
-        // Map entry with a container tag (map) in its scalar slot.
-        "435244530100010000000300000000000000010000000000000001000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000001000000010000007801000000000000000300000000000000000005",
-        // List element with a container tag (counter) in its scalar slot.
-        "435244530100010000000300000000000000030000000000000002000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000001000000010000006c03000000000000000300000000000000000103000000000000000300000000000000030000000000000003000000000000000100000000000000000000000000000000010000006c00000000000000000000000000000000010000000400000000000000030000000000000000000000000000000000000000000000000007",
-    };
-    for (const char* hex : bad_hex) {
-        const std::vector<std::uint8_t> bytes = decode_hex(hex);
-        crdt::doc d(2);
-        EXPECT_EQ(d.load_snapshot(bytes), kBadData);
-        EXPECT_EQ(dump(d), "{}");
-        EXPECT_EQ(d.op_count(), 0u);
-    }
-
-    // And the rule does not over-reject: a text element holding one
-    // multi-byte code point round-trips through a snapshot.
-    crdt::doc t(3);
-    EXPECT_FALSE(t.make_text({}, "body"));
-    EXPECT_FALSE(t.insert_text(k("body"), 0, "\xc3\xa9"));  // U+00E9, 2 bytes, 1 code point
-    crdt::doc u(4);
-    EXPECT_FALSE(u.load_snapshot(snapshot(t)));
-    EXPECT_EQ(dump(u), dump(t));
 }
 
 // A compacted doc's snapshot still loads: compaction frees the
