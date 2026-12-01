@@ -244,6 +244,18 @@ struct node {
     std::string holder_key;  // map-held: the key
     list_element* holder_element = nullptr;  // list-held: the element
 
+    // Holder-chain verification cache (see doc.cxx record_patch):
+    // `chain_epoch` equals the doc's link epoch when the chain
+    // from this node to the root was last verified link by link,
+    // and `chain_list_above` then says whether that chain passes
+    // through a list holder (whose apply-time indices a patch
+    // still has to collect). Any op that breaks or heals an
+    // existing link bumps the doc's epoch, so a stamp from an
+    // older epoch is never trusted. Mutable: the cache is filled
+    // by const visibility queries too.
+    mutable std::uint64_t chain_epoch = 0;
+    mutable bool chain_list_above = false;
+
     struct map_entry {
         op_id last_op{};  // winning op for this key (LWW)
         bool removed = false;

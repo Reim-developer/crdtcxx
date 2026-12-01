@@ -338,6 +338,18 @@ struct doc::impl {
     // compact() shrinks the log, so the count alone is no longer a
     // sound "changed" watermark.
     std::uint64_t generation_ = 0;
+    // Link epoch: bumped whenever an op breaks or heals an
+    // existing holder link (a winning put replacing a child, a
+    // remove/restore toggling a link that holds a node, a restore
+    // re-homing a node) and by compact(). Holder-chain
+    // verification stamps on nodes (see record_patch) are trusted
+    // only while they carry the current epoch, so a bump
+    // invalidates every stamp at once. Pure creations — a put
+    // into a fresh entry, a new list element — break no existing
+    // link and do not bump, which is what makes loading a deep
+    // nesting chain linear instead of quadratic.
+    std::uint64_t link_epoch_ = 1;
+    void invalidate_chains() { ++link_epoch_; }
     // Nodes dropped by compact(): tombstoned subtree roots and
     // their descendants, plus nodes an op created into a pruned
     // parent. The node table has no erase, so a dropped node stays
@@ -562,6 +574,41 @@ struct doc::impl {
     // a split range. One insert op also produces
     // one record per run, and each record's patch carries only its
     // own slice as new_value.
+    // Stamp every node in `visited` (bottom-up, base first) as
+    // chain-verified at the current epoch. `above_list` says
+    // whether the chain above the topmost visited node passes
+    // through a list holder.
+    void stamp_chain(const std::vector<detail::node*>& visited,
+                     bool above_list) const {
+        bool list_above = above_list;
+        for (auto it = visited.rbegin(); it != visited.rend(); ++it) {
+            detail::node* n = *it;
+            if (n->holder_node != nullptr &&
+                n->holder_node->type == detail::node::kind::list)
+                list_above = true;
+            n->chain_list_above = list_above;
+            n->chain_epoch = link_epoch_;
+        }
+    }
+
+    // Collect the apply-time indices of the list holders on the
+    // chain from `cur` (exclusive of cur's own holder step, which
+    // the caller already collected) up to the root. Used when the
+    // walk stops at a stamped node: the chain above it is
+    // verified, but its list indices are apply-time values that
+    // still have to be recorded.
+    void collect_indices_above(detail::node* cur) {
+        while (cur->holder_node != nullptr) {
+            detail::node* holder = cur->holder_node;
+            if (holder->type == detail::node::kind::list) {
+                detail::node::list_element* el = cur->holder_element;
+                patch_indices_.push_back(
+                    visible_index(holder, el->parent, el->id));
+            }
+            cur = holder;
+        }
+    }
+
     void record_patch(detail::node* base, const detail::op& o,
                       std::uint64_t list_index, bool known_visible,
                       std::uint64_t extra = 0) {
@@ -569,9 +616,23 @@ struct doc::impl {
             static_cast<std::uint32_t>(patch_indices_.size());
         bool visible = true;
         detail::node* cur = base;
+        // Nodes verified by this walk, base first; stamped on
+        // success so the next op into this chain stops at the
+        // first stamped node instead of re-walking to the root.
+        // Without the stamps, loading a log that nests N deep
+        // costs O(N^2) holder-chain walks (measured: depth
+        // 16000 loaded in 2.0 s, quadrupling per doubling).
+        std::vector<detail::node*> visited;
         // The root is the only node with no holder; the loop ends
         // there without a root() lookup on the hot path.
         while (visible && cur->holder_node != nullptr) {
+            if (!known_visible && cur->chain_epoch == link_epoch_) {
+                // The chain above cur was verified at the current
+                // epoch and no link has broken or healed since.
+                // Only its list indices remain to collect.
+                if (cur->chain_list_above) collect_indices_above(cur);
+                break;
+            }
             detail::node* holder = cur->holder_node;
             if (holder->type == detail::node::kind::map) {
                 if (!known_visible) {
@@ -595,12 +656,17 @@ struct doc::impl {
             } else {
                 visible = false;  // a counter or text node holds no node
             }
-            if (visible) cur = holder;
+            if (visible) {
+                visited.push_back(cur);
+                cur = holder;
+            }
         }
         if (!visible) {
             patch_indices_.resize(begin);  // drop the partial indices
             return;
         }
+        stamp_chain(visited,
+                    cur->holder_node != nullptr && cur->chain_list_above);
         const std::uint32_t count32 = static_cast<std::uint32_t>(
             patch_indices_.size() - begin);
         patch_push(patch_record{o.id, list_index, extra, begin,
@@ -1404,6 +1470,10 @@ struct doc::impl {
                 // node is an orphaned subtree that stays addressable in
                 // the node table.
                 detail::node* child = nullptr;
+                // A node with this id can already exist when an
+                // earlier op materialized it from a husk; linking
+                // it here then reroutes chains through it.
+                const bool child_existed = find_node(o.id) != nullptr;
                 if (o.data.tag == detail::payload_tag::map) {
                     child = create_node(o.id, detail::node::kind::map);
                 } else if (o.data.tag == detail::payload_tag::list) {
@@ -1418,6 +1488,7 @@ struct doc::impl {
                     // stale if the put loses the LWW race; record_patch
                     // verifies them, so a stale link never yields a
                     // patch for an orphaned subtree.
+                    if (child_existed) invalidate_chains();
                     child->holder_node = parent;
                     child->holder_key = o.key;
                     child->holder_element = nullptr;
@@ -1434,6 +1505,11 @@ struct doc::impl {
                         entry.child == nullptr &&
                         entry.scalar.tag == o.data.tag &&
                         entry.scalar.scalar == o.data.scalar;
+                    // Replacing or healing a link that held a node
+                    // breaks that node's verified chain; a put
+                    // into a fresh or scalar entry breaks nothing.
+                    if (entry.child != nullptr && entry.child != child)
+                        invalidate_chains();
                     entry.last_op = o.id;
                     entry.removed = false;
                     entry.child = child;
@@ -1456,6 +1532,8 @@ struct doc::impl {
                     // default-constructed with last_op {0,0}).
                     const bool was_visible =
                         entry.last_op.lamport != 0 && !entry.removed;
+                    if (was_visible && entry.child != nullptr)
+                        invalidate_chains();
                     entry.last_op = o.id;
                     entry.removed = true;
                     if (was_visible) record_patch(parent, o, 0, known_visible);
@@ -1489,6 +1567,8 @@ struct doc::impl {
                         node_kind_for_tag(o.data.tag, kind) &&
                         (el->scalar.tag == detail::payload_tag::null ||
                          el->scalar.tag == o.data.tag)) {
+                        if (find_node(o.id) != nullptr)
+                            invalidate_chains();
                         el->child = create_node(o.id, kind);
                         el->child->holder_node = parent;
                         el->child->holder_element = el;
@@ -1541,6 +1621,7 @@ struct doc::impl {
                 if (!(el->removed_by < o.id)) return std::error_code{};
                 el->removed_by = o.id;
                 if (!el->tombstoned) {
+                    if (el->child != nullptr) invalidate_chains();
                     const std::size_t index = remove_visible(parent, el);
                     record_patch(parent, o, static_cast<std::uint64_t>(index),
                                  known_visible);
@@ -1557,6 +1638,10 @@ struct doc::impl {
                 if (!(el->removed_by < o.id)) return std::error_code{};
                 el->removed_by = o.id;
                 if (!el->tombstoned) return std::error_code{};
+                // Healing the element's link revalidates the
+                // chain of a pre-existing child; a child
+                // materialized below is new and breaks nothing.
+                if (el->child != nullptr) invalidate_chains();
                 // An element compact() husk-dropped (its scalar
                 // freed) comes back with the value the op carries;
                 // an intact element's scalar is the same value, so
@@ -1571,6 +1656,8 @@ struct doc::impl {
                     if (el->husk && node_kind_for_tag(o.data.tag, kind) &&
                         (el->scalar.tag == detail::payload_tag::null ||
                          el->scalar.tag == o.data.tag)) {
+                        if (find_node(o.target) != nullptr)
+                            invalidate_chains();
                         el->child = create_node(o.target, kind);
                         el->child->holder_node = parent;
                         el->child->holder_element = el;
@@ -1593,6 +1680,7 @@ struct doc::impl {
             case detail::op_kind::map_restore: {
                 detail::node* parent = resolved;
                 detail::node* child = find_node(o.target);
+                const bool child_existed = child != nullptr;
                 if (child == nullptr) {
                     // Pruned: no-op. Otherwise the entry is a husk
                     // (validate accepted it): bring the node back
@@ -1615,6 +1703,10 @@ struct doc::impl {
                 // stale if the restore loses the LWW race;
                 // record_patch verifies it, so a stale link never
                 // yields a patch for an orphaned subtree.
+                // Re-homing a pre-existing node reroutes every
+                // chain through it, so its stamps (and its
+                // descendants') stop being trustworthy.
+                if (child_existed) invalidate_chains();
                 child->holder_node = parent;
                 child->holder_key = o.key;
                 child->holder_element = nullptr;
@@ -2461,6 +2553,7 @@ struct doc::impl {
         drop_leaf_tombstones(pruned_frontier_);
         drop_pruned_patches(pruned);
         ++generation_;
+        invalidate_chains();  // pruned links break verified chains
         // A pending op may now be resolvable: its dependency was a
         // pruned tombstone, or its parent is pruned and it applies
         // as a no-op.
@@ -3059,8 +3152,11 @@ struct doc::impl {
     // it would be invisible too. The walk mirrors record_patch's
     // verification, so the two can never disagree about visibility.
     bool is_visible(detail::node* n) const {
+        if (n->chain_epoch == link_epoch_) return true;
+        std::vector<detail::node*> visited;
         detail::node* cur = n;
         while (cur->holder_node != nullptr) {
+            if (cur->chain_epoch == link_epoch_) break;
             detail::node* holder = cur->holder_node;
             if (holder->type == detail::node::kind::map) {
                 const auto* entry =
@@ -3075,8 +3171,11 @@ struct doc::impl {
             } else {
                 return false;  // a counter or text node holds no node
             }
+            visited.push_back(cur);
             cur = holder;
         }
+        stamp_chain(visited,
+                    cur->holder_node != nullptr && cur->chain_list_above);
         return true;
     }
 
