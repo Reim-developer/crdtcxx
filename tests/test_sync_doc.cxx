@@ -88,9 +88,14 @@ TEST(SyncDoc, TransactionSerializesAgainstOtherThreads) {
     sync_doc d(1);
     ASSERT_FALSE(d.make_map({}, "m"));
     std::atomic<bool> committed{false};
+    std::atomic<bool> tx_open{false};
     std::thread other([&] {
-        // Blocks until the transaction below commits, then
-        // observes both staged entries at once.
+        // Wait until the transaction is open and staged, then
+        // dump: the dump must block on the transaction's lock
+        // and observe both staged entries at once. (Starting
+        // the dump before the transaction opens would race
+        // the lock acquisition itself.)
+        while (!tx_open.load()) std::this_thread::yield();
         std::string out;
         EXPECT_FALSE(d.dump(out));
         EXPECT_EQ(out, "{\"m\":{\"x\":1,\"y\":2}}");
@@ -100,6 +105,7 @@ TEST(SyncDoc, TransactionSerializesAgainstOtherThreads) {
         sync_transaction tx = d.begin_transaction();
         ASSERT_FALSE(tx.put({"m"}, "x", value{std::int64_t{1}}));
         ASSERT_FALSE(tx.put({"m"}, "y", value{std::int64_t{2}}));
+        tx_open.store(true);
         // Give the other thread its chance to block on the lock.
         std::this_thread::sleep_for(std::chrono::milliseconds(50));
         EXPECT_FALSE(committed.load());
