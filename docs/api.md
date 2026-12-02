@@ -30,12 +30,16 @@ arrived in. Applying the same op twice is a no-op.
 
 ## Threading and errors
 
-The library is single-threaded: the caller synchronizes access. It does
-no I/O and no networking; sync is byte buffers in, byte buffers out.
+`crdt::doc` is single-threaded: the caller synchronizes access. To
+share one doc between threads, wrap it in `crdt::sync_doc` (see
+below), which locks a mutex around every call. The library does no
+I/O and no networking; sync is byte buffers in, byte buffers out.
 
 No `crdt::doc` method throws. Fallible methods return `std::error_code`
 (default-constructed means success). `value` and `path` are plain value
-types.
+types. Where a failure means the program is wrong rather than the
+input, `crdt::checked_doc` (see below) turns the codes into thrown
+`std::system_error`s instead.
 
 | `crdt::errc` | Meaning |
 | --- | --- |
@@ -934,6 +938,75 @@ visible tree did not change. And `bob` reports exactly the patches
 `alice` reported — the same visible changes, seen from the remote
 side.
 
+## `crdt::checked_doc` (fail-fast layer)
+
+`crdt::doc` reports every failure as a `std::error_code`. That is the
+right convention where failure is routine input — bytes from a peer
+or disk, where `bad_data` is expected. Where a failure means the
+program itself is wrong (a mutation against a path the program
+built), checking a code after every call is noise. The checked layer
+is the opt-in alternative; the core is unchanged and still never
+throws.
+
+- `crdt::must(ec)` throws `std::system_error(ec)` when `ec` is an
+  error, and does nothing on success.
+- `crdt::checked_call(f, args...)` calls an error-code-returning
+  callable and throws on failure.
+- `crdt::checked_doc` mirrors `doc`: mutations return `void`, reads
+  return their result by value (`get` returns a `value`, `dump` a
+  `std::string`, `save`/`save_incremental`/`snapshot` a byte vector,
+  `state_vector` a map, `take_patches` a patch vector), and every
+  failure throws `std::system_error` carrying the code.
+  `begin_transaction()` returns a `checked_transaction` whose
+  staging methods and `commit()` throw the same way.
+- `undo()`/`redo()` throw `nothing_to_undo`/`nothing_to_redo` on an
+  empty stack; check `can_undo()`/`can_redo()` first when an empty
+  stack is expected.
+- `raw()` hands back the wrapped `doc` (or `transaction`) for the
+  calls that need the code itself — feeding it untrusted bytes, for
+  instance.
+
+```cpp
+crdt::checked_doc notes(1);
+notes.make_list({}, "notes");
+notes.insert({"notes"}, 0, "first");
+std::string text = notes.dump();  // throws only if the doc is broken
+
+// Untrusted bytes: keep the code.
+if (std::error_code ec = notes.raw().load(peer_bytes)) {
+    // handle bad_data locally
+}
+```
+
+The sync and persistence methods of `doc` (`save`,
+`save_incremental`, `load`, `snapshot`, `load_snapshot`, `compact`)
+and `transaction::commit()` are `[[nodiscard]]`: discarding their
+result loses data silently, so the compiler warns.
+
+## `crdt::sync_doc` (thread-safe wrapper)
+
+`crdt::sync_doc` wraps a `doc` with a mutex and locks it for every
+call, so any mix of threads may mutate, read, sync, and snapshot one
+shared doc. Methods mirror `doc`'s, including the `error_code`
+convention and the `[[nodiscard]]` set.
+
+- `begin_transaction()` returns a `sync_transaction` that holds the
+  lock until it commits or is destroyed, so its staged ops apply
+  against a state no other thread is changing. Other threads block
+  meanwhile; keep transactions short.
+- `with_lock(f)` runs `f(doc&)` under the lock for compound
+  operations that must be atomic (read-modify-write). Inside `f`,
+  use the doc it is handed: the mutex is not recursive, and calling
+  the `sync_doc`'s own methods there deadlocks.
+- `sync_doc` is move-only; a move locks the source.
+
+```cpp
+crdt::sync_doc shared(1);
+shared.put_counter({}, "visits");
+// From any number of threads:
+shared.increment({"visits"}, 1);
+```
+
 ## `crdt::value` and `crdt::path`
 
 ```cpp
@@ -987,33 +1060,31 @@ The empty path is the root map.
 ## Binary format
 
 `save` / `save_incremental` produce an op log: magic `CRDT`, version
-`u16 = 1`, op count `u32`, then one record per op (Lamport `u64`,
-actor `u64`, kind `u8`, then kind fields). All integers little-endian.
-The decoder is bounds-checked; any truncation, unknown tag, trailing
-byte, or repeated op id is a clean `bad_data` error, never a crash.
-Op ids are unique by construction, so a repeated id means a corrupt
-log.
+`u16 = 2`, op count `u32`, then one record per op (Lamport `u64`,
+actor `u64`, predecessor Lamport `u64`, kind `u8`, then kind fields).
+All integers little-endian. The predecessor is the Lamport of the
+same actor's previous op (0 for its first): ops chain per actor, and
+an op applies only once its predecessor is accounted for, so a
+receiver can tell a Lamport gap no op will fill from an op it still
+needs. The decoder is bounds-checked; any truncation, unknown tag,
+trailing byte, repeated op id, or predecessor at or above its op's
+Lamport is a clean `bad_data` error, never a crash.
 
-Wire compatibility: the format version stays 1, and a v0.7.0 save
-that contains no transaction is byte-identical to the save v0.6.0
-would have written for the same ops — old readers load it fine.
-A save that contains a transaction is NOT readable by v0.5.0 or
-earlier: the old decoder rejects it with a clean `bad_data` error
-and leaves the doc unchanged — it never silently drops the group or
-corrupts state. If you persist saves across versions, a save written
-by v0.6.0 after any transaction requires a v0.6.0+ reader. A save
-that contains text ops is likewise NOT readable by v0.4.0 or
-earlier, as in v0.5.0. A save that contains a restore op (an undo of
-a list or map remove) is likewise NOT readable by v0.7.1 or
-earlier, as in this version.
+Wire compatibility: version 1 saves (written by v0.9.0 and earlier)
+still load; their ops carry no predecessor. A version 2 save needs
+a v0.10.0+ reader: an older decoder rejects it with a clean
+`bad_data` error and leaves the doc unchanged — it never silently
+drops ops or corrupts state.
 
-A snapshot is a separate format: magic `CRDS`, version `u16 = 2`,
-then the frontier and the materialized graph. Version 1 snapshots
-still load. It requires a v0.7.0+ reader: a v0.6.0 binary's `load()` rejects snapshot bytes
-with a clean `bad_data` (magic mismatch) and leaves the doc
-unchanged. A snapshot never cuts a transaction group.
+A snapshot is a separate format: magic `CRDS`, version `u16 = 5`,
+then the frontier, the pruned node id set, and the materialized
+graph (husk nodes carry their retained interiors and a husk flag).
+Versions 1–4 still load. It requires a v0.10.0+ reader for the
+version 5 bytes; older readers reject them with a clean `bad_data`
+and leave the doc unchanged. A snapshot never cuts a transaction
+group.
 
-## Limits (v0.7.0)
+## Limits
 
 - The log grows until compacted: `save` always writes the whole
   (pruned) log; `save_incremental` is the way to send less, and
