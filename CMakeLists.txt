@@ -15,6 +15,9 @@ target_include_directories(crdtcxx PUBLIC
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
     $<INSTALL_INTERFACE:include>
 )
+# The namespaced name is what consumers link, in the build tree
+# (FetchContent) and after install (find_package) alike.
+add_library(crdtcxx::crdtcxx ALIAS crdtcxx)
 
 if(MSVC)
     target_compile_options(crdtcxx PRIVATE /W4 /WX)
@@ -22,8 +25,18 @@ else()
     target_compile_options(crdtcxx PRIVATE -Wall -Wextra -Werror)
 endif()
 
-option(CRDTCXX_BUILD_TESTS "Build crdtcxx tests" ON)
-option(CRDTCXX_BUILD_BENCHMARKS "Build crdtcxx benchmarks" ON)
+# Tests, examples, and benchmarks build by default only when
+# crdtcxx is the top-level project; a consumer embedding it with
+# FetchContent or add_subdirectory gets just the library.
+if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
+    set(CRDTCXX_TOP_LEVEL ON)
+else()
+    set(CRDTCXX_TOP_LEVEL OFF)
+endif()
+option(CRDTCXX_BUILD_TESTS "Build crdtcxx tests" ${CRDTCXX_TOP_LEVEL})
+option(CRDTCXX_BUILD_EXAMPLES "Build crdtcxx examples" ${CRDTCXX_TOP_LEVEL})
+option(CRDTCXX_BUILD_BENCHMARKS "Build crdtcxx benchmarks" ${CRDTCXX_TOP_LEVEL})
+option(CRDTCXX_INSTALL "Generate crdtcxx install rules" ${CRDTCXX_TOP_LEVEL})
 option(CRDTCXX_FUZZING "Build libFuzzer targets (clang with libFuzzer only)" OFF)
 
 if(CRDTCXX_BUILD_TESTS)
@@ -79,33 +92,6 @@ if(CRDTCXX_BUILD_TESTS)
     endif()
     gtest_discover_tests(crdtcxx_regressions)
 
-    add_executable(crdtcxx_demo examples/demo.cxx)
-    target_link_libraries(crdtcxx_demo PRIVATE crdtcxx)
-    if(MSVC)
-        target_compile_options(crdtcxx_demo PRIVATE /W4 /WX)
-    else()
-        target_compile_options(crdtcxx_demo PRIVATE -Wall -Wextra -Werror)
-    endif()
-    add_test(NAME demo COMMAND crdtcxx_demo)
-
-    # One small example per feature (see examples/). Each is its own
-    # executable and its own ctest entry, like crdtcxx_demo above.
-    foreach(CRDTCXX_EXAMPLE basic counter list text transaction patches sync snapshot undo paths)
-        add_executable(crdtcxx_example_${CRDTCXX_EXAMPLE}
-            examples/${CRDTCXX_EXAMPLE}.cxx)
-        target_link_libraries(crdtcxx_example_${CRDTCXX_EXAMPLE}
-            PRIVATE crdtcxx)
-        if(MSVC)
-            target_compile_options(crdtcxx_example_${CRDTCXX_EXAMPLE}
-                PRIVATE /W4 /WX)
-        else()
-            target_compile_options(crdtcxx_example_${CRDTCXX_EXAMPLE}
-                PRIVATE -Wall -Wextra -Werror)
-        endif()
-        add_test(NAME example_${CRDTCXX_EXAMPLE}
-            COMMAND crdtcxx_example_${CRDTCXX_EXAMPLE})
-    endforeach()
-
     # Corpus replay: every fuzz seed (hex text, see fuzz/corpus/) is run
     # through the same invariants the libFuzzer harness checks, as an
     # ordinary test on every platform. The seed files are listed at
@@ -125,6 +111,40 @@ if(CRDTCXX_BUILD_TESTS)
         "${CMAKE_CURRENT_SOURCE_DIR}/fuzz/corpus/*")
     add_test(NAME corpus_replay
         COMMAND crdtcxx_corpus_replay ${CRDTCXX_CORPUS_FILES})
+endif()
+
+if(CRDTCXX_BUILD_EXAMPLES)
+    add_executable(crdtcxx_demo examples/demo.cxx)
+    target_link_libraries(crdtcxx_demo PRIVATE crdtcxx)
+    if(MSVC)
+        target_compile_options(crdtcxx_demo PRIVATE /W4 /WX)
+    else()
+        target_compile_options(crdtcxx_demo PRIVATE -Wall -Wextra -Werror)
+    endif()
+    if(CRDTCXX_BUILD_TESTS)
+        add_test(NAME demo COMMAND crdtcxx_demo)
+    endif()
+
+    # One small example per feature (see examples/). Each is its own
+    # executable and, when tests are on, its own ctest entry, so an
+    # example that stops compiling or running fails the suite.
+    foreach(CRDTCXX_EXAMPLE basic counter list text transaction patches sync snapshot undo paths)
+        add_executable(crdtcxx_example_${CRDTCXX_EXAMPLE}
+            examples/${CRDTCXX_EXAMPLE}.cxx)
+        target_link_libraries(crdtcxx_example_${CRDTCXX_EXAMPLE}
+            PRIVATE crdtcxx)
+        if(MSVC)
+            target_compile_options(crdtcxx_example_${CRDTCXX_EXAMPLE}
+                PRIVATE /W4 /WX)
+        else()
+            target_compile_options(crdtcxx_example_${CRDTCXX_EXAMPLE}
+                PRIVATE -Wall -Wextra -Werror)
+        endif()
+        if(CRDTCXX_BUILD_TESTS)
+            add_test(NAME example_${CRDTCXX_EXAMPLE}
+                COMMAND crdtcxx_example_${CRDTCXX_EXAMPLE})
+        endif()
+    endforeach()
 endif()
 
 if(CRDTCXX_BUILD_BENCHMARKS)
@@ -180,4 +200,36 @@ if(CRDTCXX_FUZZING)
     target_compile_options(fuzz_decode PRIVATE -Wall -Wextra -Werror
         -fsanitize=fuzzer,address)
     target_link_options(fuzz_decode PRIVATE -fsanitize=fuzzer,address)
+endif()
+
+if(CRDTCXX_INSTALL)
+    include(GNUInstallDirs)
+    include(CMakePackageConfigHelpers)
+
+    install(TARGETS crdtcxx EXPORT crdtcxxTargets
+        ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
+        LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
+        RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+    install(DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/include/
+        DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
+
+    set(CRDTCXX_CONFIG_DIR ${CMAKE_INSTALL_LIBDIR}/cmake/crdtcxx)
+    install(EXPORT crdtcxxTargets
+        FILE crdtcxxTargets.cmake
+        NAMESPACE crdtcxx::
+        DESTINATION ${CRDTCXX_CONFIG_DIR})
+    configure_package_config_file(
+        ${CMAKE_CURRENT_SOURCE_DIR}/cmake/crdtcxxConfig.cmake.in
+        ${CMAKE_CURRENT_BINARY_DIR}/crdtcxxConfig.cmake
+        INSTALL_DESTINATION ${CRDTCXX_CONFIG_DIR})
+    # 0.x releases may break the API between minors, so a version
+    # request matches only within the same minor.
+    write_basic_package_version_file(
+        ${CMAKE_CURRENT_BINARY_DIR}/crdtcxxConfigVersion.cmake
+        VERSION ${PROJECT_VERSION}
+        COMPATIBILITY SameMinorVersion)
+    install(FILES
+        ${CMAKE_CURRENT_BINARY_DIR}/crdtcxxConfig.cmake
+        ${CMAKE_CURRENT_BINARY_DIR}/crdtcxxConfigVersion.cmake
+        DESTINATION ${CRDTCXX_CONFIG_DIR})
 endif()

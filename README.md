@@ -52,15 +52,45 @@ comment saying what it shows:
 
 ## Use in your project
 
+With FetchContent:
+
 ```cmake
 include(FetchContent)
 FetchContent_Declare(crdtcxx
   GIT_REPOSITORY https://github.com/Reim-developer/crdtcxx.git
-  GIT_TAG v0.9.0)
+  GIT_TAG v0.10.0)
 FetchContent_MakeAvailable(crdtcxx)
 
-target_link_libraries(my_app PRIVATE crdtcxx)
+target_link_libraries(my_app PRIVATE crdtcxx::crdtcxx)
 ```
+
+Or copy [`cmake/crdtcxx.cmake`](cmake/crdtcxx.cmake) into your
+project for a one-line setup pinned to a release:
+
+```cmake
+include(cmake/crdtcxx.cmake)
+crdtcxx_default_setup()
+
+target_link_libraries(my_app PRIVATE crdtcxx::crdtcxx)
+```
+
+Or install crdtcxx and use `find_package`:
+
+```sh
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build
+cmake --install build --prefix /path/to/prefix
+```
+
+```cmake
+find_package(crdtcxx 0.10 REQUIRED)
+target_link_libraries(my_app PRIVATE crdtcxx::crdtcxx)
+```
+
+A consumer build compiles only the library: the tests, examples,
+and benchmarks build by default only when crdtcxx is the top-level
+project (`CRDTCXX_BUILD_TESTS`, `CRDTCXX_BUILD_EXAMPLES`, and
+`CRDTCXX_BUILD_BENCHMARKS` override).
 
 Then `#include <crdtcxx/crdtcxx.hxx>`. Requires a C++20 compiler
 (gcc 13+, clang 18+, MSVC 2022+).
