@@ -50,6 +50,7 @@ comment saying what it shows:
 - `examples/snapshot.cxx` — snapshots, compaction, and `needs_snapshot` recovery
 - `examples/undo.cxx` — undo/redo round-trip, group undo, and the two-doc guard and identity cases
 - `examples/todo.cxx` — two devices edit one list offline, then sync both ways
+- `examples/checked.cxx` — the fail-fast checked_doc layer over the error_code core
 
 ## Use in your project
 

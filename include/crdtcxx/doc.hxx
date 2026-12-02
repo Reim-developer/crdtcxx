@@ -159,7 +159,7 @@ public:
     // Apply all staged ops as one atomic group. On any failure nothing
     // applies and the error is returned. Either way the transaction is
     // closed afterwards.
-    std::error_code commit();
+    [[nodiscard]] std::error_code commit();
 
 private:
     struct impl;
@@ -297,16 +297,16 @@ public:
     std::error_code state_vector(
         std::map<std::uint64_t, std::uint64_t>& out) const;
     // Serialize the whole op log.
-    std::error_code save(std::vector<std::uint8_t>& out) const;
+    [[nodiscard]] std::error_code save(std::vector<std::uint8_t>& out) const;
     // Serialize the ops the peer (at `since`) does not have yet.
-    std::error_code save_incremental(
+    [[nodiscard]] std::error_code save_incremental(
         const std::map<std::uint64_t, std::uint64_t>& since,
         std::vector<std::uint8_t>& out) const;
     // Apply serialized ops. Unknown or duplicate ops are ignored;
     // ops whose dependencies are missing are buffered and retried on
     // the next load(). Malformed bytes are a clean bad_data error.
-    std::error_code load(const std::uint8_t* data, std::size_t size);
-    std::error_code load(const std::vector<std::uint8_t>& bytes);
+    [[nodiscard]] std::error_code load(const std::uint8_t* data, std::size_t size);
+    [[nodiscard]] std::error_code load(const std::vector<std::uint8_t>& bytes);
 
     // -- snapshots and compaction --
     // A snapshot is the doc's current applied state in one buffer:
@@ -321,7 +321,7 @@ public:
     // bad_data. A snapshot never cuts a transaction group: groups
     // in the log are complete, and the snapshot materializes their
     // effects.
-    std::error_code snapshot(std::vector<std::uint8_t>& out) const;
+    [[nodiscard]] std::error_code snapshot(std::vector<std::uint8_t>& out) const;
     // Replace this doc's state with the snapshot's, atomically.
     // Ops this doc holds that the snapshot does not cover — log
     // ops above its frontier, and pending ops — are replayed on
@@ -335,8 +335,8 @@ public:
     // would lose them. On malformed bytes returns bad_data
     // and changes nothing. Fails with transaction_open while
     // a transaction is open on this doc.
-    std::error_code load_snapshot(const std::uint8_t* data, std::size_t size);
-    std::error_code load_snapshot(const std::vector<std::uint8_t>& bytes);
+    [[nodiscard]] std::error_code load_snapshot(const std::uint8_t* data, std::size_t size);
+    [[nodiscard]] std::error_code load_snapshot(const std::vector<std::uint8_t>& bytes);
     // Prune the op log and tombstoned nodes against a frontier the
     // app asserts is stable: every peer has applied everything at
     // or below it. An op is pruned when its (Lamport, actor) is at
@@ -353,7 +353,7 @@ public:
     // After compaction, save() writes the pruned log only, and
     // save_incremental() for a peer behind the pruned frontier
     // returns needs_snapshot: send that peer a snapshot instead.
-    std::error_code compact(
+    [[nodiscard]] std::error_code compact(
         const std::map<std::uint64_t, std::uint64_t>& stable_frontier);
 
     // -- change observation --
