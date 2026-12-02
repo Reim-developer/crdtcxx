@@ -52,6 +52,7 @@ comment saying what it shows:
 - `examples/todo.cxx` — two devices edit one list offline, then sync both ways
 - `examples/checked.cxx` — the fail-fast checked_doc layer over the error_code core
 - `examples/sync_doc.cxx` — one doc shared by several threads through sync_doc
+- `examples/sync_session.cxx` — sessions drive two docs to convergence over an in-memory pipe
 - `examples/paths.cxx` — addressing nodes with string and integer path segments
 - `examples/demo.cxx` — two peers edit one shared note concurrently, then sync
 
