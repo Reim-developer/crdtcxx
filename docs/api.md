@@ -332,14 +332,10 @@ Semantics:
   patches in member order. One drain can contain a whole group —
   and a UI may apply the drain as one refresh.
 
-Wire: each member op is a normal op plus group identity. The format
-version stays 1, and a save containing no transaction is
-byte-identical to the save the previous version would have written —
-old readers load it fine. A save containing a transaction is NOT
-readable by v0.5.0 or earlier: the old decoder rejects it with a
-clean `bad_data` error and leaves the doc unchanged (empty dump,
-empty state vector) — an honest break, not a silent one. See the
-Binary format section below.
+Wire: each member op is a normal op record plus a group marker
+(group Lamport and size) before its kind byte, inside the
+record its hash covers. Members chain onto each other like any
+other ops of the actor. See the Binary format section below.
 
 Example (verified against the real binary — the output below is
 what this program prints):
@@ -528,13 +524,9 @@ Semantics:
 - **Patches.** No new `patch_kind` values: undo/redo effects drain
   through the existing `take_patches()` as individual patches.
 
-Wire: undo and redo ops are ordinary ops in the log. A save that
-contains no undo is byte-identical to the save the previous version
-would have written — old readers load it fine. A save that contains
-an undo of a list or map remove carries a restore op, which needs a
-reader of this version or later: the old decoder rejects it with a
-clean `bad_data` error and leaves the doc unchanged. See the Binary
-format section below.
+Wire: undo and redo ops are ordinary ops in the log, chained
+like any others; an undo of a list or map remove carries a
+restore op. See the Binary format section below.
 
 Example (verified against the real binary — the output below is
 what this program prints):
@@ -605,28 +597,55 @@ carol after undo: {"x":2}
 ### Sync and persistence
 
 ```cpp
-// actor -> highest Lamport applied from that actor.
-std::error_code state_vector(std::map<std::uint64_t, std::uint64_t>& out) const;
+// One actor's sync position: the Lamport of its latest applied
+// op, and that op's integrity hash. A hash of 0 means
+// "unspecified" (a hand-built frontier may name only a Lamport).
+struct chain_head {
+    std::uint64_t lamport = 0;
+    std::uint64_t hash = 0;
+    bool operator==(const chain_head&) const = default;
+};
+using state_vector = std::map<std::uint64_t, chain_head>;
+
+// actor -> its chain head.
+std::error_code state_vector(crdt::state_vector& out) const;
 // Serialize the whole op log.
 std::error_code save(std::vector<std::uint8_t>& out) const;
 // Serialize the ops the peer (at `since`) does not have yet.
 std::error_code save_incremental(
-    const std::map<std::uint64_t, std::uint64_t>& since,
+    const crdt::state_vector& since,
     std::vector<std::uint8_t>& out) const;
 // Apply serialized ops.
 std::error_code load(const std::uint8_t* data, std::size_t size);
 std::error_code load(const std::vector<std::uint8_t>& bytes);
 ```
 
+Ops chain per actor: each op names its actor's previous op (by
+Lamport and by hash) and applies only on top of it, so a chain
+head also certifies that every earlier op from that actor is
+reflected in the doc. The hash pins the head op's identity: two
+docs can agree on a Lamport while holding different ops there (a
+corrupted or forked stream), and the hash tells them apart. Two
+docs with equal state vectors hold the same ops.
+
 Typical sync: A asks B for B's state vector, B replies with
 `save_incremental(A's vector)`, A calls `load` on the bytes. The
-reply contains exactly the ops A has not seen.
+reply contains exactly the ops A has not seen. If A's head for
+some actor is not on B's chain — the streams forked, e.g.
+through corruption — `save_incremental` returns
+`needs_snapshot` instead: a snapshot exchange (below) repairs
+the divergence.
 
 `load` is idempotent (loading the same bytes twice changes nothing)
 and order-independent (ops arriving before their dependencies are
-buffered and retried on every `load`). Malformed bytes
-return `bad_data` and leave the doc unchanged. Ops whose dependencies
-never arrive stay pending; they do not block the ops that can apply.
+buffered and retried on every `load`). Bytes that fail to decode
+return `bad_data` and leave the doc unchanged. A stream that
+decodes but carries a malformed op — one that forks its actor's
+chain, or a different op under an id the doc already holds —
+also returns `bad_data`; the malformed op is dropped and the
+stream's other ops still apply, so the doc may have changed.
+Ops whose dependencies never arrive stay pending; they do not
+block the ops that can apply.
 
 Persistence is the same mechanism: `save` writes the whole log,
 `load` restores it.
@@ -657,8 +676,14 @@ std::error_code load_snapshot(const std::vector<std::uint8_t>& bytes);
 // a group straddling it stays whole. Compacting an
 // already-compacted doc is a no-op success.
 std::error_code compact(
-    const std::map<std::uint64_t, std::uint64_t>& stable_frontier);
+    const crdt::state_vector& stable_frontier);
 ```
+
+`compact` verifies each frontier entry against the actor's
+chain: the Lamport must be a position on the chain, and a
+nonzero hash must match the op at that position; anything else
+returns `invalid_argument` and prunes nothing. A hash of 0
+names only the Lamport and is accepted on the Lamport alone.
 
 `save_incremental(since)` gains one behavior: if `since` is
 behind the pruned frontier (some actor's `since` value is below
@@ -683,8 +708,10 @@ snapshot taken while a transaction is open sees the pre-transaction
 state, like any other read. A snapshot is smaller than the log
 when the log dwarfs the state (many overwrites and removes);
 on a tiny doc it can be larger — see `docs/performance.md`.
-Snapshots require a v0.7.0+ reader; a v0.6.0 binary rejects
-snapshot bytes with a clean `bad_data`.
+Snapshot bytes written by this version require a reader of
+this version or later; an older reader rejects them with a
+clean `bad_data`. Snapshots written by older versions still
+load.
 
 ```cpp
 #include <crdtcxx/crdtcxx.hxx>
@@ -704,8 +731,8 @@ void show(const char* label, crdt::doc& d) {
     std::printf("%s: %s\n", label, out.c_str());
 }
 
-std::map<std::uint64_t, std::uint64_t> vec(crdt::doc& d) {
-    std::map<std::uint64_t, std::uint64_t> out;
+crdt::state_vector vec(crdt::doc& d) {
+    crdt::state_vector out;
     if (d.state_vector(out)) return {};
     return out;
 }
@@ -761,23 +788,23 @@ int main() {
 
 ```
 bob after sync: {"items":[3],"title":"Shopping","views":counter(5)}
-alice log: 5 ops, save 258 bytes
+alice log: 5 ops, save 378 bytes
 alice after compact: 0 ops
 alice pruned save: 10 bytes
 incremental to carol: needs_snapshot
-snapshot: 404 bytes
+snapshot: 447 bytes
 carol after snapshot: {"items":[3],"title":"Shopping","views":counter(5)}
 carol after incremental: {"extra":1,"items":[3],"title":"Shopping","views":counter(5)}
 alice end: {"extra":1,"items":[3],"title":"Shopping","views":counter(5)}
 ```
 
-Note the snapshot (404 bytes) is larger than the save (258 bytes)
+Note the snapshot (447 bytes) is larger than the save (378 bytes)
 here: this doc has five ops and almost no churn, so the
 materialized graph costs more than the log. The snapshot wins
 when the log dwarfs the state — on the churn doc in
 `docs/performance.md` (99,002 ops, 100 keys and 1,000 surviving
-list elements) the snapshot is 864,011 bytes against a
-5,176,096-byte save.
+list elements) the snapshot is 1,204,136 bytes against a
+7,552,144-byte save.
 
 ### Change observation (`take_patches`)
 
@@ -1045,9 +1072,12 @@ while (!sa.converged() || !sb.converged()) {
   queues any replies. Malformed bytes return `bad_data` and
   leave the session usable.
 - `converged()` is true when both state vectors agree and no op
-  is pending. A converged session stays usable: local edits
-  make it false again, and the next `take_outgoing()` queues
-  what the peer needs.
+  is pending. Vector agreement includes the chain-head hashes,
+  so a peer whose stream forked (corruption) does not read as
+  converged: the session falls back to a snapshot exchange,
+  which repairs the fork. A converged session stays usable:
+  local edits make it false again, and the next
+  `take_outgoing()` queues what the peer needs.
 
 Delivery may duplicate or reorder messages; both are tolerated.
 A lost message stalls the exchange until the next `start()`
@@ -1124,27 +1154,46 @@ The empty path is the root map.
 ## Binary format
 
 `save` / `save_incremental` produce an op log: magic `CRDT`, version
-`u16 = 2`, op count `u32`, then one record per op (Lamport `u64`,
-actor `u64`, predecessor Lamport `u64`, kind `u8`, then kind fields).
-All integers little-endian. The predecessor is the Lamport of the
-same actor's previous op (0 for its first): ops chain per actor, and
-an op applies only once its predecessor is accounted for, so a
-receiver can tell a Lamport gap no op will fill from an op it still
-needs. The decoder is bounds-checked; any truncation, unknown tag,
-trailing byte, repeated op id, or predecessor at or above its op's
-Lamport is a clean `bad_data` error, never a crash.
+`u16 = 3`, op count `u32`, then one record per op (Lamport `u64`,
+actor `u64`, predecessor Lamport `u64`, predecessor hash `u64`,
+kind `u8`, then kind fields, then the record's hash `u64`).
+All integers little-endian. The predecessor is the same actor's
+previous op (Lamport 0 and hash 0 for its first): ops chain per
+actor, and an op applies only on top of its actor's exact chain
+head — predecessor Lamport and hash both matching. A predecessor
+above the head means an op is still missing (the op buffers); a
+predecessor below the head, or at the head's Lamport with a
+different hash, means the stream forked, and the op is dropped
+as malformed. The record hash covers every preceding record
+byte, so a flipped byte fails at decode instead of applying as
+a different op. The hashes are corruption detection, not
+authenticity: they catch damaged bytes and accidental forks,
+not a peer that deliberately forges a consistent chain. The
+decoder is bounds-checked; any truncation, unknown tag,
+trailing byte, repeated op id, predecessor at or above its
+op's Lamport, or record hash mismatch is a clean `bad_data`
+error, never a crash.
 
 Wire compatibility: version 1 saves (written by v0.9.0 and earlier)
-still load; their ops carry no predecessor. A version 2 save needs
-a v0.10.0+ reader: an older decoder rejects it with a clean
-`bad_data` error and leaves the doc unchanged — it never silently
-drops ops or corrupts state.
+and version 2 saves (v0.10.0–v0.11.0) still load; their ops carry
+no record hash (version 1 ops carry no predecessor either), and
+the hashes are computed from the decoded fields. A re-saved
+version 1 op keeps its unchained status (an all-ones predecessor
+Lamport in the record): it applies in dependency order, exactly
+as it did from the version 1 bytes, so a legacy doc's own save
+always reloads. A version 3
+save needs a v0.12.0+ reader: an older decoder rejects it with a
+clean `bad_data` error and leaves the doc unchanged — it never
+silently drops ops or corrupts state.
 
-A snapshot is a separate format: magic `CRDS`, version `u16 = 5`,
-then the frontier, the pruned node id set, and the materialized
-graph (husk nodes carry their retained interiors and a husk flag).
-Versions 1–4 still load. It requires a v0.10.0+ reader for the
-version 5 bytes; older readers reject them with a clean `bad_data`
+A snapshot is a separate format: magic `CRDS`, version `u16 = 6`,
+then the frontier (actor, Lamport, and chain-head hash per
+entry), the pruned node id set, and the materialized graph
+(husk nodes carry their retained interiors and a husk flag),
+then a hash of every preceding byte, verified before parsing —
+a corrupted snapshot is a clean `bad_data` and changes nothing.
+Versions 1–5 still load. It requires a v0.12.0+ reader for the
+version 6 bytes; older readers reject them with a clean `bad_data`
 and leave the doc unchanged. A snapshot never cuts a transaction
 group.
 

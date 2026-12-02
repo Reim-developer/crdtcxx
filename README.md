@@ -11,7 +11,11 @@ part of a group observes nothing of it until every member arrives.
 A doc can snapshot its applied state and compact its op log below
 a frontier every peer has passed, so a long-lived log stops
 growing; a peer behind the pruned frontier recovers from the
-snapshot instead of the log.
+snapshot instead of the log. Ops are hash-chained per actor and
+snapshots carry an integrity hash, so corrupted or forked byte
+streams are detected rather than silently merged: equal state
+vectors mean the same ops, and a forked peer is repaired by a
+snapshot exchange.
 
 The library is single-threaded, does no I/O and no networking. Sync is
 byte buffers in, byte buffers out — you bring the transport.
