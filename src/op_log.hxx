@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <map>
 #include <memory>
+#include <new>
 #include <queue>
 #include <utility>
 #include <vector>
@@ -22,35 +23,62 @@ namespace crdt::detail {
 // below-frontier ops a snapshot repair replays). Lookup is a
 // binary search in the actor's chain.
 //
-// Chain storage is chunked (fixed blocks of ops, allocated
-// once and never moved): appending never relocates the ops
-// already recorded, so the log holds no per-op allocation and
-// no growth copies. Pointers into the log stay valid across
-// inserts; they are invalidated only by erase/extract.
+// Chain storage is chunked (fixed blocks of raw op slots,
+// allocated once and never moved): appending move-constructs
+// into the next slot, so the log holds no per-op allocation
+// and no growth copies. Pointers into the log stay valid
+// across inserts; they are invalidated only by erase/extract.
 class op_log {
-    static constexpr std::size_t kBlockOps = 256;
-    static constexpr std::size_t kBlockShift = 8;
+    static constexpr std::size_t kBlockOps = 1024;
+    static constexpr std::size_t kBlockShift = 10;
     static constexpr std::size_t kBlockMask = kBlockOps - 1;
 
-    struct chain {
-        std::vector<std::unique_ptr<op[]>> blocks;
-        std::size_t count = 0;  // ops ever appended (incl. pruned)
-        std::size_t head = 0;   // logical start (pruned prefix)
-
-        op& at(std::size_t i) { return blocks[i >> kBlockShift][i & kBlockMask]; }
-        const op& at(std::size_t i) const {
-            return blocks[i >> kBlockShift][i & kBlockMask];
+    struct block {
+        alignas(op) std::byte slots[sizeof(op) * kBlockOps];
+        op* at(std::size_t i) {
+            return reinterpret_cast<op*>(slots + i * sizeof(op));
         }
-        std::size_t size() const { return count - head; }
+        const op* at(std::size_t i) const {
+            return reinterpret_cast<const op*>(slots + i * sizeof(op));
+        }
+    };
+
+    struct chain {
+        std::vector<std::unique_ptr<block>> blocks;
+        std::size_t count = 0;  // constructed slots: [0, count)
+        // Last lookup position: ingest looks ops up in roughly
+        // ascending order (a batch walks each actor's chain
+        // forward), so the next lookup usually lands on the
+        // hint or its successor.
+        mutable std::size_t hint = 0;
+
+        op& at(std::size_t i) { return *blocks[i >> kBlockShift]->at(i & kBlockMask); }
+        const op& at(std::size_t i) const {
+            return *blocks[i >> kBlockShift]->at(i & kBlockMask);
+        }
+        ~chain() { destroy_from(0); }
+        chain() = default;
+        chain(const chain&) = delete;
+        chain& operator=(const chain&) = delete;
+        chain(chain&&) = delete;
+        chain& operator=(chain&&) = delete;
+
+        void destroy_from(std::size_t from) {
+            for (std::size_t i = from; i < count; ++i) at(i).~op();
+            count = from;
+        }
     };
 
     std::map<std::uint64_t, chain> chains_;
     std::size_t size_ = 0;
-    // The chain the last insert or lookup touched: recording is
-    // dominated by runs from one actor (local mutations, a
-    // peer's batch), so the map walk is usually skippable.
-    std::uint64_t last_actor_ = 0;
-    chain* last_chain_ = nullptr;
+    // The chain the last insert or lookup touched: recording
+    // and lookup are dominated by runs from one actor (local
+    // mutations, a peer's batch), so the map walk is usually
+    // skippable. Mutable: find() is const but still walks
+    // chains in runs. Map nodes never move, so the pointer
+    // stays valid until clear().
+    mutable std::uint64_t last_actor_ = 0;
+    mutable chain* last_chain_ = nullptr;
 
     chain* chain_for(std::uint64_t actor) {
         if (last_chain_ != nullptr && actor == last_actor_)
@@ -63,14 +91,18 @@ class op_log {
     }
 
     const chain* chain_for(std::uint64_t actor) const {
+        if (last_chain_ != nullptr && actor == last_actor_)
+            return last_chain_;
         const auto it = chains_.find(actor);
-        return it == chains_.end() ? nullptr : &it->second;
+        if (it == chains_.end()) return nullptr;
+        last_actor_ = actor;
+        last_chain_ = const_cast<chain*>(&it->second);
+        return last_chain_;
     }
 
-    // Index of the first op with lamport >= the given one, in
-    // [head, count).
+    // Index of the first op with lamport >= the given one.
     static std::size_t lower_index(const chain& c, std::uint64_t lamport) {
-        std::size_t lo = c.head;
+        std::size_t lo = 0;
         std::size_t hi = c.count;
         while (lo < hi) {
             const std::size_t mid = lo + (hi - lo) / 2;
@@ -84,27 +116,26 @@ class op_log {
     }
 
     static const op* search(const chain& c, std::uint64_t lamport) {
+        if (c.hint < c.count && c.at(c.hint).id.lamport == lamport)
+            return &c.at(c.hint);
+        if (c.hint + 1 < c.count &&
+            c.at(c.hint + 1).id.lamport == lamport) {
+            ++c.hint;
+            return &c.at(c.hint);
+        }
         const std::size_t i = lower_index(c, lamport);
+        c.hint = i;
         return i < c.count && c.at(i).id.lamport == lamport ? &c.at(i)
                                                             : nullptr;
     }
 
+    // Open the next slot (allocating a block when needed) and
+    // move-construct into it.
     void append(chain& c, op&& o) {
         if (c.count == c.blocks.size() * kBlockOps)
-            c.blocks.push_back(std::make_unique<op[]>(kBlockOps));
-        c.at(c.count) = std::move(o);
+            c.blocks.emplace_back(new block);
+        new (&c.at(c.count)) op(std::move(o));
         ++c.count;
-    }
-
-    // Physically drop whole pruned blocks once the prefix spans
-    // at least one block and half the chain.
-    void drop_prefix(chain& c) {
-        const std::size_t whole = c.head >> kBlockShift;
-        if (whole == 0 || c.head * 2 < c.count) return;
-        c.blocks.erase(c.blocks.begin(),
-                       c.blocks.begin() + static_cast<std::ptrdiff_t>(whole));
-        c.head -= whole * kBlockOps;
-        c.count -= whole * kBlockOps;
     }
 
 public:
@@ -162,11 +193,11 @@ public:
         cs.reserve(chains_.size());
         for (const auto& [actor, c] : chains_) {
             (void)actor;
-            if (c.head < c.count) cs.push_back({&c, c.head});
+            if (c.count > 0) cs.push_back({&c, 0});
         }
         if (cs.size() == 1) {
             const chain& c = *cs[0].c;
-            for (std::size_t i = c.head; i < c.count; ++i) f(c.at(i));
+            for (std::size_t i = 0; i < c.count; ++i) f(c.at(i));
             return;
         }
         // K-way merge over the chains by current op id.
@@ -191,7 +222,7 @@ public:
     void for_actor(std::uint64_t actor, F&& f) const {
         const chain* c = chain_for(actor);
         if (c == nullptr) return;
-        for (std::size_t i = c->head; i < c->count; ++i) f(c->at(i));
+        for (std::size_t i = 0; i < c->count; ++i) f(c->at(i));
     }
 
     // Drop every op the predicate accepts.
@@ -199,8 +230,8 @@ public:
     void erase_if(F&& pred) {
         for (auto& [actor, c] : chains_) {
             (void)actor;
-            std::size_t write = c.head;
-            for (std::size_t i = c.head; i < c.count; ++i) {
+            std::size_t write = 0;
+            for (std::size_t i = 0; i < c.count; ++i) {
                 if (pred(c.at(i))) {
                     --size_;
                 } else {
@@ -208,8 +239,8 @@ public:
                     ++write;
                 }
             }
-            c.count = write;
-            drop_prefix(c);
+            c.destroy_from(write);
+            c.hint = 0;
         }
     }
 
@@ -220,8 +251,8 @@ public:
     void extract_if(F&& pred, std::vector<op>& out) {
         for (auto& [actor, c] : chains_) {
             (void)actor;
-            std::size_t write = c.head;
-            for (std::size_t i = c.head; i < c.count; ++i) {
+            std::size_t write = 0;
+            for (std::size_t i = 0; i < c.count; ++i) {
                 if (pred(c.at(i))) {
                     out.push_back(std::move(c.at(i)));
                     --size_;
@@ -230,8 +261,8 @@ public:
                     ++write;
                 }
             }
-            c.count = write;
-            drop_prefix(c);
+            c.destroy_from(write);
+            c.hint = 0;
         }
     }
 
