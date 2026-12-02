@@ -296,6 +296,11 @@ std::int64_t node::counter_value() const {
 struct doc::impl {
     std::uint64_t actor_id = 0;
     std::uint64_t clock = 0;
+    // Lamport of this actor's most recent op reflected in this
+    // doc (issued here, or the snapshot frontier for this actor
+    // after a snapshot load). The next locally issued op names
+    // it as its chain predecessor.
+    std::uint64_t own_last_ = 0;
     // Applied ops, by (lamport, actor). Kept as a std::map on purpose:
     // save() iterates it, and the sorted order is what makes two
     // replicas' saved bytes identical (the convergence test checks
@@ -798,6 +803,7 @@ struct doc::impl {
         detail::op o;
         o.kind = kind;
         o.id = {next_lamport(), actor_id};
+        o.prev_lamport = own_last_;
         return o;
     }
 
@@ -814,6 +820,8 @@ struct doc::impl {
         const detail::op_id id = o.id;
         log_.emplace(id, std::move(o));
         if (id.lamport > clock) clock = id.lamport;
+        if (id.actor == actor_id && id.lamport > own_last_)
+            own_last_ = id.lamport;
     }
 
     // Encode the whole op log (see doc::save). The transaction's
@@ -1088,6 +1096,10 @@ struct doc::impl {
                          std::unordered_set<detail::op_id, detail::op_id_hash>,
                          detail::op_id_hash>
             elements;
+        // Lamport of the last member validated into the overlay:
+        // a member's chain predecessor is the previous member,
+        // so the chain check accepts exactly this lamport.
+        std::uint64_t chain_lamport = 0;
     };
 
     // Resolves a node's kind and (when it lives in the real table)
@@ -1194,6 +1206,23 @@ struct doc::impl {
     // always returns a real node.
     std::error_code validate_op(const detail::op& o, const group_overlay* ov,
                                 detail::node** resolved = nullptr) {
+        // The chain check comes first, even for ops into pruned
+        // nodes: recording an op ahead of its actor's
+        // predecessor would break the chain-prefix property the
+        // state vector relies on. The predecessor is satisfied
+        // when it is in the log, at or below the pruned
+        // frontier, or the previous member of this group.
+        if (o.prev_lamport != 0) {
+            const auto fit = pruned_frontier_.find(o.id.actor);
+            const std::uint64_t f =
+                fit == pruned_frontier_.end() ? 0 : fit->second;
+            const bool chained =
+                o.prev_lamport <= f ||
+                log_.find(detail::op_id{o.prev_lamport, o.id.actor}) !=
+                    log_.end() ||
+                (ov != nullptr && ov->chain_lamport == o.prev_lamport);
+            if (!chained) return make_error_code(errc::not_found);
+        }
         // The node this op acts on: the parent for map/list/text
         // ops, the counter itself for counter_inc.
         const detail::op_id& acted =
@@ -1501,6 +1530,7 @@ struct doc::impl {
     // node comes back when the restore applies, so a later member
     // may write into it). Later members validate against it.
     void overlay_add(group_overlay& ov, const detail::op& o) {
+        ov.chain_lamport = o.id.lamport;
         switch (o.kind) {
             case detail::op_kind::map_put: {
                 detail::node::kind kind;
@@ -1604,22 +1634,29 @@ struct doc::impl {
                 } else if (o.data.tag == detail::payload_tag::text) {
                     child = create_node(o.id, detail::node::kind::text);
                 }
-                if (child != nullptr) {
-                    // Where this node would be visible. The links go
-                    // stale if the put loses the LWW race; record_patch
-                    // verifies them, so a stale link never yields a
-                    // patch for an orphaned subtree.
-                    if (child_existed) invalidate_chains();
-                    if (husk_holder_node != nullptr) {
-                        child->holder_node = husk_holder_node;
-                        child->holder_key = husk_holder_key;
-                    } else {
-                        child->holder_node = parent;
-                        child->holder_key = o.key;
-                    }
-                    child->holder_element = nullptr;
-                }
                 detail::node::map_entry& entry = parent->entries[o.key];
+                if (child != nullptr) {
+                    // Link the node at its holder only when this
+                    // op creates it or wins the entry. A
+                    // re-delivered creation op for a node a
+                    // restore re-homed loses the entry (the
+                    // restore's id is newer), and linking it
+                    // back here would rewire the chain its
+                    // patches resolve through; record_patch
+                    // verifies links, but the verified chain
+                    // must be the node's real one.
+                    if (child_existed) invalidate_chains();
+                    if (!child_existed || entry.last_op < o.id) {
+                        if (husk_holder_node != nullptr) {
+                            child->holder_node = husk_holder_node;
+                            child->holder_key = husk_holder_key;
+                        } else {
+                            child->holder_node = parent;
+                            child->holder_key = o.key;
+                        }
+                        child->holder_element = nullptr;
+                    }
+                }
                 if (entry.last_op < o.id) {
                     // Capture the visible "before" state: a winning
                     // put carrying a scalar identical to the one
@@ -1845,18 +1882,21 @@ struct doc::impl {
                         return std::error_code{};
                     child = create_node(o.target, kind);
                 }
-                // Where this node would be visible. The link goes
-                // stale if the restore loses the LWW race;
-                // record_patch verifies it, so a stale link never
-                // yields a patch for an orphaned subtree.
-                // Re-homing a pre-existing node reroutes every
-                // chain through it, so its stamps (and its
-                // descendants') stop being trustworthy.
-                if (child_existed) invalidate_chains();
-                child->holder_node = parent;
-                child->holder_key = o.key;
-                child->holder_element = nullptr;
+                // Link the node at this holder only when the
+                // restore creates it or wins the entry: a
+                // re-delivered restore that loses (a newer op
+                // re-homed the node) must not rewire the chain
+                // its patches resolve through. Re-homing a
+                // pre-existing node reroutes every chain through
+                // it, so its stamps (and its descendants') stop
+                // being trustworthy.
                 detail::node::map_entry& entry = parent->entries[o.key];
+                if (child_existed) invalidate_chains();
+                if (!child_existed || entry.last_op < o.id) {
+                    child->holder_node = parent;
+                    child->holder_key = o.key;
+                    child->holder_element = nullptr;
+                }
                 if (entry.last_op < o.id) {
                     // A restore only changes the visible tree when
                     // the entry does not already hold this child.

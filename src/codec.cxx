@@ -15,8 +15,10 @@
 // (if constexpr on std::endian) and byte loops elsewhere.
 //
 // Layout:
-//   magic "CRDT" (4 bytes), version u16 = 1, op_count u32
-//   per op: lamport u64, actor u64, kind u8, then kind fields:
+//   magic "CRDT" (4 bytes), version u16 = 2, op_count u32
+//   per op: lamport u64, actor u64, prev_lamport u64 (the
+//   actor's previous op; 0 for its first), kind u8, then kind
+//   fields:
 //     map_put:     parent id (u64,u64), key (u32 len + bytes), value
 //     map_remove:  parent id, key
 //     list_insert: parent id, after id, value
@@ -31,17 +33,15 @@
 //   u64 bits, string u32 len + bytes; containers/counter/text carry
 //   no payload).
 //
-// Wire compatibility: the version stays 1. The new kinds are the
-// extension point — a v0.4.0 reader rejects any op whose kind byte
-// it does not know (kind > 4) with a clean bad_data, so a save that
-// contains text ops fails loudly on old readers instead of silently
-// corrupting or dropping. A save with no text ops is byte-identical
-// to what v0.4.0 would have written and loads on old readers. The
-// restore kinds (bytes 8 and 9) are the same extension point one
-// level up: a reader from v0.7.1 or earlier rejects them with
-// bad_data, so a save that contains undo ops fails loudly there;
-// a save with no restore ops is byte-identical to what v0.7.1
-// would have written.
+// Wire compatibility: version 2 adds prev_lamport to every op,
+// so a version 1 reader rejects a version 2 save with bad_data
+// (its version check) instead of misreading it. This reader
+// accepts version 1 saves, decoding their ops with prev_lamport
+// 0. Within a version, new op kinds are the extension point —
+// a reader rejects any op whose kind byte it does not know
+// with a clean bad_data, so a save containing newer kinds
+// fails loudly on old readers instead of silently corrupting
+// or dropping.
 
 #include "codec_util.hxx"
 #include "internal.hxx"
@@ -56,7 +56,11 @@ namespace crdt::detail {
 namespace {
 
 constexpr std::uint8_t k_magic[4] = {'C', 'R', 'D', 'T'};
-constexpr std::uint16_t k_format_version = 1;
+// Version 2 adds each op's prev_lamport (its actor's previous
+// op) after the op id. Version 1 logs decode with prev_lamport
+// 0: their ops carry no chain, so they apply in delivery order
+// as before.
+constexpr std::uint16_t k_format_version = 2;
 
 constexpr std::uint8_t k_op_map_put = 0;
 constexpr std::uint8_t k_op_map_remove = 1;
@@ -235,6 +239,7 @@ inline constexpr void (*k_op_encoders[])(byte_writer&, const op&) = {
 inline void encode_op(byte_writer& w, const op& o) {
     w.u64(o.id.lamport);
     w.u64(o.id.actor);
+    w.u64(o.prev_lamport);
     if (o.group_lamport != 0) {
         // Grouped op: the marker, the group lamport, and the group
         // size go before the real kind byte. 13 bytes per member.
@@ -446,7 +451,7 @@ std::error_code decode_ops(const std::uint8_t* data, std::size_t size,
     if (std::memcmp(magic, k_magic, 4) != 0)
         return make_error_code(errc::bad_data);
     std::uint16_t version = 0;
-    if (!r.u16(version) || version != k_format_version)
+    if (!r.u16(version) || version == 0 || version > k_format_version)
         return make_error_code(errc::bad_data);
     std::uint32_t count = 0;
     if (!r.u32(count)) return make_error_code(errc::bad_data);
@@ -472,6 +477,14 @@ std::error_code decode_ops(const std::uint8_t* data, std::size_t size,
             return make_error_code(errc::bad_data);
         if (!seen.insert(o.id))
             return make_error_code(errc::bad_data);
+        if (version >= 2) {
+            if (!r.u64(o.prev_lamport))
+                return make_error_code(errc::bad_data);
+            // The predecessor is an earlier op of the same
+            // actor: its lamport is strictly below this op's.
+            if (o.prev_lamport >= o.id.lamport)
+                return make_error_code(errc::bad_data);
+        }
         std::uint8_t kind = 0;
         if (!r.u8(kind) || kind > k_op_map_restore)
             return make_error_code(errc::bad_data);

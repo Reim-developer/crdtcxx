@@ -392,7 +392,12 @@ TEST(Text, V040SaveLoadsCleanly) {
     EXPECT_EQ(dump(d),
               "{\"flag\":true,\"items\":[{\"inner\":\"deep\"},\"one\",2],"
               "\"n\":43,\"pi\":3.25,\"views\":counter(13)}");
-    EXPECT_EQ(save(d), bytes);
+    // The fixture is a version 1 save; re-saving writes version
+    // 2, so the round trip is semantic, not byte-identical.
+    crdt::doc d2(2);
+    ASSERT_FALSE(d2.load(save(d)));
+    EXPECT_EQ(d2.op_count(), 17u);
+    EXPECT_EQ(dump(d2), dump(d));
 }
 
 // Regression: deleting a range deep in a long text was O(N^2).

@@ -192,6 +192,16 @@ struct op {
     // leaves; the group Lamport is the 8 bytes the size grows by.
     std::uint32_t group_size = 0;
     std::uint64_t group_lamport = 0;
+    // The lamport of this actor's previous op (0 for the actor's
+    // first op). Ops chain per actor: an op applies only once
+    // its predecessor has, so the applied set per actor is
+    // always a chain prefix and the per-actor maximum lamport
+    // is a sound coverage claim for the state vector. Without
+    // the chain, an op delivered ahead of a same-actor
+    // predecessor (a group held back while a later ungrouped op
+    // applies) would advance the maximum past the missing op,
+    // and incremental sync would never re-send it.
+    std::uint64_t prev_lamport = 0;
     op_id parent{};  // map_put/map_remove/map_restore/list_insert/
                       // list_remove/list_restore
     std::string key;  // map_put/map_remove/map_restore

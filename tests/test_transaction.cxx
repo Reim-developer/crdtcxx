@@ -404,13 +404,14 @@ TEST(Transaction, InterleavedGroupsApply) {
     EXPECT_EQ(peer.pending_count(), 2u);
     // Now members 2..5: pending_ is [7, 6, 2, 3, 4, 5]. Group
     // (2,1) is complete but blocked — member 2 targets (1,1),
-    // which has not arrived — so group (5,1) applies first, and
-    // its erase must not touch group (2,1)'s members. "c" is
-    // absent: the counter itself (op 1) has not arrived yet.
+    // which has not arrived — and group (5,1) chains behind it
+    // (member 5's predecessor is member 4), so neither group
+    // applies yet. "c" is absent: the counter itself (op 1) has
+    // not arrived yet.
     ASSERT_FALSE(d.save_incremental({{1, 1}}, s));
     ASSERT_FALSE(peer.load(s));
-    EXPECT_EQ(dump_of(peer), R"({"x1":1,"x2":2,"x3":3})");
-    EXPECT_EQ(peer.pending_count(), 3u);
+    EXPECT_EQ(dump_of(peer), "{}");
+    EXPECT_EQ(peer.pending_count(), 6u);
     // The missing counter op arrives: the blocked group applies.
     ASSERT_FALSE(peer.load(save_of(d)));
     EXPECT_EQ(dump_of(peer), dump_of(d));
@@ -543,11 +544,12 @@ TEST(Transaction, CompleteGroupWaitsForDependency) {
 // waits, and recovers when the member arrives with the right size.
 // The forged byte is the low byte of the second op's group-size
 // field. Layout of a 2-put tx save (actor 1): header 10 bytes,
-// then op 1 (60 bytes: id 16, marker 1, group lamport 8, size 4,
-// kind 1, parent 16, key len 4, key 1, tag 1, i64 8), so op 2
-// starts at 70; its marker is at 86 and its group size at 95..98.
-// The marker assertions anchor the layout: if the encoding changes,
-// they fail first instead of patching a silent wrong byte.
+// then op 1 (68 bytes: id 16, prev 8, marker 1, group lamport 8,
+// size 4, kind 1, parent 16, key len 4, key 1, tag 1, i64 8), so
+// op 2 starts at 78; its marker is at 102 and its group size at
+// 111..114. The marker assertions anchor the layout: if the
+// encoding changes, they fail first instead of patching a silent
+// wrong byte.
 TEST(Transaction, GroupSizeMismatchDropsMember) {
     crdt::doc d(1);
     {
@@ -557,11 +559,11 @@ TEST(Transaction, GroupSizeMismatchDropsMember) {
         ASSERT_FALSE(tx.commit());
     }
     const std::vector<std::uint8_t> valid = save_of(d);
-    ASSERT_EQ(valid.size(), 130u);  // 10 header + 60 + 60
-    ASSERT_EQ(valid[26], 7u);       // op 1 marker
-    ASSERT_EQ(valid[86], 7u);       // op 2 marker
+    ASSERT_EQ(valid.size(), 146u);  // 10 header + 68 + 68
+    ASSERT_EQ(valid[34], 7u);       // op 1 marker
+    ASSERT_EQ(valid[102], 7u);      // op 2 marker
     std::vector<std::uint8_t> forged = valid;
-    forged[95] = 3;  // op 2 now claims group size 3; op 1 claims 2
+    forged[111] = 3;  // op 2 now claims group size 3; op 1 claims 2
     crdt::doc peer(2);
     ASSERT_FALSE(peer.load(forged));
     // Member 1 is held (group size 2); member 2 was dropped.

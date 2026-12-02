@@ -79,16 +79,18 @@ void keyb(std::vector<std::uint8_t>& b, const std::string& s) {
 // root), then one scalar put "leaf" = 42 in the deepest map.
 std::vector<std::uint8_t> deep_log(std::uint64_t n) {
     std::vector<std::uint8_t> b{'C', 'R', 'D', 'T'};
-    u16(b, 1);
+    u16(b, 2);
     u32(b, static_cast<std::uint32_t>(n + 1));
     for (std::uint64_t i = 1; i <= n; ++i) {
         oid(b, i, 1);                  // op id
+        u64(b, i - 1);                 // prev_lamport
         b.push_back(0);                // map_put
         oid(b, i - 1, i == 1 ? 0 : 1); // parent (root for i == 1)
         keyb(b, "n");
         b.push_back(5);                // tag map
     }
     oid(b, n + 1, 1);
+    u64(b, n);                         // prev_lamport
     b.push_back(0);                    // map_put
     oid(b, n, 1);
     keyb(b, "leaf");
