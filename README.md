@@ -52,32 +52,12 @@ comment saying what it shows:
 - `examples/todo.cxx` — two devices edit one list offline, then sync both ways
 - `examples/checked.cxx` — the fail-fast checked_doc layer over the error_code core
 - `examples/sync_doc.cxx` — one doc shared by several threads through sync_doc
+- `examples/paths.cxx` — addressing nodes with string and integer path segments
+- `examples/demo.cxx` — two peers edit one shared note concurrently, then sync
 
 ## Use in your project
 
-With FetchContent:
-
-```cmake
-include(FetchContent)
-FetchContent_Declare(crdtcxx
-  GIT_REPOSITORY https://github.com/Reim-developer/crdtcxx.git
-  GIT_TAG v0.10.0)
-FetchContent_MakeAvailable(crdtcxx)
-
-target_link_libraries(my_app PRIVATE crdtcxx::crdtcxx)
-```
-
-Or copy [`cmake/crdtcxx.cmake`](cmake/crdtcxx.cmake) into your
-project for a one-line setup pinned to a release:
-
-```cmake
-include(cmake/crdtcxx.cmake)
-crdtcxx_default_setup()
-
-target_link_libraries(my_app PRIVATE crdtcxx::crdtcxx)
-```
-
-Or install crdtcxx and use `find_package`:
+Install crdtcxx and use its package config:
 
 ```sh
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
@@ -87,6 +67,18 @@ cmake --install build --prefix /path/to/prefix
 
 ```cmake
 find_package(crdtcxx 0.10 REQUIRED)
+target_link_libraries(my_app PRIVATE crdtcxx::crdtcxx)
+```
+
+Or fetch the source with FetchContent:
+
+```cmake
+include(FetchContent)
+FetchContent_Declare(crdtcxx
+  GIT_REPOSITORY https://github.com/Reim-developer/crdtcxx.git
+  GIT_TAG v0.10.0)
+FetchContent_MakeAvailable(crdtcxx)
+
 target_link_libraries(my_app PRIVATE crdtcxx::crdtcxx)
 ```
 
