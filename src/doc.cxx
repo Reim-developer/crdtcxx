@@ -2392,8 +2392,9 @@ struct doc::impl {
                     pending_ids_.insert(d.id);
                     pending_.push_back(std::move(d));
                 }
-                satisfied.insert(satisfied.end(), applied.begin(),
-                                 applied.end());
+                satisfied.reserve(satisfied.size() + applied.size());
+                for (const detail::op_id& id : applied)
+                    satisfied.push_back(id);
                 for (const detail::op_id& id : satisfied)
                     pending_ids_.insert(id);
                 groups_.emplace(
@@ -5081,14 +5082,17 @@ std::error_code doc::save_incremental(const crdt::state_vector& since,
                 impl_->log_.for_actor(actor, [&](const detail::op& o) {
                     if (o.id.lamport > peer.lamport) chain.push_back(&o);
                 });
-                send.insert(send.end(), chain.begin(), chain.end());
+                send.reserve(send.size() + chain.size());
+                for (const detail::op* o : chain) send.push_back(o);
                 continue;
             }
             if (!reached) {
                 out.clear();
                 return make_error_code(errc::needs_snapshot);
             }
-            send.insert(send.end(), chain.rbegin(), chain.rend());
+            send.reserve(send.size() + chain.size());
+            for (auto it = chain.rbegin(); it != chain.rend(); ++it)
+                send.push_back(*it);
         }
         std::sort(send.begin(), send.end(),
                   [](const detail::op* a, const detail::op* b) {

@@ -127,9 +127,9 @@ std::error_code sync_session::recompute(doc& d) const {
                 if (const std::error_code sec = d.snapshot(snap))
                     return sec;
                 std::vector<std::uint8_t> msg;
-                msg.reserve(snap.size() + 1);
-                msg.push_back(k_snapshot);
-                msg.insert(msg.end(), snap.begin(), snap.end());
+                msg.resize(snap.size() + 1);
+                msg[0] = k_snapshot;
+                std::memcpy(msg.data() + 1, snap.data(), snap.size());
                 outq_.push_back(std::move(msg));
                 snapshot_sent_for_ = peer_vec_;
             }
@@ -137,9 +137,9 @@ std::error_code sync_session::recompute(doc& d) const {
             return ec;
         } else if (!bytes.empty() && update_sent_for_ != peer_vec_) {
             std::vector<std::uint8_t> msg;
-            msg.reserve(bytes.size() + 1);
-            msg.push_back(k_update);
-            msg.insert(msg.end(), bytes.begin(), bytes.end());
+            msg.resize(bytes.size() + 1);
+            msg[0] = k_update;
+            std::memcpy(msg.data() + 1, bytes.data(), bytes.size());
             outq_.push_back(std::move(msg));
             update_sent_for_ = peer_vec_;
         }

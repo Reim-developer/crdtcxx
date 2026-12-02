@@ -63,8 +63,13 @@ struct byte_writer {
         u64(v.actor);
     }
     void bytes(const void* p, std::size_t n) {
-        const auto* c = static_cast<const std::uint8_t*>(p);
-        out->insert(out->end(), c, c + n);
+        // resize + memcpy rather than vector::insert: same
+        // growth, sizes explicit for the optimizer (GCC 15
+        // misreads the inlined insert growth path as a buffer
+        // overflow and rejects it under -Werror).
+        const std::size_t old = out->size();
+        out->resize(old + n);
+        std::memcpy(out->data() + old, p, n);
     }
     void str(const std::string& s) {
         u32(static_cast<std::uint32_t>(s.size()));
