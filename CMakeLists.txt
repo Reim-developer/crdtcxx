@@ -10,6 +10,7 @@ add_library(crdtcxx
     src/doc.cxx
     src/error.cxx
     src/snapshot_codec.cxx
+    src/sync_session.cxx
 )
 target_include_directories(crdtcxx PUBLIC
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
@@ -66,6 +67,7 @@ if(CRDTCXX_BUILD_TESTS)
         tests/test_path_sugar.cxx
         tests/test_checked.cxx
         tests/test_sync_doc.cxx
+        tests/test_sync_session.cxx
     )
     find_package(Threads REQUIRED)
     target_link_libraries(crdtcxx_tests PRIVATE crdtcxx GTest::gtest_main
