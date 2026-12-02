@@ -1,5 +1,83 @@
 # crdtcxx performance
 
+## v0.13.0
+
+v0.13.0 is a performance round; no wire format or API
+changed. The applied-op log was a `std::map` keyed by op id —
+a tree node allocation per recorded op, pointer-chasing
+lookups, tree walks on save. It is now one ascending chain
+per actor in chunked raw storage (`src/op_log.hxx`):
+recording move-constructs into the next slot, lookup is a
+binary search with a last-position hint, and save merges the
+chains in op-id order. Around it: op hashes fold into FNV-1a
+as the record is written instead of encoding into a scratch
+buffer first; `record()` no longer recomputes hashes the
+decoder just verified; the ingest pre-scan marks ops the doc
+already holds so the main loop skips those lookups; decoding
+writes each op straight into its output slot. Numbers are
+best medians of 3 interleaved full runs per version (each run
+is itself the median of 3 repetitions), g++ 13.3.0 Release,
+this machine. The v0.12.0 column was measured in the same
+session. The noise floor is unchanged: ±10% between runs on
+this VM's shared CPU, so deltas inside ±10% are noise unless
+a focused re-measurement says otherwise.
+
+### Before / after
+
+| Benchmark | v0.12.0 | v0.13.0 | Change |
+|---|---|---|---:|
+| MapPutNew (20k new keys) | 1.47M ops/s | 1.34M ops/s | -9% * |
+| MapPutSame (20k overwrites) | 1.78M ops/s | 1.80M ops/s | +1% |
+| ListAppend (500, 2k list) | 1.08M ops/s | 1.23M ops/s | +14% |
+| ListInsertHead (500) | 1.18M ops/s | 1.43M ops/s | +21% |
+| ListInsertMiddle (500) | 134k ops/s | 140k ops/s | +4% |
+| ListRemoveHead (500) | 1.33M ops/s | 1.66M ops/s | +25% |
+| CounterInc (20k) | 1.96M ops/s | 1.93M ops/s | -2% |
+| CodecDecode (100k ops) | 5.37M ops/s | 5.36M ops/s | 0% |
+| Save (100k ops) | 6.47M ops/s | 6.70M ops/s | +4% |
+| LoadFresh (100k ops) | 1.12M ops/s | 1.82M ops/s | +63% |
+| LoadDuplicate (100k ops) | 2.20M ops/s | 4.69M ops/s | +113% |
+| IncrementalSave (10k new) | 3.62M ops/s | 3.62M ops/s | 0% |
+| IncrementalLoad (10k new) | 1.05M ops/s | 1.83M ops/s | +74% |
+| SessionSyncLarge (100k ops) | 196 ms | 144 ms | -26% |
+| SessionSyncDelta (small delta) | 218 µs | 170 µs | -22% |
+| Dump (2k list) | 90.3 µs | 93.2 µs | -3% |
+| TextInsertRun (100x 100-char) | 38.9 µs/op | 39.2 µs/op | -1% |
+| ListInsertCharPerChar (10k x 1-char) | 1.03 µs/op | 0.88 µs/op | +16% |
+| TextInsertLongPaste (1x 10k-char) | 3.52 ms/op | 3.44 ms/op | +2% |
+| TextDelete (100x 100-char) | 101 µs/op | 96.2 µs/op | +5% |
+| SingleOps100 (100 puts) | 634 ns/op | 472 ns/op | +26% |
+| Transaction100 (100 puts, one tx) | 1.69 µs/op | 1.22 µs/op | +28% |
+| Snapshot (churn doc) | 6.30 ms | 6.36 ms | -1% |
+| Compact (churn doc) | 32.6 ms | 15.5 ms | -53% |
+| SnapshotLoad (churn doc) | 9.56 ms | 9.54 ms | 0% |
+
+\* MapPutNew is the one row that moved the wrong way on the
+full-suite measurement. A focused run (200k distinct-key puts
+into one doc, best of 7, interleaved) gives 213 ms on v0.12.0
+against 158 ms on v0.13.0: the tree log slows as it grows
+(deeper tree, colder nodes) while the chain log's per-put
+cost stays flat, so the 20k-put bench sits on the side of
+the crossover where the tree still wins.
+
+### Where the time went
+
+Loading is the headline: a fresh 100k-op load drops from
+89 ms to 55 ms, and re-loading ops the doc already holds
+halves (45 ms to 21 ms), because the pre-scan's marks let
+the main loop skip the per-op dedup lookups it used to
+repeat, and recording no longer re-hashes verified wire
+ops. Compaction halves (33 ms to 15 ms): pruning filters
+chains in place instead of erasing tree nodes one by one.
+Session sync follows the load path down. Memory improves
+slightly: peak RSS for the 100k-op bench doc goes from
+99,952 KiB to 94,256 KiB after build, and from 181,744 KiB
+to 170,800 KiB after loading into a second doc — the log
+holds no per-op allocation overhead. What did not move:
+CodecDecode (the FNV-1a record verification is inherent to
+the wire format), SnapshotLoad, and Dump, none of which
+touch the log's hot paths.
+
 ## v0.7.0
 
 v0.7.0 adds snapshots and compaction (`docs/api.md`): a snapshot
