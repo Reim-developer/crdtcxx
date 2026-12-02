@@ -670,6 +670,12 @@ struct snapshot_node {
 struct snapshot_data {
     std::map<std::uint64_t, std::uint64_t> frontier;
     std::vector<snapshot_node> nodes;  // includes the root map
+    // Node ids the snapshot's doc dropped for good (compact's
+    // pruned set), sorted. Ops acting on them no-op; without
+    // the set, a loaded doc cannot tell a pruned node from a
+    // scalar element sharing its id and buffers such ops
+    // forever.
+    std::vector<op_id> pruned;
 };
 
 std::vector<std::uint8_t> encode_snapshot(const snapshot_data& snap);

@@ -2496,10 +2496,112 @@ struct doc::impl {
         }
     }
 
-    // The doc's state vector: the pruned frontier merged with the
-    // log's per-actor maxima. The pruned frontier is part of it:
-    // the ops below it are gone from the log, but their effects
-    // are in the materialized state.
+    // Ingest received ops: dedup, skip below-frontier
+    // duplicates whose effect is already in the state (a group
+    // member in that position counts satisfied instead of
+    // applying), buffer grouped ops for atomic application,
+    // apply and record the rest, buffer ops whose dependencies
+    // are missing, then retry everything pending. Used by
+    // doc::load and by load_snapshot's replay of the ops the
+    // snapshot does not cover.
+    void ingest_ops(std::vector<detail::op>& ops) {
+        for (detail::op& o : ops) {
+            if (o.id.lamport > clock) clock = o.id.lamport;
+            if (log_.find(o.id) != log_.end()) continue;
+            if (pending_ids_.find(o.id) != pending_ids_.end()) continue;
+            // An op at or below the pruned frontier whose effect
+            // is already in the state is a duplicate: the
+            // frontier state (a snapshot, or compact's retained
+            // state) carries its effect, and peers behind the
+            // frontier are caught up by snapshot, so the op is
+            // never needed from the log again. Skipping it also
+            // avoids re-applying a creation op, which would
+            // re-link its node's holder. A group member in
+            // this position is counted satisfied: it completes
+            // its group without applying. Above the frontier
+            // every op applies and records, even one whose
+            // effect a snapshot already reflected: the log is
+            // the replication source for peers above the
+            // frontier, and apply is idempotent for such
+            // re-deliveries. An op whose effect is NOT in the
+            // state falls through and applies or buffers
+            // normally, even below the frontier: a husked
+            // node's creation op also carries its holder
+            // entry's LWW update, and skipping it would leave
+            // the entry winner behind the one replicas that
+            // applied it computed.
+            {
+                const auto pit = pruned_frontier_.find(o.id.actor);
+                const std::uint64_t frontier_for_actor =
+                    pit == pruned_frontier_.end() ? 0 : pit->second;
+                if (o.id.lamport <= frontier_for_actor &&
+                    effect_present(o)) {
+                    if (o.group_lamport == 0) continue;
+                    const detail::op_id gid = detail::group_id(o);
+                    auto git = groups_.find(gid);
+                    if (git != groups_.end() &&
+                        git->second.size != o.group_size)
+                        continue;  // malformed: size disagrees
+                    if (git == groups_.end()) {
+                        groups_.emplace(
+                            gid, group_state{o.group_size, 0, {}});
+                        git = groups_.find(gid);
+                    }
+                    git->second.satisfied.push_back(o.id);
+                    pending_ids_.insert(o.id);
+                    continue;
+                }
+            }
+            if (o.group_lamport != 0) {
+                // Grouped op: never apply alone. Buffer it and let
+                // retry_pending() apply the group once every member
+                // is held, so a peer that has only part of a group
+                // observes nothing of it. A member whose group size
+                // disagrees with the size already held for the group
+                // is malformed: drop it (the group it claims can
+                // never complete).
+                const detail::op_id gid = detail::group_id(o);
+                auto git = groups_.find(gid);
+                if (git != groups_.end() &&
+                    git->second.size != o.group_size)
+                    continue;
+                if (git == groups_.end()) {
+                    groups_.emplace(
+                        gid, group_state{o.group_size, 0, {}});
+                    git = groups_.find(gid);
+                }
+                ++git->second.held;
+                const detail::op_id id = o.id;
+                pending_.push_back(std::move(o));
+                pending_ids_.insert(id);
+                continue;
+            }
+            const std::error_code ec = apply_op(o);
+            if (!ec) {
+                record(std::move(o));
+            } else if (ec == make_error_code(errc::invalid_argument)) {
+                // Malformed op: drop it. It can never apply anywhere.
+            } else {
+                // The op is moved, never copied (it holds a
+                // unique_ptr for text_delete targets); capture the
+                // id first — a moved-from op id is still a valid
+                // id, but reading it after the move would be
+                // needlessly obscure.
+                const detail::op_id id = o.id;
+                pending_.push_back(std::move(o));
+                pending_ids_.insert(id);
+            }
+        }
+        retry_pending();
+    }
+
+    // The doc's state vector: the pruned frontier merged with
+    // the log's per-actor maxima. A maximum is a sound coverage
+    // claim because ops chain per actor (each op names its
+    // actor's previous op, and an op applies only once its
+    // predecessor has): the applied set per actor is always a
+    // chain prefix, so every op at or below the maximum is
+    // reflected here.
     void current_vector(
         std::map<std::uint64_t, std::uint64_t>& out) const {
         out = pruned_frontier_;
@@ -2957,6 +3059,10 @@ struct doc::impl {
     detail::snapshot_data build_snapshot_data() const {
         detail::snapshot_data data;
         current_vector(data.frontier);
+        data.pruned.reserve(pruned_nodes_.size());
+        pruned_nodes_.for_each(
+            [&](const detail::op_id& id) { data.pruned.push_back(id); });
+        std::sort(data.pruned.begin(), data.pruned.end());
         std::vector<detail::node*> nodes;
         nodes.reserve(nodes_.size());
         for (auto& [id, n] : nodes_) {
@@ -3217,6 +3323,12 @@ struct doc::impl {
         for (const detail::snapshot_node& sn : data.nodes)
             if (sn.husk) find_node(sn.id)->dropped_husk = true;
         pruned_frontier_ = data.frontier;
+        for (const detail::op_id& id : data.pruned)
+            pruned_nodes_.insert(id);
+        // The chain continues from the snapshot's coverage of
+        // this actor; load_snapshot's replay of the ops above
+        // the frontier then raises own_last_ back to this
+        // actor's real tip, so the chain never forks.
         const auto own_fit = data.frontier.find(actor_id);
         own_last_ = own_fit == data.frontier.end() ? 0 : own_fit->second;
         clock = clock_floor;
@@ -4721,101 +4833,7 @@ std::error_code doc::load(const std::uint8_t* data, std::size_t size) {
         std::vector<detail::op> ops;
         if (const std::error_code ec = detail::decode_ops(data, size, ops); ec)
             return ec;
-        for (detail::op& o : ops) {
-            if (o.id.lamport > impl_->clock) impl_->clock = o.id.lamport;
-            if (impl_->log_.find(o.id) != impl_->log_.end()) continue;
-            if (impl_->pending_ids_.find(o.id) != impl_->pending_ids_.end()) continue;
-            // An op at or below the pruned frontier is already
-            // reflected in the materialized state: ignore it as a
-            // duplicate, and do not buffer it in pending. Two
-            // exceptions, both cases where the effect is provably
-            // NOT in the state: a group member whose effect is
-            // not already here (the group must complete, not
-            // stall forever on a member that will never arrive
-            // twice), and an op a pending op depends on whose
-            // effect is not already here (it was never applied,
-            // so the pending op needs it). An op whose effect is
-            // already in the state (a node materialized by a
-            // loaded snapshot, say) is a plain duplicate:
-            // applying it again would only record a no-op and
-            // inflate the log. A group member whose effect is
-            // already in the state is counted satisfied instead
-            // of buffered: applying it again is not a no-op for
-            // a creation op (it re-links its node's holder
-            // before the LWW check, rewiring a link a later
-            // restore moved), and recording it would fork the
-            // log from replicas that saw it pre-frontier. An op
-            // whose effect is NOT in the state applies even
-            // when nothing pending references it yet: a husked
-            // node's creation op also carries its holder
-            // entry's LWW update, and skipping it would leave
-            // the entry winner behind the one replicas that
-            // applied it computed — a fork no later sync can
-            // repair, because the state vector already covers
-            // the op and it is never re-sent.
-            {
-                const auto pit = impl_->pruned_frontier_.find(o.id.actor);
-                const std::uint64_t frontier_for_actor =
-                    pit == impl_->pruned_frontier_.end() ? 0 : pit->second;
-                if (o.id.lamport <= frontier_for_actor &&
-                    impl_->effect_present(o)) {
-                    if (o.group_lamport == 0) continue;
-                    const detail::op_id gid = detail::group_id(o);
-                    auto git = impl_->groups_.find(gid);
-                    if (git != impl_->groups_.end() &&
-                        git->second.size != o.group_size)
-                        continue;  // malformed: size disagrees
-                    if (git == impl_->groups_.end()) {
-                        impl_->groups_.emplace(
-                            gid, impl::group_state{o.group_size, 0, {}});
-                        git = impl_->groups_.find(gid);
-                    }
-                    git->second.satisfied.push_back(o.id);
-                    impl_->pending_ids_.insert(o.id);
-                    continue;
-                }
-            }
-            if (o.group_lamport != 0) {
-                // Grouped op: never apply alone. Buffer it and let
-                // retry_pending() apply the group once every member
-                // is held, so a peer that has only part of a group
-                // observes nothing of it. A member whose group size
-                // disagrees with the size already held for the group
-                // is malformed: drop it (the group it claims can
-                // never complete).
-                const detail::op_id gid = detail::group_id(o);
-                auto git = impl_->groups_.find(gid);
-                if (git != impl_->groups_.end() &&
-                    git->second.size != o.group_size)
-                    continue;
-                if (git == impl_->groups_.end()) {
-                    impl_->groups_.emplace(
-                        gid, impl::group_state{o.group_size, 0, {}});
-                    git = impl_->groups_.find(gid);
-                }
-                ++git->second.held;
-                const detail::op_id id = o.id;
-                impl_->pending_.push_back(std::move(o));
-                impl_->pending_ids_.insert(id);
-                continue;
-            }
-            const std::error_code ec = impl_->apply_op(o);
-            if (!ec) {
-                impl_->record(std::move(o));
-            } else if (ec == make_error_code(errc::invalid_argument)) {
-                // Malformed op: drop it. It can never apply anywhere.
-            } else {
-                // The op is moved, never copied (it holds a
-                // unique_ptr for text_delete targets); capture the
-                // id first — a moved-from op id is still a valid
-                // id, but reading it after the move would be
-                // needlessly obscure.
-                const detail::op_id id = o.id;
-                impl_->pending_.push_back(std::move(o));
-                impl_->pending_ids_.insert(id);
-            }
-        }
-        impl_->retry_pending();
+        impl_->ingest_ops(ops);
         return std::error_code{};
     });
 }
@@ -4844,6 +4862,22 @@ std::error_code doc::load_snapshot(const std::uint8_t* data,
                 detail::decode_snapshot(data, size, snap);
             ec)
             return ec;
+        // A snapshot behind this doc's absorbed frontier would
+        // lose ops: absorbed ops (at or below the pruned
+        // frontier, from compact or an earlier snapshot) live
+        // only in the materialized state, not in the log the
+        // replay below draws from, and a snapshot whose
+        // frontier does not cover them does not reflect them
+        // either. Reject it rather than fork the chains the
+        // state vector claims. A fresh doc has no absorbed
+        // frontier and accepts any snapshot.
+        for (const auto& [actor, lamport] : impl_->pruned_frontier_) {
+            const auto fit = snap.frontier.find(actor);
+            const std::uint64_t covered =
+                fit == snap.frontier.end() ? 0 : fit->second;
+            if (covered < lamport)
+                return make_error_code(errc::invalid_argument);
+        }
         // Rebuild into a fresh doc and swap it in: a failure
         // anywhere in the rebuild leaves this doc untouched.
         // Swapping the impl would dangle a live transaction's
@@ -4852,6 +4886,35 @@ std::error_code doc::load_snapshot(const std::uint8_t* data,
         auto fresh = std::make_unique<doc>(impl_->actor_id);
         fresh->impl_->reset_from_snapshot(snap, impl_->clock);
         fresh->impl_->generation_ = impl_->generation_ + 1;
+        // Replay the ops the snapshot does not cover: log ops
+        // above its frontier and everything still pending. The
+        // snapshot's state reflects only its frontier's chain
+        // prefixes, so dropping newer local ops would fork
+        // their actors' chains — the next op issued here would
+        // chain from the frontier while peers hold the dropped
+        // ops, and this doc's state vector would claim coverage
+        // its state does not have. Ops at or below the frontier
+        // are already reflected in the snapshot state and are
+        // dropped with the old log. Replayed in op-id order, a
+        // retained op's dependencies are in the snapshot state
+        // or earlier in the replay, so the replay applies
+        // cleanly; anything still missing a dependency buffers
+        // as pending, as load() would buffer it.
+        std::vector<detail::op> retained;
+        retained.reserve(impl_->log_.size() + impl_->pending_.size());
+        for (auto& [id, o] : impl_->log_) {
+            const auto fit = snap.frontier.find(id.actor);
+            const std::uint64_t covered =
+                fit == snap.frontier.end() ? 0 : fit->second;
+            if (id.lamport > covered) retained.push_back(std::move(o));
+        }
+        for (detail::op& o : impl_->pending_)
+            retained.push_back(std::move(o));
+        std::sort(retained.begin(), retained.end(),
+                  [](const detail::op& a, const detail::op& b) {
+                      return a.id < b.id;
+                  });
+        fresh->impl_->ingest_ops(retained);
         impl_ = std::move(fresh->impl_);
         return std::error_code{};
     });

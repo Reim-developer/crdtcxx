@@ -31,8 +31,13 @@ namespace {
 // flag, so a restore after the load brings back the same state
 // as on the doc that took the snapshot. Older snapshots carry
 // no interiors; their husks materialize empty, as before.
+// Version 5 carries the pruned node id set: nodes dropped for
+// good, whose ops must no-op after the load exactly as they
+// did on the doc that dropped them. Older snapshots leave the
+// set to be inferred from the frontier, which cannot tell a
+// pruned node from a scalar element sharing its id.
 constexpr std::uint8_t k_snapshot_magic[4] = {'C', 'R', 'D', 'S'};
-constexpr std::uint16_t k_snapshot_version = 4;
+constexpr std::uint16_t k_snapshot_version = 5;
 constexpr std::uint16_t k_snapshot_version_v2 = 2;
 constexpr std::uint16_t k_snapshot_version_v3 = 3;
 constexpr std::uint16_t k_snapshot_version_v4 = 4;
@@ -645,6 +650,8 @@ std::vector<std::uint8_t> encode_snapshot(const snapshot_data& snap) {
         w.u64(actor);
         w.u64(lamport);
     }
+    w.u32(static_cast<std::uint32_t>(snap.pruned.size()));
+    for (const op_id& id : snap.pruned) w.id(id);
     w.u32(static_cast<std::uint32_t>(snap.nodes.size()));
     for (const snapshot_node& n : snap.nodes) {
         w.id(n.id);
@@ -673,6 +680,7 @@ std::error_code decode_snapshot(const std::uint8_t* data, std::size_t size,
                                 snapshot_data& out) {
     out.frontier.clear();
     out.nodes.clear();
+    out.pruned.clear();
     if (data == nullptr && size != 0)
         return make_error_code(errc::invalid_argument);
     reader r{data, size};
@@ -686,6 +694,22 @@ std::error_code decode_snapshot(const std::uint8_t* data, std::size_t size,
         version > k_snapshot_version)
         return make_error_code(errc::bad_data);
     if (auto ec = decode_frontier(r, out); ec) return ec;
+    if (version >= k_snapshot_version) {
+        std::uint32_t pruned_count = 0;
+        if (!r.u32(pruned_count))
+            return make_error_code(errc::bad_data);
+        // One pruned id is 16 bytes.
+        if (static_cast<std::size_t>(pruned_count) * 16 > r.n)
+            return make_error_code(errc::bad_data);
+        out.pruned.reserve(pruned_count);
+        for (std::uint32_t i = 0; i < pruned_count; ++i) {
+            op_id id;
+            if (!r.id(id)) return make_error_code(errc::bad_data);
+            if (id.lamport == 0 || id.actor == 0)
+                return make_error_code(errc::bad_data);
+            out.pruned.push_back(id);
+        }
+    }
     std::uint32_t node_count = 0;
     if (!r.u32(node_count)) return make_error_code(errc::bad_data);
     // One node is at least 57 bytes (id + kind + holder + key len +
@@ -718,6 +742,22 @@ std::error_code decode_snapshot(const std::uint8_t* data, std::size_t size,
     }
     if (r.n != 0) return make_error_code(errc::bad_data);  // trailing bytes
     if (!have_root) return make_error_code(errc::bad_data);
+    // Pruned ids name dropped nodes: each sits at or below the
+    // frontier (it was dropped against it), none is carried as
+    // a node, and none repeats.
+    {
+        detail::flat_set<op_id, op_id_hash> seen;
+        seen.reserve(out.pruned.size());
+        for (const op_id& id : out.pruned) {
+            const auto fit = out.frontier.find(id.actor);
+            const std::uint64_t bound =
+                fit == out.frontier.end() ? 0 : fit->second;
+            if (id.lamport > bound || node_ids.contains(id) ||
+                seen.contains(id))
+                return make_error_code(errc::bad_data);
+            seen.insert(id);
+        }
+    }
     if (auto ec = check_id_bounds(out.nodes, out.frontier); ec) return ec;
     if (auto ec = check_child_links(out.nodes, node_ids); ec) return ec;
     if (auto ec = check_holder_links(out.nodes, node_ids); ec) return ec;

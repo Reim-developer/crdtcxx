@@ -283,6 +283,15 @@ public:
     }
     void reserve(std::size_t n) { map_.reserve(n); }
     void clear() noexcept { map_.clear(); }
+    // Visit every key (hash order; callers needing a stable
+    // order sort afterwards).
+    template <typename F>
+    void for_each(F&& f) const {
+        for (const auto& [key, v] : map_) {
+            (void)v;
+            f(key);
+        }
+    }
 
 private:
     flat_map<Key, std::uint8_t, Hash> map_;

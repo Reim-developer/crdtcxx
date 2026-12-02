@@ -290,7 +290,10 @@ public:
     bool can_redo() const noexcept;
 
     // -- sync & persistence (implemented in the next step) --
-    // actor -> highest lamport applied from that actor.
+    // actor -> highest lamport applied from that actor. Ops
+    // chain per actor (an op applies only after its actor's
+    // previous op), so the highest lamport also means every
+    // earlier op from that actor is reflected here.
     std::error_code state_vector(
         std::map<std::uint64_t, std::uint64_t>& out) const;
     // Serialize the whole op log.
@@ -310,21 +313,28 @@ public:
     // the materialized node graph plus the state-vector frontier at
     // snapshot time. It carries applied state ONLY — ops received
     // but not yet applicable (pending) are not in it. A peer that
-    // loads it holds exactly the snapshotted visible state, with an
-    // empty op log: the snapshot is the new base, and later
-    // incremental sync continues from its frontier. Snapshots are a
+    // loads it takes the snapshot as its new base and replays
+    // its own ops above the frontier on top (see load_snapshot);
+    // later incremental sync continues from the frontier. Snapshots are a
     // different format from op logs and need a reader of this
     // version or later; an older reader rejects snapshot bytes with
     // bad_data. A snapshot never cuts a transaction group: groups
     // in the log are complete, and the snapshot materializes their
     // effects.
     std::error_code snapshot(std::vector<std::uint8_t>& out) const;
-    // Replace this doc's state with the snapshot's, atomically: on
-    // success the doc holds exactly the snapshotted visible state
-    // and frontier, its op log is empty, and pending is cleared
-    // (pending ops belonged to the old state). On malformed bytes
-    // returns bad_data and changes nothing. Fails with
-    // transaction_open while a transaction is open on this doc.
+    // Replace this doc's state with the snapshot's, atomically.
+    // Ops this doc holds that the snapshot does not cover — log
+    // ops above its frontier, and pending ops — are replayed on
+    // top of the snapshot state, so local work newer than the
+    // snapshot survives the load; ops at or below the frontier
+    // are already reflected in the snapshot and drop with the
+    // old log. A snapshot whose frontier is behind this doc's
+    // absorbed frontier (from compact or an earlier snapshot)
+    // is rejected with invalid_argument: absorbed ops live
+    // only in the materialized state, and such a snapshot
+    // would lose them. On malformed bytes returns bad_data
+    // and changes nothing. Fails with transaction_open while
+    // a transaction is open on this doc.
     std::error_code load_snapshot(const std::uint8_t* data, std::size_t size);
     std::error_code load_snapshot(const std::vector<std::uint8_t>& bytes);
     // Prune the op log and tombstoned nodes against a frontier the
