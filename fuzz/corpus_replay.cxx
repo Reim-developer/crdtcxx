@@ -1,6 +1,10 @@
 // Corpus replay: run every seed file through the library.
 //
-// Usage: crdtcxx_corpus_replay <file> ...
+// Usage: crdtcxx_corpus_replay <mode> <file> ...
+//   mode is decode, snapshot, or session, selecting the
+//   invariants in check_input.hxx, check_snapshot.hxx, or
+//   check_session.hxx — the same checks the libFuzzer
+//   harnesses run.
 //
 // Seeds are lowercase hex text, one line per file (hex text, not raw
 // bytes, because the push route reads every snapshot file as UTF-8).
@@ -14,6 +18,8 @@
 #include <vector>
 
 #include "check_input.hxx"
+#include "check_session.hxx"
+#include "check_snapshot.hxx"
 
 // A corpus seed larger than this is rejected, not read. Seeds are small
 // by design; the cap only stops a stray huge file from eating memory in
@@ -86,18 +92,31 @@ bool read_seed(const char* path, std::vector<std::uint8_t>& bytes) {
 }  // namespace
 
 int main(int argc, char** argv) {
-    if (argc < 2) {
-        std::fprintf(stderr, "usage: %s <seed.hex> ...\n", argv[0]);
+    if (argc < 3) {
+        std::fprintf(stderr, "usage: %s <mode> <seed.hex> ...\n",
+                     argv[0]);
+        return 2;
+    }
+    bool (*check)(const std::uint8_t*, std::size_t) = nullptr;
+    if (std::strcmp(argv[1], "decode") == 0) {
+        check = crdt_check_input;
+    } else if (std::strcmp(argv[1], "snapshot") == 0) {
+        check = crdt_check_snapshot;
+    } else if (std::strcmp(argv[1], "session") == 0) {
+        check = crdt_check_session;
+    } else {
+        std::fprintf(stderr, "corpus_replay: unknown mode %s\n",
+                     argv[1]);
         return 2;
     }
     int failures = 0;
-    for (int i = 1; i < argc; ++i) {
+    for (int i = 2; i < argc; ++i) {
         std::vector<std::uint8_t> bytes;
         if (!read_seed(argv[i], bytes)) {
             ++failures;
             continue;
         }
-        if (!crdt_check_input(bytes.data(), bytes.size())) {
+        if (!check(bytes.data(), bytes.size())) {
             std::fprintf(stderr, "corpus_replay: invariant failed for %s\n",
                          argv[i]);
             ++failures;
@@ -107,6 +126,6 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "corpus_replay: %d failure(s)\n", failures);
         return 1;
     }
-    std::printf("corpus_replay: %d seed(s) ok\n", argc - 1);
+    std::printf("corpus_replay: %d seed(s) ok\n", argc - 2);
     return 0;
 }

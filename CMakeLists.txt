@@ -116,7 +116,17 @@ if(CRDTCXX_BUILD_TESTS)
     file(GLOB CRDTCXX_CORPUS_FILES LIST_DIRECTORIES false
         "${CMAKE_CURRENT_SOURCE_DIR}/fuzz/corpus/*")
     add_test(NAME corpus_replay
-        COMMAND crdtcxx_corpus_replay ${CRDTCXX_CORPUS_FILES})
+        COMMAND crdtcxx_corpus_replay decode ${CRDTCXX_CORPUS_FILES})
+    file(GLOB CRDTCXX_SNAPSHOT_CORPUS_FILES LIST_DIRECTORIES false
+        "${CMAKE_CURRENT_SOURCE_DIR}/fuzz/corpus-snapshot/*")
+    add_test(NAME corpus_replay_snapshot
+        COMMAND crdtcxx_corpus_replay snapshot
+            ${CRDTCXX_SNAPSHOT_CORPUS_FILES})
+    file(GLOB CRDTCXX_SESSION_CORPUS_FILES LIST_DIRECTORIES false
+        "${CMAKE_CURRENT_SOURCE_DIR}/fuzz/corpus-session/*")
+    add_test(NAME corpus_replay_session
+        COMMAND crdtcxx_corpus_replay session
+            ${CRDTCXX_SESSION_CORPUS_FILES})
 endif()
 
 if(CRDTCXX_BUILD_EXAMPLES)
@@ -203,11 +213,15 @@ if(CRDTCXX_FUZZING)
     target_compile_options(crdtcxx PRIVATE -fsanitize=fuzzer,address)
     target_link_options(crdtcxx INTERFACE -fsanitize=address)
 
-    add_executable(fuzz_decode fuzz/fuzz_decode.cxx)
-    target_link_libraries(fuzz_decode PRIVATE crdtcxx)
-    target_compile_options(fuzz_decode PRIVATE -Wall -Wextra -Werror
-        -fsanitize=fuzzer,address)
-    target_link_options(fuzz_decode PRIVATE -fsanitize=fuzzer,address)
+    foreach(CRDTCXX_FUZZ_TARGET fuzz_decode fuzz_snapshot fuzz_session)
+        add_executable(${CRDTCXX_FUZZ_TARGET}
+            fuzz/${CRDTCXX_FUZZ_TARGET}.cxx)
+        target_link_libraries(${CRDTCXX_FUZZ_TARGET} PRIVATE crdtcxx)
+        target_compile_options(${CRDTCXX_FUZZ_TARGET} PRIVATE
+            -Wall -Wextra -Werror -fsanitize=fuzzer,address)
+        target_link_options(${CRDTCXX_FUZZ_TARGET} PRIVATE
+            -fsanitize=fuzzer,address)
+    endforeach()
 endif()
 
 if(CRDTCXX_INSTALL)
