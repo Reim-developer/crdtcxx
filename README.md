@@ -24,16 +24,20 @@ byte buffers in, byte buffers out — you bring the transport.
 
 int main() {
     crdt::doc d;
-    d.put({}, "title", crdt::value{"Shopping"});
+    if (d.put({}, "title", crdt::value{"Shopping"})) return 1;
     std::string out;
-    d.dump(out);
+    if (d.dump(out)) return 1;
     std::printf("%s\n", out.c_str());  // {"title":"Shopping"}
 }
 ```
 
 Two peers sync by exchanging bytes: one saves, the other loads.
-See `examples/demo.cxx` for two peers editing concurrently and
-syncing incrementally.
+A `crdt::sync_session` drives that exchange to convergence for
+you — state vectors, incremental updates, and the snapshot
+fallback — over whatever transport moves the bytes. See
+`examples/demo.cxx` for two peers editing concurrently and
+syncing incrementally, and `examples/sync_session.cxx` for the
+session loop.
 
 ## Examples
 

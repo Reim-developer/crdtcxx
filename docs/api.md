@@ -36,7 +36,8 @@ below), which locks a mutex around every call. The library does no
 I/O and no networking; sync is byte buffers in, byte buffers out.
 
 No `crdt::doc` method throws. Fallible methods return `std::error_code`
-(default-constructed means success). `value` and `path` are plain value
+(default-constructed means success), and every one of them is
+`[[nodiscard]]`: ignoring a returned code is almost always a bug. `value` and `path` are plain value
 types. Where a failure means the program is wrong rather than the
 input, `crdt::checked_doc` (see below) turns the codes into thrown
 `std::system_error`s instead.
@@ -1002,10 +1003,73 @@ convention and the `[[nodiscard]]` set.
 
 ```cpp
 crdt::sync_doc shared(1);
-shared.put_counter({}, "visits");
+crdt::must(shared.put_counter({}, "visits"));
 // From any number of threads:
-shared.increment({"visits"}, 1);
+crdt::must(shared.increment({"visits"}, 1));
 ```
+
+## `crdt::sync_session` (convergence over your transport)
+
+Syncing two docs by hand means exchanging state vectors, sending
+incremental updates, falling back to a snapshot when the peer is
+behind a compaction, and repeating until both vectors agree and
+nothing is pending. `crdt::sync_session` owns that loop; the app
+owns the wire. The library still does no I/O: a session consumes
+and produces whole messages as byte buffers, and the app moves
+them however it likes.
+
+```cpp
+crdt::doc alice(1), bob(2);
+if (alice.put({}, "note", crdt::value{"hello"})) return 1;
+
+crdt::sync_session sa(alice), sb(bob);
+if (sa.start() || sb.start()) return 1;
+std::vector<std::uint8_t> msg;
+while (!sa.converged() || !sb.converged()) {
+    while (sa.take_outgoing(msg))
+        if (sb.deliver(msg)) return 1;   // in real code: send msg
+    while (sb.take_outgoing(msg))
+        if (sa.deliver(msg)) return 1;   // in real code: send msg
+}
+// Both docs now hold the same applied state.
+```
+
+- `start()` queues a hello announcing the doc's state vector.
+  Call it once to begin; call it again to re-announce after a
+  lost message or a reconnect.
+- `take_outgoing(out)` takes the next queued message for the
+  app to send; it returns `false` when nothing is queued. It
+  refreshes the queue first, so local edits since the last call
+  are picked up here.
+- `deliver(bytes)` feeds one message received from the peer and
+  queues any replies. Malformed bytes return `bad_data` and
+  leave the session usable.
+- `converged()` is true when both state vectors agree and no op
+  is pending. A converged session stays usable: local edits
+  make it false again, and the next `take_outgoing()` queues
+  what the peer needs.
+
+Delivery may duplicate or reorder messages; both are tolerated.
+A lost message stalls the exchange until the next `start()`
+re-announce, which resends whatever the peer still needs —
+including the snapshot fallback when the peer is behind a
+compaction. Messages are opaque and must be delivered whole;
+both peers must run crdtcxx (the session protocol is not a
+public wire format).
+
+A session is single-threaded, like the doc it wraps, and the
+doc must outlive it. `sync_session(sync_doc&)` locks the
+`sync_doc` for every call, so the pump may run on a different
+thread than the app's edits. Like `doc`, no session method
+throws: allocation failure is `errc::no_memory`
+(`take_outgoing()` and `converged()` report it as `false`).
+
+For a blocking transport, `crdt::run_sync(session, transport)`
+drives one side to convergence: the app supplies `send` and
+`receive` callbacks that move one whole message each, and
+`run_sync` returns when the session converges or the first
+error surfaces. Both peers run it (or pump their sessions
+themselves).
 
 ## `crdt::value` and `crdt::path`
 
