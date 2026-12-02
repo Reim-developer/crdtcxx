@@ -51,6 +51,7 @@ comment saying what it shows:
 - `examples/undo.cxx` — undo/redo round-trip, group undo, and the two-doc guard and identity cases
 - `examples/todo.cxx` — two devices edit one list offline, then sync both ways
 - `examples/checked.cxx` — the fail-fast checked_doc layer over the error_code core
+- `examples/sync_doc.cxx` — one doc shared by several threads through sync_doc
 
 ## Use in your project
 

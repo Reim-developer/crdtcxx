@@ -65,8 +65,11 @@ if(CRDTCXX_BUILD_TESTS)
         tests/test_undo.cxx
         tests/test_path_sugar.cxx
         tests/test_checked.cxx
+        tests/test_sync_doc.cxx
     )
-    target_link_libraries(crdtcxx_tests PRIVATE crdtcxx GTest::gtest_main)
+    find_package(Threads REQUIRED)
+    target_link_libraries(crdtcxx_tests PRIVATE crdtcxx GTest::gtest_main
+        Threads::Threads)
     # test_patches.cxx / test_text.cxx share the test-only UTF-8
     # helpers in tests/utf8.hxx (independent of the library's own).
     target_include_directories(crdtcxx_tests PRIVATE
@@ -129,7 +132,7 @@ if(CRDTCXX_BUILD_EXAMPLES)
     # One small example per feature (see examples/). Each is its own
     # executable and, when tests are on, its own ctest entry, so an
     # example that stops compiling or running fails the suite.
-    foreach(CRDTCXX_EXAMPLE basic counter list text transaction patches sync snapshot undo paths todo checked)
+    foreach(CRDTCXX_EXAMPLE basic counter list text transaction patches sync snapshot undo paths todo checked sync_doc)
         add_executable(crdtcxx_example_${CRDTCXX_EXAMPLE}
             examples/${CRDTCXX_EXAMPLE}.cxx)
         target_link_libraries(crdtcxx_example_${CRDTCXX_EXAMPLE}
@@ -146,6 +149,8 @@ if(CRDTCXX_BUILD_EXAMPLES)
                 COMMAND crdtcxx_example_${CRDTCXX_EXAMPLE})
         endif()
     endforeach()
+    find_package(Threads REQUIRED)
+    target_link_libraries(crdtcxx_example_sync_doc PRIVATE Threads::Threads)
 endif()
 
 if(CRDTCXX_BUILD_BENCHMARKS)
