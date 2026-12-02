@@ -312,17 +312,23 @@ struct doc::impl {
     std::vector<detail::op> pending_;
     std::unordered_set<detail::op_id, detail::op_id_hash> pending_ids_;
 
-    // Groups received in part: group id -> {size, held}. A grouped
-    // op is buffered in pending_ (never applied alone); when held
-    // == size the group is complete and retry_pending() applies it
-    // atomically. `held` counts the members currently in pending_;
-    // members enter the log only atomically with the whole group,
-    // so an incomplete group has no log members. A member whose
-    // group size disagrees with the size already held is malformed
-    // and dropped on arrival (see doc::load).
+    // Groups received in part: group id -> {size, held, satisfied}.
+    // A grouped op is buffered in pending_ (never applied alone);
+    // when held + satisfied == size the group is complete and
+    // retry_pending() applies it atomically. `held` counts the
+    // members currently in pending_; `satisfied` lists members
+    // counted without buffering because their effect is already
+    // in the state (a below-frontier member a snapshot or compact
+    // already reflected — see doc::load): they complete the group
+    // without applying again, and are never recorded. Members
+    // enter the log only atomically with the whole group, so an
+    // incomplete group has no log members. A member whose group
+    // size disagrees with the size already held is malformed and
+    // dropped on arrival (see doc::load).
     struct group_state {
         std::uint32_t size = 0;
         std::uint32_t held = 0;
+        std::vector<detail::op_id> satisfied;
     };
     std::map<detail::op_id, group_state> groups_;
 
@@ -357,6 +363,33 @@ struct doc::impl {
     // this set as absent, and validate_op/apply_op take the pruned
     // path for ops acting on one.
     detail::flat_set<detail::op_id, detail::op_id_hash> pruned_nodes_;
+    // Every element id present in the state (insert-only:
+    // elements outlive their visibility in the node tables,
+    // and a stale entry only keeps a crafted reference
+    // pending instead of no-oping). Lets is_pruned tell a
+    // scalar element's id from a dropped node's id.
+    detail::flat_set<detail::op_id, detail::op_id_hash>
+        element_ids_;
+    // Node ids some holder currently marks as a husk (compact()
+    // marked them, or a snapshot carried the marks). A husk's
+    // node may come back only through its own holder — its
+    // creation op re-delivered there, or a restore naming it —
+    // so bad_node_creation consults this set to reject a
+    // creation op that reuses a husk id at a different holder.
+    // Entries leave the set when the node materializes
+    // (create_node); a husk overwritten at its holder keeps its
+    // entry, which only makes the rejection more conservative.
+    std::unordered_set<detail::op_id, detail::op_id_hash> husk_ids_;
+    // For map husks, the holder that marked them: node id ->
+    // (parent node id, key). A creation op materializing a
+    // husked node links the node's holder here, not at the
+    // holder the op claims: the node may have been re-homed
+    // by a restore after its creation, and linking it back to
+    // the creation holder would rewire the chain its patches
+    // resolve through. (List husks need no entry: the element
+    // is the holder, and it is found through the parent.)
+    std::map<detail::op_id, std::pair<detail::op_id, std::string>>
+        husk_holders_;
 
     // True while a transaction is open on this doc (see
     // doc::begin_transaction). The transaction clears it on commit
@@ -694,23 +727,62 @@ struct doc::impl {
         arena_.clear();
     }
 
-    // True when the node was dropped by compact() (see
-    // pruned_nodes_): it is gone, even though its (emptied) entry
-    // still sits in the node table.
-    bool is_pruned(const detail::op_id& id) const noexcept {
+    // True when the node is gone for good: dropped by
+    // compact() (see pruned_nodes_), even though its (emptied)
+    // entry still sits in the node table — or absent at or
+    // below the pruned frontier with no husk proof. The state
+    // at the frontier is authoritative for that range (a
+    // snapshot carries it, compact() computed it): a node the
+    // state does not hold and no holder marks as a husk was
+    // dropped, and ops acting on it no-op exactly as they do
+    // on the doc that dropped it. Without this, a
+    // snapshot-loaded doc pends such ops forever waiting for
+    // a creation op every log has pruned.
+    bool is_pruned(const detail::op_id& id) const {
+        if (pruned_nodes_.contains(id)) return true;
+        if (!below_frontier(id)) return false;
+        if (husk_ids_.find(id) != husk_ids_.end()) return false;
+        // Element ids share the id space with node ids (a
+        // container element's id is its node's id); a scalar
+        // element's id names no node, and ops acting on it
+        // must pend as not_found, not no-op as pruned.
+        if (element_ids_.contains(id)) return false;
+        const auto* found = nodes_.find(id);
+        return found == nullptr;
+    }
+
+    // The set-only half of is_pruned: the node was dropped by
+    // this doc's own compact(). Creation-op checks use this
+    // form: a creation op delivered for an absent
+    // below-frontier node must still apply (it carries its
+    // holder entry's LWW update), even though ops acting on
+    // the node treat it as pruned until it materializes.
+    bool is_pruned_node(const detail::op_id& id) const noexcept {
         return pruned_nodes_.contains(id);
     }
 
     detail::node* find_node(const detail::op_id& id) {
         if (is_pruned(id)) return nullptr;
         auto* found = nodes_.find(id);
-        return found == nullptr ? nullptr : *found;
+        if (found == nullptr || (*found)->dropped_husk) return nullptr;
+        return *found;
     }
 
     detail::node* root() { return nodes_.at(detail::k_root_id); }
 
     detail::node* create_node(const detail::op_id& id, detail::node::kind kind) {
         if (detail::node* existing = find_node(id)) return existing;
+        husk_ids_.erase(id);  // materializing: no longer a husk
+        husk_holders_.erase(id);
+        // A husk shell left by compact() is reused: it is already
+        // emptied, so clearing the flag brings the node back.
+        if (auto* found = nodes_.find(id);
+            found != nullptr && (*found)->dropped_husk) {
+            detail::node* n = *found;
+            n->dropped_husk = false;
+            n->type = kind;
+            return n;
+        }
         auto* n = new (arena_.allocate(sizeof(detail::node),
                                        alignof(detail::node)))
             detail::node();
@@ -1074,9 +1146,33 @@ struct doc::impl {
     bool bad_node_creation(const detail::op& o) {
         detail::node::kind want;
         if (!node_kind_for_tag(o.data.tag, want)) return false;
-        if (is_pruned(o.id)) return true;
+        if (is_pruned_node(o.id)) return true;
         detail::node* existing = find_node(o.id);
-        return existing != nullptr && existing->type != want;
+        if (existing != nullptr) return existing->type != want;
+        // The node is absent. When its id is a husk, only its own
+        // creation op at the husk's holder may materialize it (a
+        // restore materializes through its own path, not this
+        // one). A creation op naming a different holder reuses
+        // the husk's id for a different op — smuggled — and is
+        // rejected, so a compacted doc drops it the way a doc
+        // that never compacted drops the duplicate id.
+        if (husk_ids_.find(o.id) == husk_ids_.end()) return false;
+        detail::node* parent = find_node(o.parent);
+        if (parent == nullptr) return false;  // unresolved: not_found decides
+        if (o.kind == detail::op_kind::map_put) {
+            const auto* entry = parent->entries.find(o.key);
+            if (entry == nullptr) return true;
+            if (entry->husk) return entry->husk_id != o.id;
+            // The claimed holder is the node's original one when
+            // its entry still points at the node (a restore
+            // re-homed the node and compact husked it at the
+            // new holder, leaving this entry's child pointer
+            // stale): the creation op is honest, and apply
+            // links the node at its husk holder instead.
+            return entry->child == nullptr || entry->child->id != o.id;
+        }
+        auto* found = parent->elements.find(o.id);
+        return found == nullptr || !(*found)->husk;
     }
 
     // Pure validation: the exact checks apply_op performs before its
@@ -1400,13 +1496,22 @@ struct doc::impl {
 
     // Record what `o` creates into the overlay, after it validated:
     // the nodes a map_put/list_insert creates, the list elements a
-    // list_insert creates, and the character ids a text_insert
-    // reserves. Later members validate against it.
+    // list_insert creates, the character ids a text_insert
+    // reserves, and the node a restore materializes (a husk's
+    // node comes back when the restore applies, so a later member
+    // may write into it). Later members validate against it.
     void overlay_add(group_overlay& ov, const detail::op& o) {
         switch (o.kind) {
             case detail::op_kind::map_put: {
                 detail::node::kind kind;
                 if (node_kind_for_tag(o.data.tag, kind)) ov.nodes[o.id] = kind;
+                break;
+            }
+            case detail::op_kind::map_restore:
+            case detail::op_kind::list_restore: {
+                detail::node::kind kind;
+                if (node_kind_for_tag(o.data.tag, kind))
+                    ov.nodes[o.target] = kind;
                 break;
             }
             case detail::op_kind::list_insert: {
@@ -1474,6 +1579,22 @@ struct doc::impl {
                 // earlier op materialized it from a husk; linking
                 // it here then reroutes chains through it.
                 const bool child_existed = find_node(o.id) != nullptr;
+                // When this op materializes a husked node, the
+                // node's holder is the husk's holder, not the
+                // holder this op claims: a restore may have
+                // re-homed the node after its creation, and
+                // linking it back here would rewire the chain
+                // its patches resolve through. (create_node
+                // erases the index entry, so capture it first.)
+                detail::node* husk_holder_node = nullptr;
+                std::string husk_holder_key;
+                if (!child_existed) {
+                    if (auto hit = husk_holders_.find(o.id);
+                        hit != husk_holders_.end()) {
+                        husk_holder_node = find_node(hit->second.first);
+                        husk_holder_key = hit->second.second;
+                    }
+                }
                 if (o.data.tag == detail::payload_tag::map) {
                     child = create_node(o.id, detail::node::kind::map);
                 } else if (o.data.tag == detail::payload_tag::list) {
@@ -1489,8 +1610,13 @@ struct doc::impl {
                     // verifies them, so a stale link never yields a
                     // patch for an orphaned subtree.
                     if (child_existed) invalidate_chains();
-                    child->holder_node = parent;
-                    child->holder_key = o.key;
+                    if (husk_holder_node != nullptr) {
+                        child->holder_node = husk_holder_node;
+                        child->holder_key = husk_holder_key;
+                    } else {
+                        child->holder_node = parent;
+                        child->holder_key = o.key;
+                    }
                     child->holder_element = nullptr;
                 }
                 detail::node::map_entry& entry = parent->entries[o.key];
@@ -1510,6 +1636,25 @@ struct doc::impl {
                     // into a fresh or scalar entry breaks nothing.
                     if (entry.child != nullptr && entry.child != child)
                         invalidate_chains();
+                    if (entry.husk && entry.child == nullptr) {
+                        // Winning over a husk erases its proof
+                        // below. Bring the husked node back as an
+                        // orphan first — empty, holder-linked
+                        // here — the state a doc that never
+                        // compacted is in (its node survived the
+                        // overwrite). Otherwise a later restore
+                        // of the node finds neither node nor husk
+                        // proof and pends forever. The husk's
+                        // scalar tag carries the node's kind.
+                        detail::node::kind husk_kind;
+                        if (node_kind_for_tag(entry.scalar.tag, husk_kind)) {
+                            detail::node* orphan =
+                                create_node(entry.husk_id, husk_kind);
+                            orphan->holder_node = parent;
+                            orphan->holder_key = o.key;
+                            orphan->holder_element = nullptr;
+                        }
+                    }
                     entry.last_op = o.id;
                     entry.removed = false;
                     entry.child = child;
@@ -1599,6 +1744,7 @@ struct doc::impl {
                     alignof(detail::node::list_element)))
                     detail::node::list_element(std::move(el));
                 parent->elements.insert(o.id, stored);
+                element_ids_.insert(o.id);
                 stored->parent = o.after == detail::k_root_id
                                      ? nullptr
                                      : *parent->elements.find(o.after);
@@ -1794,6 +1940,7 @@ struct doc::impl {
                         alignof(detail::node::list_element)))
                         detail::node::list_element(std::move(el));
                     parent->elements.insert(stored->id, stored);
+                    element_ids_.insert(stored->id);
                     stored->parent = prev;
                     if (i == 0) {
                         first_index = add_visible(parent, stored);
@@ -1960,137 +2107,265 @@ struct doc::impl {
                      const std::vector<std::size_t>& idxs) {
         for (std::size_t i : idxs) pending_ids_.erase(pending_[i].id);
         erase_pending_indices(idxs);
+        if (auto git = groups_.find(gid); git != groups_.end())
+            for (const detail::op_id& id : git->second.satisfied)
+                pending_ids_.erase(id);
         groups_.erase(gid);
     }
 
-    // Try to apply one complete group (held == size). Returns true
-    // when the group left pending_ (applied, or dropped as
-    // malformed). A group whose members are not all valid yet stays
-    // in pending_: not_found on any member means a dependency is
-    // missing, so the whole group waits; invalid_argument on any
-    // member drops the whole group.
+    // Try to apply one complete group (held + satisfied == size).
+    // Returns true when the group left pending_ (applied, or
+    // dropped as malformed). A group whose members are not all
+    // valid yet stays in pending_: not_found on any member means
+    // a dependency is missing, so the whole group waits;
+    // invalid_argument on any member drops the whole group. A
+    // below-frontier member whose effect is already in the state
+    // is satisfied instead of applied (see
+    // effect_present): it counts toward completion
+    // but is neither applied nor recorded.
     bool retry_group(const detail::op_id& gid) {
         auto git = groups_.find(gid);
         if (git == groups_.end()) return false;
         const std::uint32_t size = git->second.size;
-        // Gather the members' indices in pending_, in op-id order
-        // (lamport order within one actor = staging order).
+        // Gather the buffered members' indices in pending_, in
+        // op-id order (lamport order within one actor = staging
+        // order).
         std::vector<std::size_t> idxs;
         for (std::size_t i = 0; i < pending_.size(); ++i)
             if (detail::group_id(pending_[i]) == gid) idxs.push_back(i);
-        if (idxs.size() != size) return false;  // not complete (defensive)
+        if (idxs.size() + git->second.satisfied.size() != size)
+            return false;  // not complete (defensive)
         std::sort(idxs.begin(), idxs.end(), [&](std::size_t a, std::size_t b) {
             return pending_[a].id < pending_[b].id;
         });
-        // Validate every member against the state the earlier
-        // members create (the overlay) before anything applies:
-        // a group applies atomically or not at all.
+        // Validate every member against the state the group as a
+        // whole creates (the overlay) before anything applies: a
+        // group applies atomically or not at all. The overlay is
+        // pre-seeded with the nodes the group's restores
+        // materialize, in any member order: a member may write
+        // into a node an undo-style restore later in the group
+        // brings back, and the group as a whole is applicable
+        // even though that member's dependency materializes only
+        // when the restore applies (the apply pass below finds
+        // the order). Seeding is safe for a restore that turns
+        // out not to materialize (its target exists, or is
+        // pruned): resolve_node consults the real table first,
+        // and the restore itself still validates against the
+        // real state.
         group_overlay ov;
         for (std::size_t i : idxs) {
-            const std::error_code ec = validate_op(pending_[i], &ov);
+            const detail::op& m = pending_[i];
+            if (m.kind != detail::op_kind::map_restore &&
+                m.kind != detail::op_kind::list_restore)
+                continue;
+            detail::node::kind kind;
+            if (node_kind_for_tag(m.data.tag, kind) &&
+                find_node(m.target) == nullptr && !is_pruned(m.target))
+                ov.nodes[m.target] = kind;
+        }
+        std::vector<char> skip(idxs.size(), 0);
+        for (std::size_t pos = 0; pos < idxs.size(); ++pos) {
+            const detail::op& m = pending_[idxs[pos]];
+            if (below_frontier(m.id) && effect_present(m)) {
+                skip[pos] = 1;
+                overlay_add(ov, m);
+                continue;
+            }
+            const std::error_code ec = validate_op(m, &ov);
             if (ec == make_error_code(errc::not_found)) return false;
             if (ec) {
                 erase_group(gid, idxs);
                 return true;
             }
-            overlay_add(ov, pending_[i]);
+            overlay_add(ov, m);
         }
-        // All valid: move the members out and apply + record them
-        // in lamport order. apply_op re-validates (it must: the
-        // overlay is validation-only state), and cannot fail here —
-        // the only remaining failure is a bad_alloc, which throws
-        // instead of returning, the same residual as a single op
-        // (see transaction::commit). The defensive branch below
-        // restores the unapplied suffix to pending_ so it is not
-        // lost if validation and apply ever disagree.
+        // All valid (or satisfied): move the buffered members out.
+        // Skipped members leave pending_ unapplied and unrecorded
+        // — their effect is already in the state. The rest apply
+        // + record in lamport order, deferring a member whose
+        // dependency a later member materializes (a restore's
+        // node) to a later pass: validation proved the group
+        // applicable as a whole, so the passes drain. apply_op
+        // re-validates (it must: the overlay is validation-only
+        // state); a failure other than not_found is a
+        // validation/apply disagreement, handled by the
+        // defensive branch below, which restores the unapplied
+        // members to pending_ (counting the applied ones
+        // satisfied, so the group can still complete later) so
+        // nothing is lost.
         std::vector<detail::op> members;
-        std::vector<detail::op_id> ids;
+        std::vector<detail::op_id> buffered_ids;
         members.reserve(idxs.size());
-        ids.reserve(idxs.size());
-        for (std::size_t i : idxs) {
-            ids.push_back(pending_[i].id);
-            members.push_back(std::move(pending_[i]));
+        buffered_ids.reserve(idxs.size());
+        for (std::size_t pos = 0; pos < idxs.size(); ++pos) {
+            buffered_ids.push_back(pending_[idxs[pos]].id);
+            if (skip[pos]) continue;
+            members.push_back(std::move(pending_[idxs[pos]]));
         }
+        std::vector<detail::op_id> satisfied = git->second.satisfied;
+        for (std::size_t pos = 0; pos < idxs.size(); ++pos)
+            if (skip[pos]) satisfied.push_back(buffered_ids[pos]);
         erase_pending_indices(idxs);
-        for (const detail::op_id& id : ids) pending_ids_.erase(id);
+        for (const detail::op_id& id : buffered_ids) pending_ids_.erase(id);
         groups_.erase(gid);
-        for (std::size_t k = 0; k < members.size(); ++k) {
-            if (const std::error_code ec = apply_op(members[k]); ec) {
-                (void)ec;
-                for (std::size_t j = k; j < members.size(); ++j) {
-                    pending_ids_.insert(members[j].id);
-                    pending_.push_back(std::move(members[j]));
+        std::vector<detail::op_id> applied;
+        std::vector<detail::op> remaining = std::move(members);
+        while (!remaining.empty()) {
+            bool progress = false;
+            std::vector<detail::op> deferred;
+            bool hard_error = false;
+            for (std::size_t k = 0; k < remaining.size(); ++k) {
+                const std::error_code ec = apply_op(remaining[k]);
+                if (!ec) {
+                    applied.push_back(remaining[k].id);
+                    record(std::move(remaining[k]));
+                    progress = true;
+                } else if (ec == make_error_code(errc::not_found)) {
+                    deferred.push_back(std::move(remaining[k]));
+                } else {
+                    // Validation and apply disagree: restore this
+                    // member and every unprocessed one too.
+                    for (std::size_t j = k; j < remaining.size(); ++j)
+                        deferred.push_back(std::move(remaining[j]));
+                    hard_error = true;
+                    break;
                 }
-                // The suffix waits forever: its size is the whole
-                // group's, and its earlier members are already in
-                // the log, so held can never reach size. That is
-                // the honest state for a group that cannot apply.
-                groups_.emplace(gid, group_state{size, static_cast<std::uint32_t>(members.size() - k)});
-                return true;
             }
-            record(std::move(members[k]));
+            remaining = std::move(deferred);
+            if (hard_error || !progress) {
+                // Restore the unapplied members to pending_ (the
+                // applied ones count satisfied, so a later retry
+                // can still complete the group) rather than lose
+                // them. Report progress only when this call
+                // applied a member: the restored group is
+                // complete again (held + satisfied == size), so
+                // claiming progress without having applied
+                // anything would make retry_pending retry it
+                // forever.
+                for (detail::op& d : remaining) {
+                    pending_ids_.insert(d.id);
+                    pending_.push_back(std::move(d));
+                }
+                satisfied.insert(satisfied.end(), applied.begin(),
+                                 applied.end());
+                for (const detail::op_id& id : satisfied)
+                    pending_ids_.insert(id);
+                groups_.emplace(
+                    gid, group_state{size,
+                                     static_cast<std::uint32_t>(
+                                         remaining.size()),
+                                     satisfied});
+                return !applied.empty();
+            }
         }
+        // The group is complete. Satisfied members were never
+        // recorded, so keep their ids in pending_ids_ as seen
+        // markers: a re-delivery dedups there instead of
+        // recreating the group. (Applied members dedup by the
+        // log, as usual.)
+        for (const detail::op_id& id : satisfied) pending_ids_.insert(id);
         return true;
     }
 
-    // True when a pending op (or a member of a group held in
-    // pending_) depends on the op with this id: it is the parent,
-    // the after element, the target, or one of the text_delete
-    // targets of a pending op. An op that is such a dependency is
-    // not a duplicate even when its id is below the pruned
-    // frontier — it was never applied, so its effect is not in the
-    // state, and the pending op needs it to apply.
-    bool op_needed_by_pending(const detail::op_id& id) const {
-        for (const detail::op& p : pending_) {
-            if (p.parent == id || p.after == id || p.target == id)
-                return true;
-            if (p.targets != nullptr)
-                for (const detail::op_id& t : *p.targets)
-                    if (t == id) return true;
-        }
-        return false;
+    // True when the op id is at or below the pruned frontier: its
+    // effect is supposed to be reflected in the materialized
+    // state already (see doc::load).
+    bool below_frontier(const detail::op_id& id) const {
+        const auto fit = pruned_frontier_.find(id.actor);
+        const std::uint64_t f = fit == pruned_frontier_.end() ? 0 : fit->second;
+        return id.lamport <= f;
     }
 
-    // True when the op's effect is already in the materialized
-    // state, so a below-frontier op is a real duplicate even
-    // though a pending op references it: the pending op resolves
-    // against the state without this op, at the next
-    // retry_pending(). Only creators can be referenced (a node or
-    // element id is its creating op's id; a text_insert's id is
-    // its last character's), so only they are checked — every
-    // other kind returns false and keeps the current behaviour. A
-    // container counts only when its node is in the table: an
-    // element left behind as a husk after its child was dropped
-    // is not the node, and a pending op waiting on the node would
-    // never resolve against it.
-    bool op_effect_present(const detail::op& o) {
+    // True when a below-frontier op's effect is already in the
+    // materialized state, so the op is a duplicate: load()
+    // skips it (a group member counts satisfied instead of
+    // applying again — applying a creation op again is not
+    // harmless, because it re-links its node's holder before
+    // the LWW check, rewiring a link a later restore moved).
+    // The criterion is per kind, read off the same metadata
+    // apply_op's guards use: a creator counts when its node is
+    // in the table (of the kind the op creates — a same-id
+    // node of another kind is a smuggled op, not this op's
+    // effect) or pruned; every other kind counts when its
+    // LWW/slot metadata shows the op applied or superseded. A
+    // husk does not count: the node is absent, and the op must
+    // apply to materialize it (and to carry its holder
+    // entry's LWW update, which no later sync re-sends).
+    bool effect_present(const detail::op& o) {
+        const auto creator_present = [&](const detail::op_id& id,
+                                         detail::payload_tag tag) {
+            if (is_pruned_node(id)) return true;
+            detail::node* n = find_node(id);
+            if (n == nullptr) return false;
+            detail::node::kind want;
+            return node_kind_for_tag(tag, want) && n->type == want;
+        };
         switch (o.kind) {
             case detail::op_kind::map_put: {
-                if (o.data.tag != detail::payload_tag::map &&
-                    o.data.tag != detail::payload_tag::list &&
-                    o.data.tag != detail::payload_tag::counter &&
-                    o.data.tag != detail::payload_tag::text)
-                    return false;  // a scalar put is never referenced
-                return find_node(o.id) != nullptr;
-            }
-            case detail::op_kind::list_insert: {
-                if (o.data.tag == detail::payload_tag::map ||
-                    o.data.tag == detail::payload_tag::list ||
-                    o.data.tag == detail::payload_tag::counter ||
-                    o.data.tag == detail::payload_tag::text)
-                    return find_node(o.id) != nullptr;
+                detail::node::kind kind;
+                if (node_kind_for_tag(o.data.tag, kind))
+                    return creator_present(o.id, o.data.tag);
                 detail::node* parent = find_node(o.parent);
                 if (parent == nullptr) return false;
-                return parent->elements.find(o.id) != nullptr;
+                const auto* entry = parent->entries.find(o.key);
+                return entry != nullptr && !(entry->last_op < o.id);
+            }
+            case detail::op_kind::map_remove: {
+                detail::node* parent = find_node(o.parent);
+                if (parent == nullptr) return false;
+                const auto* entry = parent->entries.find(o.key);
+                return entry != nullptr && !(entry->last_op < o.id);
+            }
+            case detail::op_kind::list_insert: {
+                detail::node::kind kind;
+                if (node_kind_for_tag(o.data.tag, kind))
+                    return creator_present(o.id, o.data.tag);
+                detail::node* parent = find_node(o.parent);
+                return parent != nullptr &&
+                       parent->elements.find(o.id) != nullptr;
+            }
+            case detail::op_kind::list_remove: {
+                detail::node* parent = find_node(o.parent);
+                if (parent == nullptr) return false;
+                auto* found = parent->elements.find(o.target);
+                return found != nullptr && !((*found)->removed_by < o.id);
+            }
+            case detail::op_kind::counter_inc: {
+                detail::node* node = find_node(o.target);
+                if (node == nullptr) return false;
+                const auto* slot = node->slots.find(o.id.actor);
+                return slot != nullptr && slot->first >= o.id.lamport;
             }
             case detail::op_kind::text_insert: {
                 detail::node* parent = find_node(o.parent);
-                if (parent == nullptr) return false;
-                return parent->elements.find(o.id) != nullptr;
+                return parent != nullptr &&
+                       parent->elements.find(o.id) != nullptr;
             }
-            default:
-                return false;
+            case detail::op_kind::text_delete: {
+                detail::node* parent = find_node(o.parent);
+                if (parent == nullptr || o.targets == nullptr) return false;
+                for (const detail::op_id& t : *o.targets) {
+                    auto* found = parent->elements.find(t);
+                    if (found == nullptr || (*found)->removed_by < o.id)
+                        return false;
+                }
+                return true;
+            }
+            case detail::op_kind::list_restore: {
+                detail::node* parent = find_node(o.parent);
+                if (parent == nullptr) return false;
+                auto* found = parent->elements.find(o.target);
+                return found != nullptr && !((*found)->removed_by < o.id);
+            }
+            case detail::op_kind::map_restore: {
+                if (is_pruned(o.target)) return true;
+                detail::node* parent = find_node(o.parent);
+                if (parent == nullptr) return false;
+                const auto* entry = parent->entries.find(o.key);
+                return entry != nullptr && !(entry->last_op < o.id);
+            }
         }
+        return false;
     }
 
     void retry_pending() {
@@ -2100,7 +2375,8 @@ struct doc::impl {
             // Complete groups first: a group applies atomically,
             // and only when every member is held.
             for (auto git = groups_.begin(); git != groups_.end();) {
-                if (git->second.held < git->second.size) {
+                if (git->second.held + git->second.satisfied.size() <
+                    git->second.size) {
                     ++git;
                     continue;
                 }
@@ -2275,13 +2551,18 @@ struct doc::impl {
     }
 
     // Drop a tombstoned subtree rooted at `n`: free every node's
-    // members and record every node id as pruned. The holder's
-    // link to the root is cleared by the caller. The node structs
-    // themselves stay in the arena (and in the node table,
-    // emptied) — the arena never shrinks — but their heap storage
-    // (entries/slots tables, element payloads) is freed, and the
-    // tables are left empty for reuse.
-    void drop_subtree(detail::node* n) {
+    // members and record every node id as pruned — except the
+    // root when its holder was husk-marked (`root_is_husk`): a
+    // husk root may be materialized back by a later restore or
+    // duplicate creation op, so it is flagged dropped_husk
+    // instead of pruned (pruned means gone for good, and the
+    // materialization paths key off that distinction). The
+    // holder's link to the root is cleared by the caller. The
+    // node structs themselves stay in the arena (and in the node
+    // table, emptied) — the arena never shrinks — but their heap
+    // storage (entries/slots tables, element payloads) is freed,
+    // and the tables are left empty for reuse.
+    void drop_subtree(detail::node* n, bool root_is_husk) {
         std::vector<detail::node*> stack;
         stack.push_back(n);
         std::vector<detail::node*> order;
@@ -2326,7 +2607,11 @@ struct doc::impl {
             cur->holder_element = nullptr;
             cur->holder_key.clear();
             cur->version = 0;
-            pruned_nodes_.insert(cur->id);
+            if (cur == n && root_is_husk) {
+                cur->dropped_husk = true;
+            } else {
+                pruned_nodes_.insert(cur->id);
+            }
         }
     }
 
@@ -2349,7 +2634,9 @@ struct doc::impl {
         std::vector<detail::node*> roots;
         for (auto& [id, n] : nodes_) {
             (void)id;
-            if (n->id == detail::k_root_id || is_pruned(n->id)) continue;
+            if (n->id == detail::k_root_id || is_pruned(n->id) ||
+                n->dropped_husk)
+                continue;
             if (reachable.contains(n->id)) continue;
             detail::node* holder = n->holder_node;
             if (holder == nullptr) continue;
@@ -2400,6 +2687,7 @@ struct doc::impl {
             // node's kind tag in its scalar, so a wrong-kind
             // op cannot rebuild it as another kind.
             detail::node* holder = r->holder_node;
+            bool husk_marked = false;
             if (holder->type == detail::node::kind::map) {
                 auto* entry = holder->entries.find(r->holder_key);
                 if (entry != nullptr && entry->child == r) {
@@ -2408,6 +2696,7 @@ struct doc::impl {
                     entry->husk_id = r->id;
                     entry->scalar.tag = tag_for_node_kind(r->type);
                     entry->scalar.scalar = std::monostate{};
+                    husk_marked = true;
                 }
             } else {
                 detail::node::list_element* el = r->holder_element;
@@ -2416,9 +2705,15 @@ struct doc::impl {
                     el->husk = true;
                     el->scalar.tag = tag_for_node_kind(r->type);
                     el->scalar.scalar = std::monostate{};
+                    husk_marked = true;
                 }
             }
-            drop_subtree(r);
+            if (husk_marked) {
+                husk_ids_.insert(r->id);
+                if (holder->type == detail::node::kind::map)
+                    husk_holders_[r->id] = {holder->id, r->holder_key};
+            }
+            drop_subtree(r, husk_marked);
         }
     }
 
@@ -2445,7 +2740,7 @@ struct doc::impl {
             work;
         for (auto& [id, n] : nodes_) {
             (void)id;
-            if (is_pruned(n->id)) continue;
+            if (is_pruned(n->id) || n->dropped_husk) continue;
             if (n->type != detail::node::kind::list &&
                 n->type != detail::node::kind::text)
                 continue;
@@ -2580,7 +2875,7 @@ struct doc::impl {
         nodes.reserve(nodes_.size());
         for (auto& [id, n] : nodes_) {
             (void)id;
-            if (is_pruned(n->id)) continue;
+            if (is_pruned(n->id) || n->dropped_husk) continue;
             nodes.push_back(n);
         }
         std::sort(nodes.begin(), nodes.end(),
@@ -2721,6 +3016,10 @@ struct doc::impl {
                             e.scalar = se.scalar;
                             e.husk = se.husk;
                             e.husk_id = se.husk_id;
+                            if (e.husk) {
+                                husk_ids_.insert(e.husk_id);
+                                husk_holders_[e.husk_id] = {n->id, se.key};
+                            }
                         }
                     }
                     break;
@@ -2750,12 +3049,14 @@ struct doc::impl {
                         } else {
                             el.scalar = se.scalar;
                             el.husk = se.husk;
+                            if (el.husk) husk_ids_.insert(el.id);
                         }
                         auto* stored = new (arena_.allocate(
                             sizeof(detail::node::list_element),
                             alignof(detail::node::list_element)))
                             detail::node::list_element(std::move(el));
                         n->elements.insert(stored->id, stored);
+                        element_ids_.insert(stored->id);
                     }
                     for (auto& [id, el] : n->elements) {
                         (void)id;
@@ -4335,31 +4636,50 @@ std::error_code doc::load(const std::uint8_t* data, std::size_t size) {
             // reflected in the materialized state: ignore it as a
             // duplicate, and do not buffer it in pending. Two
             // exceptions, both cases where the effect is provably
-            // NOT in the state: a member of a group this doc
-            // already holds in part (the group must complete, not
+            // NOT in the state: a group member whose effect is
+            // not already here (the group must complete, not
             // stall forever on a member that will never arrive
             // twice), and an op a pending op depends on whose
             // effect is not already here (it was never applied,
-            // so the pending op needs it). A dependency whose
-            // effect is already in the state (a node materialized
-            // by a loaded snapshot, say) is a plain duplicate:
+            // so the pending op needs it). An op whose effect is
+            // already in the state (a node materialized by a
+            // loaded snapshot, say) is a plain duplicate:
             // applying it again would only record a no-op and
-            // inflate the log.
+            // inflate the log. A group member whose effect is
+            // already in the state is counted satisfied instead
+            // of buffered: applying it again is not a no-op for
+            // a creation op (it re-links its node's holder
+            // before the LWW check, rewiring a link a later
+            // restore moved), and recording it would fork the
+            // log from replicas that saw it pre-frontier. An op
+            // whose effect is NOT in the state applies even
+            // when nothing pending references it yet: a husked
+            // node's creation op also carries its holder
+            // entry's LWW update, and skipping it would leave
+            // the entry winner behind the one replicas that
+            // applied it computed — a fork no later sync can
+            // repair, because the state vector already covers
+            // the op and it is never re-sent.
             {
                 const auto pit = impl_->pruned_frontier_.find(o.id.actor);
                 const std::uint64_t frontier_for_actor =
                     pit == impl_->pruned_frontier_.end() ? 0 : pit->second;
-                if (o.id.lamport <= frontier_for_actor) {
-                    bool needed = false;
-                    if (o.group_lamport != 0 &&
-                        impl_->groups_.find(detail::group_id(o)) !=
-                            impl_->groups_.end())
-                        needed = true;
-                    if (!needed && !impl_->pending_.empty() &&
-                        impl_->op_needed_by_pending(o.id) &&
-                        !impl_->op_effect_present(o))
-                        needed = true;
-                    if (!needed) continue;
+                if (o.id.lamport <= frontier_for_actor &&
+                    impl_->effect_present(o)) {
+                    if (o.group_lamport == 0) continue;
+                    const detail::op_id gid = detail::group_id(o);
+                    auto git = impl_->groups_.find(gid);
+                    if (git != impl_->groups_.end() &&
+                        git->second.size != o.group_size)
+                        continue;  // malformed: size disagrees
+                    if (git == impl_->groups_.end()) {
+                        impl_->groups_.emplace(
+                            gid, impl::group_state{o.group_size, 0, {}});
+                        git = impl_->groups_.find(gid);
+                    }
+                    git->second.satisfied.push_back(o.id);
+                    impl_->pending_ids_.insert(o.id);
+                    continue;
                 }
             }
             if (o.group_lamport != 0) {
@@ -4377,7 +4697,7 @@ std::error_code doc::load(const std::uint8_t* data, std::size_t size) {
                     continue;
                 if (git == impl_->groups_.end()) {
                     impl_->groups_.emplace(
-                        gid, impl::group_state{o.group_size, 0});
+                        gid, impl::group_state{o.group_size, 0, {}});
                     git = impl_->groups_.find(gid);
                 }
                 ++git->second.held;

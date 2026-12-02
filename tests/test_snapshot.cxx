@@ -373,7 +373,7 @@ TEST(Snapshot, PatchesDroppedByCompact) {
     EXPECT_EQ(patches[0].kind, crdt::patch_kind::put);
 }
 
-TEST(Snapshot, PrunedParentNoop) {
+TEST(Snapshot, HuskParentPendsUntilRestore) {
     crdt::doc a(1), b(2);
     EXPECT_FALSE(a.make_map({}, "m"));
     EXPECT_FALSE(a.put(k("m"), "x", crdt::value{std::int64_t{1}}));
@@ -385,20 +385,58 @@ TEST(Snapshot, PrunedParentNoop) {
     EXPECT_FALSE(c.put(k("m"), "y", crdt::value{std::int64_t{2}}));
     std::vector<std::uint8_t> concurrent;
     EXPECT_FALSE(c.save_incremental(vec(b), concurrent));
-    EXPECT_FALSE(a.remove(k("m")));
+    // d removes the map, keeping the remove in its undo history.
+    crdt::doc d(4);
+    EXPECT_FALSE(d.load(save(a)));
+    EXPECT_FALSE(d.remove(k("m")));
     std::vector<std::uint8_t> removed;
-    EXPECT_FALSE(a.save_incremental(vec(b), removed));
+    EXPECT_FALSE(d.save_incremental(vec(b), removed));
+    EXPECT_FALSE(a.load(removed));
     EXPECT_FALSE(b.load(removed));
     EXPECT_FALSE(a.compact(vec(a)));
     EXPECT_FALSE(b.compact(vec(b)));
+    // The concurrent put targets the husked map: it waits for the
+    // husk to come back rather than recording a no-op that a
+    // later restore would silently lose.
+    EXPECT_FALSE(a.load(concurrent));
+    EXPECT_EQ(a.pending_count(), 1u);
+    EXPECT_EQ(dump(a), "{}");
+    EXPECT_FALSE(b.load(concurrent));
+    EXPECT_EQ(b.pending_count(), 1u);
+    EXPECT_EQ(dump(b), dump(a));
+    // d undoes the remove: the restore materializes the husk and
+    // the pending put lands. (x was compacted away with the
+    // subtree; only the post-compact write survives.)
+    EXPECT_FALSE(d.undo());
+    std::vector<std::uint8_t> restored;
+    EXPECT_FALSE(d.save_incremental(vec(a), restored));
+    EXPECT_FALSE(a.load(restored));
+    EXPECT_EQ(a.pending_count(), 0u);
+    EXPECT_EQ(dump(a), "{\"m\":{\"y\":2}}");
+    EXPECT_FALSE(b.load(restored));
+    EXPECT_EQ(b.pending_count(), 0u);
+    EXPECT_EQ(dump(b), dump(a));
+}
+
+TEST(Snapshot, PrunedParentNoop) {
+    crdt::doc a(1);
+    EXPECT_FALSE(a.make_map({}, "m"));
+    // A concurrent put into the map, created before the scalar
+    // overwrite below is seen.
+    crdt::doc c(3);
+    EXPECT_FALSE(c.load(save(a)));
+    EXPECT_FALSE(c.put(k("m"), "y", crdt::value{std::int64_t{2}}));
+    std::vector<std::uint8_t> concurrent;
+    EXPECT_FALSE(c.save_incremental(vec(a), concurrent));
+    // Overwriting m with a scalar orphans the map node; compact
+    // prunes it outright (no husk: the entry holds a scalar now).
+    EXPECT_FALSE(a.put({}, "m", crdt::value{std::int64_t{5}}));
+    EXPECT_FALSE(a.compact(vec(a)));
     // The concurrent put lands in the pruned map: no visible
     // effect, no pending, and the op is recorded, not lost.
     EXPECT_FALSE(a.load(concurrent));
     EXPECT_EQ(a.pending_count(), 0u);
-    EXPECT_EQ(dump(a), "{}");
-    EXPECT_FALSE(b.load(concurrent));
-    EXPECT_EQ(b.pending_count(), 0u);
-    EXPECT_EQ(dump(b), dump(a));
+    EXPECT_EQ(dump(a), "{\"m\":5}");
 }
 
 TEST(Snapshot, SnapshotClearsPending) {

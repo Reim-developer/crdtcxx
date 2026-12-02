@@ -256,6 +256,18 @@ struct node {
     mutable std::uint64_t chain_epoch = 0;
     mutable bool chain_list_above = false;
 
+    // Set by compact() when this node was dropped as the root of
+    // a tombstoned subtree whose holder was marked a husk: the
+    // node object stays in the table as an emptied shell, but it
+    // is absent — find_node() does not return it — until a
+    // restore or a duplicate creation op materializes it back
+    // (create_node clears the flag and reuses the shell). A
+    // dropped node whose holder was NOT husk-marked is pruned
+    // instead (gone for good); the two states differ exactly in
+    // whether the node may come back, so they are tracked
+    // separately.
+    bool dropped_husk = false;
+
     struct map_entry {
         op_id last_op{};  // winning op for this key (LWW)
         bool removed = false;
