@@ -44,9 +44,9 @@ jobs:
         run: ctest --test-dir build -C Release --output-on-failure
 
   # Live fuzzing is Linux-only by design: Apple Clang ships no libFuzzer
-  # and MSVC has none. The corpus itself is replayed as an ordinary test
+  # and MSVC has none. The corpora are replayed as ordinary tests
   # on every platform (see corpus_replay), so a crash found here is
-  # verified fixed everywhere. The target runs 60 seconds; any crash
+  # verified fixed everywhere. Each target runs 60 seconds; any crash
   # or leak fails the job.
   fuzz:
     name: fuzz (ubuntu, clang, libFuzzer)
@@ -66,8 +66,16 @@ jobs:
         # Corpus seeds are stored as hex text (push-files is UTF-8-only);
         # libFuzzer needs the raw seed bytes, so decode them first.
         run: |
-          mkdir -p build-fuzz/corpus-bin
-          python3 -c "import binascii,glob,os; [open('build-fuzz/corpus-bin/'+os.path.basename(p)[:-4]+'.bin','wb').write(binascii.unhexlify(open(p).read().strip())) for p in glob.glob('fuzz/corpus/*.hex')]"
+          for d in corpus corpus-snapshot corpus-session; do
+            mkdir -p build-fuzz/$d-bin
+            python3 -c "import binascii,glob,os,sys; d=sys.argv[1]; [open('build-fuzz/'+d+'-bin/'+os.path.basename(p)[:-4]+'.bin','wb').write(binascii.unhexlify(open(p).read().strip())) for p in glob.glob('fuzz/'+d+'/*.hex')]" $d
+          done
 
       - name: Fuzz decode
         run: ./build-fuzz/fuzz_decode build-fuzz/corpus-bin -max_total_time=60
+
+      - name: Fuzz snapshot
+        run: ./build-fuzz/fuzz_snapshot build-fuzz/corpus-snapshot-bin -max_total_time=60
+
+      - name: Fuzz session
+        run: ./build-fuzz/fuzz_session build-fuzz/corpus-session-bin -max_total_time=60
