@@ -160,9 +160,12 @@ std::error_code sync_session::start_impl(doc& d) {
     if (const std::error_code ec = d.state_vector(my)) return ec;
     my_vec_ = my;
     // A re-announce restarts the exchange: forget what we
-    // already sent so recompute resends it if still needed.
+    // already sent so recompute resends it if still needed,
+    // including a done the peer may never have received.
     update_sent_for_.reset();
     snapshot_sent_for_.reset();
+    done_sent_for_.reset();
+    peer_done_.reset();
     queue_hello(my);
     return {};
 }
@@ -180,10 +183,15 @@ std::error_code sync_session::deliver_impl(doc& d,
             if (!read_vec(r, v)) return bad_data();
             peer_vec_ = std::move(v);
             peer_known_ = true;
-            // A fresh announcement may mean our last update or
-            // snapshot never arrived; allow resending.
+            // A fresh announcement may mean our last update,
+            // snapshot, or done never arrived; allow resending
+            // all three. Without the done reset, a dropped
+            // done deadlocks the exchange: both sides see
+            // equal vectors, neither re-sends done, and the
+            // peer waits forever for a done that already left.
             update_sent_for_.reset();
             snapshot_sent_for_.reset();
+            done_sent_for_.reset();
             break;
         }
         case k_done: {
