@@ -216,3 +216,33 @@ two regressions found and fixed in this release (the op growing
 until the group id was shrunk to a Lamport, and the triple node
 lookup per op, which cost ListInsertCharPerChar 11% until the
 node was resolved once).
+
+## v0.11.0: session sync and large-doc scale (medians of 3)
+
+Measured on a 1.5-CPU VM (the tables above used 4 CPUs), so
+compare within this section only. New benchmarks cover the
+sync-session loop and the per-sync costs that should track
+the delta, not the doc:
+
+| Benchmark | Median | Note |
+|---|---:|---|
+| StateVectorLarge (100k ops) | 2,369 µs | tracks op count today |
+| IncrementalSaveSmallDelta (10 ops, 100k log) | 2,178 µs | tracks log size today |
+| SessionSyncLarge (100k ops to empty peer) | 155,899 µs | 642k items/s |
+| SessionSyncDelta (100 ops, both at 100k) | 74,655 µs | dominated by the two rows above |
+| SessionSyncSnapshotFallback (compacted 100k to empty) | 70,319 µs | snapshot path |
+| LoadFresh (100k ops) | 67,544 µs | 1.48M ops/s |
+| IncrementalLoad (10k new ops) | 7,121 µs | 1.41M ops/s |
+| SnapshotLoad (100k ops) | 6,930 µs | |
+| Compact (100k ops) | 32,947 µs | |
+
+Memory (`crdtcxx_memory`, 100,002-op doc): peak RSS after
+build 97,980 KiB; log size 6,289,002 bytes (62.9 bytes/op);
+peak RSS after load into a second doc 174,396 KiB.
+
+The two "tracks the log" rows are the known costs the next
+optimization round targets: `state_vector()` and
+`save_incremental()` both scan the op log, so a session
+exchange on a large doc pays milliseconds per message
+before any op moves. `SessionSyncDelta` is almost entirely
+that scan cost; the 100 ops themselves are noise beside it.

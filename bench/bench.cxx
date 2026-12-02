@@ -402,6 +402,143 @@ void BM_IncrementalLoad(benchmark::State& state) {
 }
 BENCHMARK(BM_IncrementalLoad)->Iterations(10)->Repetitions(3)->Unit(benchmark::kMicrosecond);
 
+// ------------------------------------------------------ session sync --
+
+// Pump two sessions over a clean pipe until both converge.
+bool pump_sessions(crdt::sync_session& a, crdt::sync_session& b) {
+    std::vector<std::uint8_t> msg;
+    for (int round = 0; round < 100; ++round) {
+        while (a.take_outgoing(msg)) {
+            if (b.deliver(msg)) return false;
+        }
+        while (b.take_outgoing(msg)) {
+            if (a.deliver(msg)) return false;
+        }
+        if (a.converged() && b.converged()) return true;
+    }
+    return false;
+}
+
+// state_vector() on a 100k-op doc: the cost should track the
+// actor count, not the op count.
+void BM_StateVectorLarge(benchmark::State& state) {
+    const big_log& log = make_big_log();
+    crdt::doc a(1);
+    (void)a.load(log.bytes);
+    std::map<std::uint64_t, std::uint64_t> vec;
+    for (auto _ : state) {
+        if (a.state_vector(vec)) state.SkipWithError("state_vector failed");
+        benchmark::DoNotOptimize(vec);
+    }
+}
+BENCHMARK(BM_StateVectorLarge)->Iterations(100)->Repetitions(3)->Unit(benchmark::kMicrosecond);
+
+// save_incremental when the peer is only 10 ops behind a
+// 100k-op log: the cost should track the delta, not the log.
+void BM_IncrementalSaveSmallDelta(benchmark::State& state) {
+    const big_log& log = make_big_log();
+    crdt::doc a(1), b(2);
+    (void)a.load(log.bytes);
+    (void)b.load(log.bytes);
+    for (int i = 0; i < 10; ++i) {
+        (void)a.put({}, "extra_" + std::to_string(i),
+                    crdt::value{static_cast<std::int64_t>(i)});
+    }
+    std::map<std::uint64_t, std::uint64_t> bvec;
+    (void)b.state_vector(bvec);
+    std::vector<std::uint8_t> out;
+    std::int64_t bytes = 0;
+    for (auto _ : state) {
+        if (a.save_incremental(bvec, out))
+            state.SkipWithError("save_incremental failed");
+        bytes += static_cast<std::int64_t>(out.size());
+    }
+    state.SetBytesProcessed(bytes);
+}
+BENCHMARK(BM_IncrementalSaveSmallDelta)->Iterations(100)->Repetitions(3)->Unit(benchmark::kMicrosecond);
+
+// Full session sync: a 100k-op doc converges an empty peer.
+void BM_SessionSyncLarge(benchmark::State& state) {
+    const big_log& log = make_big_log();
+    std::int64_t done = 0;
+    std::unique_ptr<crdt::doc> prev_a, prev_b;
+    for (auto _ : state) {
+        state.PauseTiming();
+        prev_a.reset();
+        prev_b.reset();
+        auto a = std::make_unique<crdt::doc>(1);
+        auto b = std::make_unique<crdt::doc>(2);
+        (void)a->load(log.bytes);
+        crdt::sync_session sa(*a), sb(*b);
+        (void)sa.start();
+        (void)sb.start();
+        state.ResumeTiming();
+        if (!pump_sessions(sa, sb))
+            state.SkipWithError("session sync failed");
+        prev_a = std::move(a);
+        prev_b = std::move(b);
+        done += static_cast<std::int64_t>(log.op_count);
+    }
+    state.SetItemsProcessed(done);
+}
+BENCHMARK(BM_SessionSyncLarge)->Iterations(5)->Repetitions(3)->Unit(benchmark::kMicrosecond);
+
+// Session sync with a small delta: both sides hold the 100k-op
+// log, one adds 100 ops, sessions converge.
+void BM_SessionSyncDelta(benchmark::State& state) {
+    const big_log& log = make_big_log();
+    std::unique_ptr<crdt::doc> prev_a, prev_b;
+    for (auto _ : state) {
+        state.PauseTiming();
+        prev_a.reset();
+        prev_b.reset();
+        auto a = std::make_unique<crdt::doc>(1);
+        auto b = std::make_unique<crdt::doc>(2);
+        (void)a->load(log.bytes);
+        (void)b->load(log.bytes);
+        for (int i = 0; i < 100; ++i) {
+            (void)a->put({}, "extra_" + std::to_string(i),
+                         crdt::value{static_cast<std::int64_t>(i)});
+        }
+        crdt::sync_session sa(*a), sb(*b);
+        (void)sa.start();
+        (void)sb.start();
+        state.ResumeTiming();
+        if (!pump_sessions(sa, sb))
+            state.SkipWithError("session sync failed");
+        prev_a = std::move(a);
+        prev_b = std::move(b);
+    }
+}
+BENCHMARK(BM_SessionSyncDelta)->Iterations(10)->Repetitions(3)->Unit(benchmark::kMicrosecond);
+
+// Session sync through the snapshot fallback: the sender has
+// compacted its 100k-op log, the peer starts empty.
+void BM_SessionSyncSnapshotFallback(benchmark::State& state) {
+    const big_log& log = make_big_log();
+    std::unique_ptr<crdt::doc> prev_a, prev_b;
+    for (auto _ : state) {
+        state.PauseTiming();
+        prev_a.reset();
+        prev_b.reset();
+        auto a = std::make_unique<crdt::doc>(1);
+        auto b = std::make_unique<crdt::doc>(2);
+        (void)a->load(log.bytes);
+        std::map<std::uint64_t, std::uint64_t> frontier;
+        (void)a->state_vector(frontier);
+        (void)a->compact(frontier);
+        crdt::sync_session sa(*a), sb(*b);
+        (void)sa.start();
+        (void)sb.start();
+        state.ResumeTiming();
+        if (!pump_sessions(sa, sb))
+            state.SkipWithError("session sync failed");
+        prev_a = std::move(a);
+        prev_b = std::move(b);
+    }
+}
+BENCHMARK(BM_SessionSyncSnapshotFallback)->Iterations(5)->Repetitions(3)->Unit(benchmark::kMicrosecond);
+
 // ---------------------------------------------------------------- dump --
 
 void BM_Dump(benchmark::State& state) {
