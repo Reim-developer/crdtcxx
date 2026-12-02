@@ -844,14 +844,15 @@ struct doc::impl {
 
     void record(detail::op&& o) {
         // The op is moved, never copied: its key string and payload
-        // string (when heap-allocated) transfer into the log node.
+        // string (when heap-allocated) transfer into the log.
         // Callers apply first, then record, and never read the op
-        // again, so the move is safe everywhere. The hash is
-        // (re)computed here so every logged op carries the hash
-        // of its final fields — for a wire op this reproduces
-        // the verified record hash; for a local op it seals the
-        // fields the mutation path filled in.
-        o.hash = detail::compute_op_hash(o);
+        // again, so the move is safe everywhere. A wire op
+        // arrives with its hash already verified (or computed at
+        // decode for pre-hash formats) and its fields unchanged
+        // since, so only a locally built op — hash still 0 —
+        // is sealed here. tag_group re-seals the members it
+        // rewrites.
+        if (o.hash == 0) o.hash = detail::compute_op_hash(o);
         const detail::op_id id = o.id;
         const std::uint64_t hash = o.hash;
         log_.insert(std::move(o));
@@ -2616,23 +2617,40 @@ struct doc::impl {
         pending_hashes.reserve(pending_.size());
         for (const detail::op& p : pending_)
             pending_hashes.emplace(p.id, p.hash);
-        for (const detail::op& o : ops) {
+        // known[i]: ops[i] needs no work in the main loop — the
+        // log or pending already holds it (with the same hash;
+        // a different one rejected the batch above). Batch ids
+        // are unique (the decoder rejects repeats, and the
+        // snapshot replay builds its batch from the log and
+        // pending, which are disjoint), so the marks stay true
+        // while the main loop records the unmarked ops.
+        std::vector<char> known(ops.size(), 0);
+        for (std::size_t i = 0; i < ops.size(); ++i) {
+            const detail::op& o = ops[i];
             const detail::op* lit = log_.find(o.id);
-            if (lit != nullptr && lit->hash != o.hash)
-                return make_error_code(errc::bad_data);
+            if (lit != nullptr) {
+                if (lit->hash != o.hash)
+                    return make_error_code(errc::bad_data);
+                known[i] = 1;
+                continue;
+            }
             const auto pit = pending_hashes.find(o.id);
-            if (pit != pending_hashes.end() && pit->second != o.hash)
-                return make_error_code(errc::bad_data);
+            if (pit != pending_hashes.end()) {
+                if (pit->second != o.hash)
+                    return make_error_code(errc::bad_data);
+                known[i] = 1;
+                continue;
+            }
             const auto fit = pruned_frontier_.find(o.id.actor);
             if (fit != pruned_frontier_.end() &&
                 o.id.lamport == fit->second.lamport &&
                 fit->second.hash != 0 && o.hash != fit->second.hash)
                 return make_error_code(errc::bad_data);
         }
-        for (detail::op& o : ops) {
+        for (std::size_t i = 0; i < ops.size(); ++i) {
+            detail::op& o = ops[i];
             if (o.id.lamport > clock) clock = o.id.lamport;
-            if (log_.contains(o.id)) continue;
-            if (pending_ids_.find(o.id) != pending_ids_.end()) continue;
+            if (known[i]) continue;
             // An op at or below the pruned frontier is absorbed:
             // the frontier state (a snapshot, or compact's
             // retained state) already reflects the actor's chain
