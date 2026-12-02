@@ -27,8 +27,8 @@ std::vector<std::uint8_t> snapshot(crdt::doc& d) {
     return out;
 }
 
-std::map<std::uint64_t, std::uint64_t> vec(crdt::doc& d) {
-    std::map<std::uint64_t, std::uint64_t> out;
+crdt::state_vector vec(crdt::doc& d) {
+    crdt::state_vector out;
     EXPECT_FALSE(d.state_vector(out));
     return out;
 }
@@ -94,7 +94,7 @@ TEST(Snapshot, Atomicity) {
     build_mixed(a);
     const std::vector<std::uint8_t> snap = snapshot(a);
     const std::string before = dump(a);
-    const std::map<std::uint64_t, std::uint64_t> vec_before = vec(a);
+    const crdt::state_vector vec_before = vec(a);
     const std::size_t ops_before = a.op_count();
     // Garbage, truncation, bad magic, bad version, trailing bytes.
     std::vector<std::vector<std::uint8_t>> bad = {
@@ -172,8 +172,8 @@ TEST(Snapshot, CompactMidSync) {
     build_mixed(a);
     sync_all(a, b);
     // Compact one replica mid-sync, below a frontier both have passed.
-    std::map<std::uint64_t, std::uint64_t> frontier;
-    frontier[1] = 4;  // the first four ops (title, items, 2 inserts)
+    crdt::state_vector frontier;
+    frontier[1] = {4, 0};  // the first four ops (title, items, 2 inserts)
     EXPECT_FALSE(a.compact(frontier));
     EXPECT_LT(a.op_count(), 10u);
     EXPECT_EQ(dump(a), dump(b));
@@ -195,11 +195,11 @@ TEST(Snapshot, GroupAtomicPruning) {
     EXPECT_EQ(a.op_count(), 3u);
     // The group straddles the frontier: (2,1) below, (3,1) above.
     // The singleton (1,1) is pruned; the whole group stays in the log.
-    EXPECT_FALSE(a.compact({{1, 2}}));
+    EXPECT_FALSE(a.compact({{1, {2, 0}}}));
     EXPECT_EQ(a.op_count(), 2u);
     EXPECT_EQ(dump(a), "{\"x\":1,\"y\":2,\"z\":3}");
     // The whole group below the frontier IS pruned.
-    EXPECT_FALSE(a.compact({{1, 3}}));
+    EXPECT_FALSE(a.compact({{1, {3, 0}}}));
     EXPECT_EQ(a.op_count(), 0u);
     EXPECT_EQ(dump(a), "{\"x\":1,\"y\":2,\"z\":3}");
 
@@ -211,7 +211,7 @@ TEST(Snapshot, GroupAtomicPruning) {
     EXPECT_FALSE(txf.put({}, "y", crdt::value{std::int64_t{2}}));
     EXPECT_FALSE(txf.put({}, "z", crdt::value{std::int64_t{3}}));
     EXPECT_FALSE(txf.commit());
-    EXPECT_FALSE(f.compact({{1, 1}}));  // prunes only the singleton
+    EXPECT_FALSE(f.compact({{1, {1, 0}}}));  // prunes only the singleton
     EXPECT_EQ(f.op_count(), 2u);
     crdt::doc e(5);
     {
@@ -328,18 +328,18 @@ TEST(Snapshot, CompactValidation) {
     crdt::doc a(1);
     EXPECT_FALSE(a.put({}, "x", crdt::value{std::int64_t{1}}));
     // Beyond our state vector for that actor.
-    EXPECT_EQ(a.compact({{1, 99}}), kInvalidArg);
+    EXPECT_EQ(a.compact({{1, {99, 0}}}), kInvalidArg);
     EXPECT_EQ(a.op_count(), 1u);
     // An actor we have never seen.
-    EXPECT_EQ(a.compact({{77, 1}}), kInvalidArg);
+    EXPECT_EQ(a.compact({{77, {1, 0}}}), kInvalidArg);
     EXPECT_EQ(a.op_count(), 1u);
     // Actor id 0 is reserved.
-    EXPECT_EQ(a.compact({{0, 1}}), kInvalidArg);
+    EXPECT_EQ(a.compact({{0, {1, 0}}}), kInvalidArg);
     EXPECT_EQ(a.op_count(), 1u);
     // A valid frontier prunes; a second compact is a no-op success.
-    EXPECT_FALSE(a.compact({{1, 1}}));
+    EXPECT_FALSE(a.compact({{1, {1, 0}}}));
     EXPECT_EQ(a.op_count(), 0u);
-    EXPECT_FALSE(a.compact({{1, 1}}));
+    EXPECT_FALSE(a.compact({{1, {1, 0}}}));
     EXPECT_EQ(a.op_count(), 0u);
     EXPECT_EQ(dump(a), "{\"x\":1}");
 }
@@ -367,7 +367,7 @@ TEST(Snapshot, PatchesDroppedByCompact) {
     crdt::doc d(4);
     EXPECT_FALSE(d.put({}, "x", crdt::value{std::int64_t{1}}));
     EXPECT_FALSE(d.put({}, "y", crdt::value{std::int64_t{2}}));
-    EXPECT_FALSE(d.compact({{4, 1}}));
+    EXPECT_FALSE(d.compact({{4, {1, 0}}}));
     EXPECT_FALSE(d.take_patches(patches));
     EXPECT_EQ(patches.size(), 1u);
     EXPECT_EQ(patches[0].kind, crdt::patch_kind::put);
@@ -445,7 +445,7 @@ TEST(Snapshot, SnapshotClearsPending) {
     EXPECT_FALSE(a.insert(k("l"), 0, crdt::value{"x"}));
     // b receives only the insert (its parent list has not arrived).
     std::vector<std::uint8_t> only_insert;
-    EXPECT_FALSE(a.save_incremental({{1, 1}}, only_insert));
+    EXPECT_FALSE(a.save_incremental({{1, {1, 0}}}, only_insert));
     EXPECT_FALSE(b.load(only_insert));
     EXPECT_EQ(b.pending_count(), 1u);
     // A snapshot replaces the state: pending belonged to the old one.

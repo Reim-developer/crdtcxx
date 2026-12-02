@@ -18,7 +18,7 @@ namespace {
 
 // Send everything `to` is missing from `from`.
 bool sync(crdt::doc& from, crdt::doc& to) {
-    std::map<std::uint64_t, std::uint64_t> seen;
+    crdt::state_vector seen;
     if (to.state_vector(seen)) return false;
     std::vector<std::uint8_t> delta;
     if (from.save_incremental(seen, delta)) return false;

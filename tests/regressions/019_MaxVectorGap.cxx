@@ -40,8 +40,8 @@ std::string dump_of(doc& d) {
     return out;
 }
 
-std::map<std::uint64_t, std::uint64_t> vec(doc& d) {
-    std::map<std::uint64_t, std::uint64_t> v;
+crdt::state_vector vec(doc& d) {
+    crdt::state_vector v;
     EXPECT_FALSE(d.state_vector(v));
     return v;
 }
@@ -62,8 +62,9 @@ void build_gap(doc& x, doc& z) {
     EXPECT_FALSE(tx.commit());
     EXPECT_FALSE(x.put({}, "b", value{std::int64_t{2}}));
 
-    std::map<std::uint64_t, std::uint64_t> almost = vec(x);
-    almost[1] -= 1;  // claim all but the last op
+    crdt::state_vector almost = vec(x);
+    almost[1].lamport -= 1;  // claim all but the last op
+    almost[1].hash = 0;
     std::vector<std::uint8_t> tail;
     EXPECT_FALSE(x.save_incremental(almost, tail));
     EXPECT_FALSE(z.load(tail));
@@ -78,7 +79,7 @@ TEST(MaxVectorGap, OutOfOrderOpWaitsForPredecessor) {
     // the op waits instead of applying past the gap.
     EXPECT_EQ(z.pending_count(), 1u);
     EXPECT_EQ(dump_of(z), "{}");
-    EXPECT_EQ(vec(z)[1], 0u);
+    EXPECT_EQ(vec(z)[1].lamport, 0u);
 }
 
 TEST(MaxVectorGap, IncrementalSyncConverges) {

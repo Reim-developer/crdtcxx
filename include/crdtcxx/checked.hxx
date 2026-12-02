@@ -203,8 +203,8 @@ public:
     bool can_undo() const noexcept { return doc_.can_undo(); }
     bool can_redo() const noexcept { return doc_.can_redo(); }
 
-    std::map<std::uint64_t, std::uint64_t> state_vector() const {
-        std::map<std::uint64_t, std::uint64_t> out;
+    auto state_vector() const -> crdt::state_vector {
+        crdt::state_vector out;
         must(doc_.state_vector(out));
         return out;
     }
@@ -214,7 +214,7 @@ public:
         return out;
     }
     std::vector<std::uint8_t> save_incremental(
-        const std::map<std::uint64_t, std::uint64_t>& since) const {
+        const crdt::state_vector& since) const {
         std::vector<std::uint8_t> out;
         must(doc_.save_incremental(since, out));
         return out;
@@ -238,7 +238,7 @@ public:
         must(doc_.load_snapshot(bytes));
     }
     void compact(
-        const std::map<std::uint64_t, std::uint64_t>& stable_frontier) {
+        const crdt::state_vector& stable_frontier) {
         must(doc_.compact(stable_frontier));
     }
 

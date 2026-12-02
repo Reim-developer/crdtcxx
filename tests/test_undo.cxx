@@ -29,8 +29,8 @@ std::vector<std::uint8_t> snapshot(crdt::doc& d) {
     return out;
 }
 
-std::map<std::uint64_t, std::uint64_t> vec(crdt::doc& d) {
-    std::map<std::uint64_t, std::uint64_t> out;
+crdt::state_vector vec(crdt::doc& d) {
+    crdt::state_vector out;
     EXPECT_FALSE(d.state_vector(out));
     return out;
 }

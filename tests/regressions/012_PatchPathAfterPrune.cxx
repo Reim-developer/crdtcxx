@@ -102,7 +102,7 @@ TEST(PatchPathAfterPrune, CompactThenNestedMapMutationDrains) {
     ASSERT_FALSE(a.put(keys({"m"}), "x", value(std::int64_t{1})));
     ASSERT_FALSE(a.put({}, "z", value(std::int64_t{9})));
     ASSERT_FALSE(a.put(keys({"m"}), "w", value(std::int64_t{2})));
-    ASSERT_FALSE(a.compact({{1, 3}}));
+    ASSERT_FALSE(a.compact({{1, {3, 0}}}));
     ASSERT_FALSE(a.put(keys({"m"}), "y", value(std::int64_t{5})));
     EXPECT_EQ(dump_of(a), "{\"m\":{\"w\":2,\"x\":1,\"y\":5},\"z\":9}");
     std::vector<patch> patches;
@@ -116,7 +116,7 @@ TEST(PatchPathAfterPrune, CompactThenListMutationDrains) {
     ASSERT_FALSE(a.insert(keys({"items"}), 0, value(std::int64_t{1})));
     ASSERT_FALSE(a.put({}, "z", value(std::int64_t{9})));
     ASSERT_FALSE(a.insert(keys({"items"}), 1, value(std::int64_t{2})));
-    ASSERT_FALSE(a.compact({{1, 3}}));
+    ASSERT_FALSE(a.compact({{1, {3, 0}}}));
     ASSERT_FALSE(a.insert(keys({"items"}), 2, value(std::int64_t{3})));
     EXPECT_EQ(dump_of(a), "{\"items\":[1,2,3],\"z\":9}");
     std::vector<patch> patches;

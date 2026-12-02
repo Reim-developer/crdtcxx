@@ -71,7 +71,7 @@ TEST(SyncDoc, SyncBetweenSharedDocs) {
     sync_doc a(1), b(2);
     ASSERT_FALSE(a.make_list({}, "items"));
     ASSERT_FALSE(a.insert({"items"}, 0, value{"one"}));
-    std::map<std::uint64_t, std::uint64_t> seen;
+    crdt::state_vector seen;
     ASSERT_FALSE(b.state_vector(seen));
     std::vector<std::uint8_t> delta;
     ASSERT_FALSE(a.save_incremental(seen, delta));

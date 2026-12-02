@@ -14,6 +14,7 @@
 #include <variant>
 #include <vector>
 
+#include "crdtcxx/doc.hxx"
 #include "flat_map.hxx"
 
 namespace crdt::detail {
@@ -47,6 +48,10 @@ struct op_id_hash {
             hash_mix(id.lamport ^ (id.actor * 0x9e3779b97f4a7c15ULL)));
     }
 };
+
+// The public chain head (see crdtcxx/doc.hxx), shared with the
+// snapshot frontier and the doc's per-actor head table.
+using chain_head = crdt::chain_head;
 
 // Strong hash for plain u64 keys (counter slots): std::hash<u64> is
 // the identity on libstdc++, which would cluster sequential keys.
@@ -689,7 +694,7 @@ struct snapshot_node {
         slots;
 };
 struct snapshot_data {
-    std::map<std::uint64_t, std::uint64_t> frontier;
+    std::map<std::uint64_t, chain_head> frontier;
     std::vector<snapshot_node> nodes;  // includes the root map
     // Node ids the snapshot's doc dropped for good (compact's
     // pruned set), sorted. Ops acting on them no-op; without

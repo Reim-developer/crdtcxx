@@ -37,8 +37,8 @@ std::string dump_of(doc& d) {
     return out;
 }
 
-std::map<std::uint64_t, std::uint64_t> vec(doc& d) {
-    std::map<std::uint64_t, std::uint64_t> v;
+crdt::state_vector vec(doc& d) {
+    crdt::state_vector v;
     EXPECT_FALSE(d.state_vector(v));
     return v;
 }

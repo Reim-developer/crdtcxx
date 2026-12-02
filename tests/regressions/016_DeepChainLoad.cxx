@@ -134,9 +134,10 @@ TEST(Regression016, DeepChainLoadIsLinear) {
     EXPECT_LT(ms, 2500.0);
 
     // The loaded state is exactly the log's state.
-    std::map<std::uint64_t, std::uint64_t> sv;
+    crdt::state_vector sv;
     ASSERT_FALSE(d.state_vector(sv));
-    EXPECT_EQ(sv, (std::map<std::uint64_t, std::uint64_t>{{1, kDepth + 1}}));
+    ASSERT_EQ(sv.size(), 1u);
+    EXPECT_EQ(sv[1].lamport, kDepth + 1);
     value v;
     ASSERT_FALSE(d.get(deep_path(kDepth, "leaf"), v));
     ASSERT_EQ(v.type(), value::kind::integer);
@@ -152,7 +153,7 @@ TEST(Regression016, DeepChainLoadIsLinear) {
     crdt::doc d2(9);
     ASSERT_FALSE(d2.load(resaved));
     EXPECT_EQ(d2.op_count(), d.op_count());
-    std::map<std::uint64_t, std::uint64_t> sv2;
+    crdt::state_vector sv2;
     ASSERT_FALSE(d2.state_vector(sv2));
     EXPECT_EQ(sv2, sv);
     value v2;

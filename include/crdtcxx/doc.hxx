@@ -16,6 +16,24 @@
 
 namespace crdt {
 
+// One actor's position in a state vector: the lamport of its
+// latest applied op, and that op's integrity hash. The hash
+// pins the head op's identity — two docs can agree on a lamport
+// while holding different ops there (a corrupted or forked
+// stream), and the hash is what tells them apart. A hash of 0
+// means "unspecified": a frontier built by hand may name only
+// a lamport, and checks that need the hash then fall back to
+// the lamport alone.
+struct chain_head {
+    std::uint64_t lamport = 0;
+    std::uint64_t hash = 0;
+    bool operator==(const chain_head&) const = default;
+};
+
+// A doc's sync position: actor -> its chain head. Two docs with
+// equal state vectors hold the same ops (see state_vector()).
+using state_vector = std::map<std::uint64_t, chain_head>;
+
 // One address step in the visible tree: a map key or a list index.
 //
 // Strings convert to key segments and integers to index segments,
@@ -290,21 +308,31 @@ public:
     bool can_redo() const noexcept;
 
     // -- sync & persistence (implemented in the next step) --
-    // actor -> highest lamport applied from that actor. Ops
-    // chain per actor (an op applies only after its actor's
-    // previous op), so the highest lamport also means every
-    // earlier op from that actor is reflected here.
-    [[nodiscard]] std::error_code state_vector(
-        std::map<std::uint64_t, std::uint64_t>& out) const;
+    // actor -> its chain head (latest applied lamport + that
+    // op's hash). Ops chain per actor — each op names its
+    // actor's previous op and applies only on top of it — so a
+    // head also means every earlier op from that actor is
+    // reflected here, and two docs with equal state vectors
+    // hold the same ops.
+    [[nodiscard]] std::error_code state_vector(crdt::state_vector& out) const;
     // Serialize the whole op log.
     [[nodiscard]] std::error_code save(std::vector<std::uint8_t>& out) const;
     // Serialize the ops the peer (at `since`) does not have yet.
+    // Returns needs_snapshot (writing nothing) when the peer
+    // cannot be caught up from the log: it is behind the pruned
+    // frontier, or its head for some actor is not on this doc's
+    // chain (the streams forked, e.g. through corruption) — send
+    // that peer a snapshot instead.
     [[nodiscard]] std::error_code save_incremental(
-        const std::map<std::uint64_t, std::uint64_t>& since,
-        std::vector<std::uint8_t>& out) const;
-    // Apply serialized ops. Unknown or duplicate ops are ignored;
-    // ops whose dependencies are missing are buffered and retried on
-    // the next load(). Malformed bytes are a clean bad_data error.
+        const crdt::state_vector& since, std::vector<std::uint8_t>& out) const;
+    // Apply serialized ops. Duplicate ops are ignored; ops
+    // whose dependencies are missing are buffered and retried on
+    // the next load(). Malformed bytes are a clean bad_data
+    // error, as is a stream that forks an actor's chain or
+    // carries a different op under an id this doc already holds
+    // (corruption the op hashes detect); ops from such a stream
+    // that arrived before the corrupt one may already have
+    // applied.
     [[nodiscard]] std::error_code load(const std::uint8_t* data, std::size_t size);
     [[nodiscard]] std::error_code load(const std::vector<std::uint8_t>& bytes);
 
@@ -329,11 +357,14 @@ public:
     // snapshot survives the load; ops at or below the frontier
     // are already reflected in the snapshot and drop with the
     // old log. A snapshot whose frontier is behind this doc's
-    // absorbed frontier (from compact or an earlier snapshot)
-    // is rejected with invalid_argument: absorbed ops live
-    // only in the materialized state, and such a snapshot
-    // would lose them. On malformed bytes returns bad_data
-    // and changes nothing. Fails with transaction_open while
+    // absorbed frontier (from compact or an earlier snapshot),
+    // or whose frontier head for some actor disagrees in hash
+    // with the absorbed head at the same lamport, is rejected
+    // with invalid_argument: absorbed ops live only in the
+    // materialized state, and such a snapshot would lose or
+    // fork them. On malformed bytes (including a snapshot whose
+    // integrity hash does not verify) returns bad_data and
+    // changes nothing. Fails with transaction_open while
     // a transaction is open on this doc.
     [[nodiscard]] std::error_code load_snapshot(const std::uint8_t* data, std::size_t size);
     [[nodiscard]] std::error_code load_snapshot(const std::vector<std::uint8_t>& bytes);
@@ -348,13 +379,17 @@ public:
     // is already reflected in the state and is ignored as a
     // duplicate. If any frontier entry is beyond this doc's state
     // vector for that actor (including an actor this doc has never
-    // seen), returns invalid_argument and prunes nothing.
+    // seen), names a lamport that is not a position on that
+    // actor's chain, or carries a hash that disagrees with the
+    // op at that position, returns invalid_argument and prunes
+    // nothing. (A hash of 0 names only the lamport and is
+    // accepted on the lamport alone.)
     // Compacting an already-compacted doc is a no-op success.
     // After compaction, save() writes the pruned log only, and
     // save_incremental() for a peer behind the pruned frontier
     // returns needs_snapshot: send that peer a snapshot instead.
     [[nodiscard]] std::error_code compact(
-        const std::map<std::uint64_t, std::uint64_t>& stable_frontier);
+        const crdt::state_vector& stable_frontier);
 
     // -- change observation --
     // Drain the visible-effect patches accumulated since the last

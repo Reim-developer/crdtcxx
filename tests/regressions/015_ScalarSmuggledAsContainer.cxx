@@ -123,7 +123,10 @@ TEST(HuskScalarSmuggle, IntElementStaysInt) {
     std::vector<std::uint8_t> snap;
     doc b = make_victim_doc(snap);
     ASSERT_EQ(dump_of(b), "{\"items\":[42,null]}");
-    ASSERT_FALSE(b.load(smuggled_log(4, 2, 0, 0, 5)));  // tag map
+    // The smuggled op is malformed, so load reports bad_data; the
+    // pending op X stays buffered and the state is untouched.
+    EXPECT_EQ(b.load(smuggled_log(4, 2, 0, 0, 5)),
+              make_error_code(errc::bad_data));  // tag map
     // On the unfixed code the dump became {"items":[{"k":7},null]}:
     // the int 42 was replaced by a map holding X's put.
     EXPECT_EQ(dump_of(b), "{\"items\":[42,null]}");
@@ -142,12 +145,16 @@ TEST(HuskScalarSmuggle, NullElementStaysNull) {
     std::vector<std::uint8_t> snap;
     doc b = make_victim_doc(snap);
     ASSERT_EQ(dump_of(b), "{\"items\":[42,null]}");
-    ASSERT_FALSE(b.load(smuggled_log(5, 3, 2, 1, 6)));  // tag list
+    EXPECT_EQ(b.load(smuggled_log(5, 3, 2, 1, 6)),
+              make_error_code(errc::bad_data));  // tag list
     // On the unfixed code the dump became {"items":[42,[]]} and an
     // insert into the smuggled list gave {"items":[42,[9]]}.
     EXPECT_EQ(dump_of(b), "{\"items\":[42,null]}");
     EXPECT_EQ(b.op_count(), 0u);
-    EXPECT_EQ(b.pending_count(), 1u);
+    // The smuggled op reuses the frontier head's id with
+    // different content, so the batch is rejected whole and
+    // the pending op X is not buffered either.
+    EXPECT_EQ(b.pending_count(), 0u);
     // The null is still a scalar, not a container: inserting into
     // it fails instead of writing into a smuggled list.
     EXPECT_TRUE(b.insert({path_segment::key_of("items"),
@@ -165,7 +172,7 @@ TEST(HuskScalarSmuggle, ListRestoreOnFreedScalarIsDropped) {
     ASSERT_FALSE(a.insert(keys({"items"}), 0, value(42)));  // (2,1)
     ASSERT_FALSE(a.remove({path_segment::key_of("items"),
                            path_segment::index_of(0)}));  // (3,1)
-    ASSERT_FALSE(a.compact({{1, 3}}));  // frees the scalar
+    ASSERT_FALSE(a.compact({{1, {3, 0}}}));  // frees the scalar
     doc b(2);
     ASSERT_FALSE(b.load_snapshot(snapshot_of(a)));
     ASSERT_EQ(dump_of(b), "{\"items\":[]}");
@@ -175,7 +182,7 @@ TEST(HuskScalarSmuggle, ListRestoreOnFreedScalarIsDropped) {
     oid(log, 1, 1);         // parent: the list
     oid(log, 2, 1);         // target: the scalar element
     log.push_back(5);       // tag map
-    ASSERT_FALSE(b.load(log));
+    EXPECT_EQ(b.load(log), make_error_code(errc::bad_data));
     // On the unfixed code the dump became {"items":[{}]} and a put
     // into it gave {"items":[{"x":7}]}.
     EXPECT_EQ(dump_of(b), "{\"items\":[]}");
@@ -231,7 +238,7 @@ TEST(HuskScalarSmuggle, LegitHuskMaterializationStillWorks) {
     ASSERT_FALSE(s.make_map_at(keys({"items"}), 0));  // (2,5)
     ASSERT_FALSE(s.remove({path_segment::key_of("items"),
                            path_segment::index_of(0)}));  // (3,5)
-    ASSERT_FALSE(s.compact({{5, 3}}));
+    ASSERT_FALSE(s.compact({{5, {3, 0}}}));
     doc t(6);
     ASSERT_FALSE(t.load_snapshot(snapshot_of(s)));
     auto rs = hdr(1);
@@ -251,7 +258,7 @@ TEST(HuskScalarSmuggle, LegitHuskMaterializationStillWorks) {
     ASSERT_FALSE(s2.make_map({}, "a"));  // (1,5)
     ASSERT_FALSE(s2.put(keys({"a"}), "x", value(std::int64_t{1})));
     ASSERT_FALSE(s2.remove(keys({"a"})));  // (3,5)
-    ASSERT_FALSE(s2.compact({{5, 3}}));
+    ASSERT_FALSE(s2.compact({{5, {3, 0}}}));
     doc t2(6);
     ASSERT_FALSE(t2.load_snapshot(snapshot_of(s2)));
     auto rs2 = hdr(1);
@@ -274,7 +281,7 @@ TEST(HuskScalarSmuggle, LegitHuskMaterializationStillWorks) {
     keyb(rs3, "a");
     oid(rs3, 99, 5);  // target: not the husked node
     rs3.push_back(5);  // tag map
-    ASSERT_FALSE(t3.load(rs3));
+    EXPECT_EQ(t3.load(rs3), make_error_code(errc::bad_data));
     EXPECT_EQ(dump_of(t3), "{}");
     EXPECT_EQ(t3.op_count(), 0u);
 }

@@ -2,7 +2,8 @@
 //
 // Wire format (one message per buffer):
 //   u8 kind, then a kind-specific payload.
-//   1 hello:    u32 count, then count x (u64 actor, u64 lamport)
+//   1 hello:    u32 count, then count x (u64 actor, u64 lamport,
+//               u64 head hash)
 //   2 update:   op-log bytes (doc::save_incremental output)
 //   3 snapshot: snapshot bytes (doc::snapshot output)
 //   4 done:     a state vector, encoded like hello
@@ -33,13 +34,14 @@ constexpr std::uint8_t k_update = 2;
 constexpr std::uint8_t k_snapshot = 3;
 constexpr std::uint8_t k_done = 4;
 
-using vec = std::map<std::uint64_t, std::uint64_t>;
+using vec = crdt::state_vector;
 
 void write_vec(detail::byte_writer& w, const vec& v) {
     w.u32(static_cast<std::uint32_t>(v.size()));
-    for (const auto& [actor, lamport] : v) {
+    for (const auto& [actor, head] : v) {
         w.u64(actor);
-        w.u64(lamport);
+        w.u64(head.lamport);
+        w.u64(head.hash);
     }
 }
 
@@ -47,24 +49,32 @@ void write_vec(detail::byte_writer& w, const vec& v) {
 bool read_vec(detail::reader& r, vec& out) {
     std::uint32_t count = 0;
     if (!r.u32(count)) return false;
-    if (count > r.n / 16) return false;
+    if (count > r.n / 24) return false;
     vec v;
     for (std::uint32_t i = 0; i < count; ++i) {
         std::uint64_t actor = 0;
-        std::uint64_t lamport = 0;
-        if (!r.u64(actor) || !r.u64(lamport)) return false;
-        if (!v.emplace(actor, lamport).second) return false;
+        chain_head head;
+        if (!r.u64(actor) || !r.u64(head.lamport) || !r.u64(head.hash))
+            return false;
+        if (actor == 0) return false;
+        if (!v.emplace(actor, head).second) return false;
     }
     if (r.n != 0) return false;
     out = std::move(v);
     return true;
 }
 
-// True when `mine` holds applied ops `peer` lacks.
+// True when `mine` holds applied ops `peer` lacks — including
+// the forked case: same lamport, different head hash.
 bool peer_lacks(const vec& mine, const vec& peer) {
-    for (const auto& [actor, lamport] : mine) {
+    for (const auto& [actor, head] : mine) {
         const auto it = peer.find(actor);
-        if (it == peer.end() || it->second < lamport) return true;
+        if (it == peer.end()) return true;
+        if (it->second.lamport < head.lamport) return true;
+        if (it->second.lamport == head.lamport &&
+            it->second.hash != 0 && head.hash != 0 &&
+            it->second.hash != head.hash)
+            return true;
     }
     return false;
 }

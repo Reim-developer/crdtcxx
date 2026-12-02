@@ -128,7 +128,7 @@ TEST(BelowFrontierDuplicate, MissingEffectStillResolvesPending) {
                        "x", value(std::int64_t{1})));  // (3,5)
     ASSERT_FALSE(s.remove(path{path_segment::key_of("items"),
                                path_segment::index_of(0)}));  // (4,5)
-    ASSERT_FALSE(s.compact({{5, 4}}));  // drops the orphaned map
+    ASSERT_FALSE(s.compact({{5, {4, 0}}}));  // drops the orphaned map
     doc t(6);
     ASSERT_FALSE(t.load_snapshot(snapshot_of(s)));
     ASSERT_EQ(dump_of(t), "{\"items\":[]}");
@@ -162,7 +162,7 @@ TEST(BelowFrontierDuplicate, ListRestoreBringsBackHuskedNode) {
     ASSERT_FALSE(s.make_map_at(keys({"items"}), 0));  // (2,5)
     ASSERT_FALSE(s.remove(path{path_segment::key_of("items"),
                                path_segment::index_of(0)}));  // (3,5)
-    ASSERT_FALSE(s.compact({{5, 3}}));
+    ASSERT_FALSE(s.compact({{5, {3, 0}}}));
     doc t(6);
     ASSERT_FALSE(t.load_snapshot(snapshot_of(s)));
     ASSERT_EQ(dump_of(t), "{\"items\":[]}");
@@ -184,7 +184,7 @@ TEST(BelowFrontierDuplicate, MapRestoreBringsBackHuskedNode) {
     ASSERT_FALSE(s.make_map({}, "a"));  // (1,5)
     ASSERT_FALSE(s.put(keys({"a"}), "x", value(std::int64_t{1})));  // (2,5)
     ASSERT_FALSE(s.remove(keys({"a"})));                             // (3,5)
-    ASSERT_FALSE(s.compact({{5, 3}}));
+    ASSERT_FALSE(s.compact({{5, {3, 0}}}));
     doc t(6);
     ASSERT_FALSE(t.load_snapshot(snapshot_of(s)));
     ASSERT_EQ(dump_of(t), "{}");

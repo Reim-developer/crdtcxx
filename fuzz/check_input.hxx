@@ -29,7 +29,7 @@ inline bool crdt_check_input(const std::uint8_t* data, std::size_t size) {
     if (d.dump(dump)) return false;
     std::vector<std::uint8_t> saved;
     if (d.save(saved)) return false;
-    std::map<std::uint64_t, std::uint64_t> empty_vec;
+    crdt::state_vector empty_vec;
     std::vector<std::uint8_t> inc;
     if (d.save_incremental(empty_vec, inc)) return false;
     if (inc != saved) return false;

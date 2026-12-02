@@ -91,7 +91,9 @@ TEST(Regression004, RestoreNamingSelfOrAncestorIsDropped) {
     // The fuzz input's shape, minimal: a restore naming the root
     // as its own target. On the unfixed code load() never returns.
     crdt::doc d(1);
-    ASSERT_FALSE(d.load(restore_log(7, 0, 0, 0, 0, "x")));
+    // The malformed restore is dropped and the load reports it.
+    EXPECT_EQ(d.load(restore_log(7, 0, 0, 0, 0, "x")),
+              crdt::make_error_code(crdt::errc::bad_data));
     EXPECT_EQ(d.op_count(), 0u);
     EXPECT_EQ(dump(d), "{}");
     // The doc stays usable: a later legit op applies normally.
@@ -107,7 +109,8 @@ TEST(Regression004, RestoreNamingSelfOrAncestorIsDropped) {
         e.make_map({crdt::path_segment::key_of("a")}, "b"));
     EXPECT_EQ(dump(e), "{\"a\":{\"b\":{}}}");
     EXPECT_EQ(e.op_count(), 2u);
-    ASSERT_FALSE(e.load(restore_log(3, 2, 1, 1, 1, "a")));
+    EXPECT_EQ(e.load(restore_log(3, 2, 1, 1, 1, "a")),
+              crdt::make_error_code(crdt::errc::bad_data));
     EXPECT_EQ(e.op_count(), 2u);
     EXPECT_EQ(dump(e), "{\"a\":{\"b\":{}}}");
 }

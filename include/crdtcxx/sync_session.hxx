@@ -80,7 +80,7 @@ public:
     bool converged() const;
 
 private:
-    using vec = std::map<std::uint64_t, std::uint64_t>;
+    using vec = state_vector;
 
     std::error_code start_impl(doc& d);
     std::error_code deliver_impl(doc& d, const std::uint8_t* data,

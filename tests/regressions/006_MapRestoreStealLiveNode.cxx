@@ -97,7 +97,9 @@ TEST(Regression006, RestoreStealingLiveNodeIsDropped) {
                         crdt::path_segment::key_of("b")},
                        "v", crdt::value(42)));
     EXPECT_EQ(d.op_count(), 3u);
-    ASSERT_FALSE(d.load(restore_log(4, 0, 0, 2, 1, "c", 5)));
+    // The stealing restore is dropped and the load reports it.
+    EXPECT_EQ(d.load(restore_log(4, 0, 0, 2, 1, "c", 5)),
+              crdt::make_error_code(crdt::errc::bad_data));
     EXPECT_EQ(d.op_count(), 3u);
     EXPECT_EQ(dump(d), "{\"a\":{\"b\":{\"v\":42}}}");
     // The doc stays usable, through the one true holder only.
@@ -122,7 +124,8 @@ TEST(Regression006, RestoreStealingTombstonedListNodeIsDropped) {
                            crdt::path_segment::index_of(0)}));
     EXPECT_EQ(dump(d), "{\"l\":[]}");
     // The element's node is (2,1): restore it under root "m".
-    ASSERT_FALSE(d.load(restore_log(5, 0, 0, 2, 1, "m", 5)));
+    EXPECT_EQ(d.load(restore_log(5, 0, 0, 2, 1, "m", 5)),
+              crdt::make_error_code(crdt::errc::bad_data));
     EXPECT_EQ(dump(d), "{\"l\":[]}");
     // Undo the remove: the node comes back under the list only.
     ASSERT_FALSE(d.undo());

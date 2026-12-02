@@ -39,8 +39,8 @@ std::vector<std::uint8_t> snapshot(crdt::doc& d) {
     return out;
 }
 
-std::map<std::uint64_t, std::uint64_t> vec(crdt::doc& d) {
-    std::map<std::uint64_t, std::uint64_t> out;
+crdt::state_vector vec(crdt::doc& d) {
+    crdt::state_vector out;
     EXPECT_FALSE(d.state_vector(out));
     return out;
 }
@@ -94,7 +94,7 @@ TEST(Snapshot, TextElementScalarRejected) {
     crdt::doc a(1);
     build_mixed(a);
     const std::string before = dump(a);
-    const std::map<std::uint64_t, std::uint64_t> vec_before = vec(a);
+    const crdt::state_vector vec_before = vec(a);
     const std::size_t ops_before = a.op_count();
     EXPECT_EQ(a.load_snapshot(crash), kBadData);
     EXPECT_EQ(dump(a), before);

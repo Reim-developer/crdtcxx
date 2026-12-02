@@ -145,7 +145,7 @@ TEST(SyncSession, SnapshotFallbackForLaggingPeer) {
     // to a snapshot.
     for (int i = 0; i < 50; ++i)
         ASSERT_FALSE(alice.put({}, "rev", crdt::value{std::int64_t{i}}));
-    std::map<std::uint64_t, std::uint64_t> frontier;
+    crdt::state_vector frontier;
     ASSERT_FALSE(alice.state_vector(frontier));
     ASSERT_FALSE(alice.compact(frontier));
     ASSERT_FALSE(bob.put({}, "tag", crdt::value{"urgent"}));
@@ -260,7 +260,7 @@ TEST(SyncSession, StaleSnapshotReannounces) {
     ASSERT_FALSE(alice.save(full));
     ASSERT_FALSE(bob.load(full));
     ASSERT_FALSE(bob.put({}, "note", crdt::value{"v2"}));
-    std::map<std::uint64_t, std::uint64_t> frontier;
+    crdt::state_vector frontier;
     ASSERT_FALSE(bob.state_vector(frontier));
     ASSERT_FALSE(bob.compact(frontier));
 

@@ -24,8 +24,8 @@ std::vector<std::uint8_t> save(crdt::doc& d) {
     return out;
 }
 
-std::map<std::uint64_t, std::uint64_t> vec(crdt::doc& d) {
-    std::map<std::uint64_t, std::uint64_t> out;
+crdt::state_vector vec(crdt::doc& d) {
+    crdt::state_vector out;
     EXPECT_FALSE(d.state_vector(out));
     return out;
 }
@@ -101,7 +101,7 @@ TEST(Sync, OutOfOrderDeliveryBuffers) {
     EXPECT_FALSE(b.insert(k("l"), 1, crdt::value{"y"}));
     // C receives ONLY b's own op (pretend it already has a's ops).
     std::vector<std::uint8_t> only_b;
-    EXPECT_FALSE(b.save_incremental({{1, 2}}, only_b));
+    EXPECT_FALSE(b.save_incremental({{1, {2, 0}}}, only_b));
     EXPECT_FALSE(c.load(only_b));
     EXPECT_EQ(c.pending_count(), 1u);  // insert waits for the list
     EXPECT_EQ(c.op_count(), 0u);
@@ -128,7 +128,7 @@ TEST(Sync, RemoveForMissingElementBuffers) {
     // c receives ONLY b's remove (actor 2's op): the list node is
     // there, but the element it targets has never arrived.
     std::vector<std::uint8_t> only_remove;
-    EXPECT_FALSE(b.save_incremental({{1, 2}, {2, 0}}, only_remove));
+    EXPECT_FALSE(b.save_incremental({{1, {2, 0}}, {2, {0, 0}}}, only_remove));
     EXPECT_FALSE(c.load(only_remove));
     EXPECT_EQ(c.pending_count(), 1u);  // remove waits for the element
     EXPECT_EQ(c.op_count(), 1u);       // only the make_list applied

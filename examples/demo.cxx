@@ -60,7 +60,7 @@ int main() {
 
     // Incremental sync both ways: each side sends only what the other
     // has not seen yet (the state vector says what the peer already has).
-    std::map<std::uint64_t, std::uint64_t> alice_vec, bob_vec;
+    crdt::state_vector alice_vec, bob_vec;
     if (!check(alice.state_vector(alice_vec), "state_vector")) return 1;
     if (!check(bob.state_vector(bob_vec), "state_vector")) return 1;
     std::vector<std::uint8_t> to_bob, to_alice;

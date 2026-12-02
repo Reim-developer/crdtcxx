@@ -117,7 +117,7 @@ doc husked_map_doc() {
     EXPECT_FALSE(s.make_map({}, "m"));  // (1,6)
     EXPECT_FALSE(s.put({"m"}, "x", value(std::int64_t{1})));  // (2,6)
     EXPECT_FALSE(s.remove({"m"}));                            // (3,6)
-    EXPECT_FALSE(s.compact({{6, 3}}));
+    EXPECT_FALSE(s.compact({{6, {3, 0}}}));
     return s;
 }
 
@@ -274,7 +274,7 @@ TEST(GroupedHuskRestore, GroupedCreatorWithRehomedHusk) {
         ASSERT_FALSE(tx.commit());
     }
     ASSERT_FALSE(t.remove({"m"}));  // (3,5)
-    ASSERT_FALSE(t.compact({{5, 3}}));
+    ASSERT_FALSE(t.compact({{5, {3, 0}}}));
     auto rs_b = hdr(1);
     op_head(rs_b, 4, 9, 9);  // map_restore at b
     oid(rs_b, 0, 0);
@@ -287,7 +287,7 @@ TEST(GroupedHuskRestore, GroupedCreatorWithRehomedHusk) {
     oid(rm_b, 0, 0);
     keyb(rm_b, "b");
     ASSERT_FALSE(t.load(rm_b));
-    ASSERT_FALSE(t.compact({{5, 3}, {9, 5}}));
+    ASSERT_FALSE(t.compact({{5, {3, 0}}, {9, {5, 0}}}));
     ASSERT_EQ(dump_of(t), "{}");
     // The original transaction arrives again, below the
     // frontier: the creator's effect is absent (the node is a
@@ -327,7 +327,7 @@ TEST(GroupedHuskRestore, PrunedAbsentNodeNoopsOnSnapshotDoc) {
     doc s(1);
     ASSERT_FALSE(s.put_counter({}, "n"));        // (1,1)
     ASSERT_FALSE(s.put({}, "n", value(5)));      // (2,1): counter orphaned
-    ASSERT_FALSE(s.compact({{1, 2}}));           // (1,1) dropped, pruned
+    ASSERT_FALSE(s.compact({{1, {2, 0}}}));           // (1,1) dropped, pruned
     std::vector<std::uint8_t> snap;
     ASSERT_FALSE(s.snapshot(snap));
     doc t(2);
@@ -361,7 +361,7 @@ TEST(GroupedHuskRestore, ListRestoreThenPutOnSnapshotDoc) {
     ASSERT_FALSE(s.make_list({}, "items"));        // (1,6)
     ASSERT_FALSE(s.make_map_at({"items"}, 0));     // (2,6)
     ASSERT_FALSE(s.remove({"items", std::size_t{0}}));  // (3,6)
-    ASSERT_FALSE(s.compact({{6, 3}}));
+    ASSERT_FALSE(s.compact({{6, {3, 0}}}));
     doc t(7);
     ASSERT_FALSE(t.load_snapshot(snapshot_of(s)));
     ASSERT_EQ(dump_of(t), "{\"items\":[]}");

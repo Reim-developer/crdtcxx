@@ -47,7 +47,7 @@ inline bool crdt_check_snapshot(const std::uint8_t* data,
     if (busy.put({}, "seed", crdt::value{"x"})) return false;
     if (busy.put_counter({}, "n")) return false;
     if (busy.increment({"n"}, 5)) return false;
-    std::map<std::uint64_t, std::uint64_t> frontier;
+    crdt::state_vector frontier;
     if (busy.state_vector(frontier)) return false;
     if (busy.compact(frontier)) return false;
     if (busy.put({}, "after", crdt::value{std::int64_t{1}}))

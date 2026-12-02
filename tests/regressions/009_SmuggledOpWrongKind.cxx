@@ -91,7 +91,9 @@ TEST(Regression009, SmuggledOpReusingNodeAsWrongKindIsDropped) {
 
     // The smuggled map_put would reuse that list node as a map.
     // On the unfixed code it applies and "m" renders as a list.
-    ASSERT_FALSE(e.load(smuggled_log()));
+    // The smuggled op is dropped and the load reports it.
+    EXPECT_EQ(e.load(smuggled_log()),
+              crdt::make_error_code(crdt::errc::bad_data));
     EXPECT_EQ(e.op_count(), 0u);
     EXPECT_EQ(dump(e), "{\"a\":[]}");
 

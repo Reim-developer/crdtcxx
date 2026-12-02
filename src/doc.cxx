@@ -301,6 +301,15 @@ struct doc::impl {
     // after a snapshot load). The next locally issued op names
     // it as its chain predecessor.
     std::uint64_t own_last_ = 0;
+    // Hash of that same op (0 when there is none, or when it
+    // arrived through a pre-hash snapshot frontier).
+    std::uint64_t own_last_hash_ = 0;
+    // Per-actor chain heads: the latest applied op per actor,
+    // seeded from the pruned frontier and advanced by record()
+    // for every applied op. This is the state vector, kept
+    // incrementally because the chain check consults the head
+    // for every op it validates.
+    std::map<std::uint64_t, detail::chain_head> heads_;
     // Applied ops, by (lamport, actor). Kept as a std::map on purpose:
     // save() iterates it, and the sorted order is what makes two
     // replicas' saved bytes identical (the convergence test checks
@@ -316,6 +325,11 @@ struct doc::impl {
     detail::flat_map<detail::op_id, detail::node*, detail::op_id_hash> nodes_;
     std::vector<detail::op> pending_;
     std::unordered_set<detail::op_id, detail::op_id_hash> pending_ids_;
+    // Set when ingest or its pending retry drops an op or group
+    // as malformed (a forked chain link, a corrupt member):
+    // ingest_ops reports it as bad_data so a corrupt stream is
+    // visible to the caller instead of silently absorbed.
+    bool dropped_malformed_ = false;
 
     // Groups received in part: group id -> {size, held, satisfied}.
     // A grouped op is buffered in pending_ (never applied alone);
@@ -337,12 +351,12 @@ struct doc::impl {
     };
     std::map<detail::op_id, group_state> groups_;
 
-    // The pruned frontier: actor -> highest lamport whose effects
-    // are already reflected in the materialized state (from
+    // The pruned frontier: actor -> chain head whose effects are
+    // already reflected in the materialized state (from
     // compact() or a loaded snapshot). Ops at or below it are
     // duplicates when they arrive (see doc::load). Empty — all
     // zeros — until the doc is compacted or loaded from a snapshot.
-    std::map<std::uint64_t, std::uint64_t> pruned_frontier_;
+    std::map<std::uint64_t, detail::chain_head> pruned_frontier_;
     // Generation: bumped by compact() and load_snapshot(). The
     // transaction's fast path trusts the staging validation only
     // while the op count AND the generation are unchanged —
@@ -823,6 +837,7 @@ struct doc::impl {
         o.kind = kind;
         o.id = {next_lamport(), actor_id};
         o.prev_lamport = own_last_;
+        o.prev_hash = own_last_hash_;
         return o;
     }
 
@@ -830,17 +845,30 @@ struct doc::impl {
         // The op is moved, never copied: its key string and payload
         // string (when heap-allocated) transfer into the log node.
         // Callers apply first, then record, and never read the op
-        // again, so the move is safe everywhere. (A per-actor clock
-        // cache was tried here and reverted: the std::map touch cost
-        // ~130 ns per recorded op — a cold heap line on the mutation
-        // path — while state_vector() is called once per sync round,
-        // so the cache cost more than it saved. state_vector() stays
-        // an O(log size) scan.)
+        // again, so the move is safe everywhere. The hash is
+        // (re)computed here so every logged op carries the hash
+        // of its final fields — for a wire op this reproduces
+        // the verified record hash; for a local op it seals the
+        // fields the mutation path filled in.
+        o.hash = detail::compute_op_hash(o);
         const detail::op_id id = o.id;
+        const std::uint64_t hash = o.hash;
         log_.emplace(id, std::move(o));
         if (id.lamport > clock) clock = id.lamport;
-        if (id.actor == actor_id && id.lamport > own_last_)
+        detail::chain_head& head = heads_[id.actor];
+        if (id.lamport > head.lamport) head = {id.lamport, hash};
+        if (id.actor == actor_id && id.lamport > own_last_) {
             own_last_ = id.lamport;
+            own_last_hash_ = hash;
+        }
+    }
+
+    // The chain head an op from `actor` must build on: the
+    // actor's latest applied op, or {0, 0} for an actor this
+    // doc has never applied an op from.
+    detail::chain_head chain_head_for(std::uint64_t actor) const {
+        const auto it = heads_.find(actor);
+        return it == heads_.end() ? detail::chain_head{} : it->second;
     }
 
     // Encode the whole op log (see doc::save). The transaction's
@@ -1115,10 +1143,11 @@ struct doc::impl {
                          std::unordered_set<detail::op_id, detail::op_id_hash>,
                          detail::op_id_hash>
             elements;
-        // Lamport of the last member validated into the overlay:
+        // Head of the last member validated into the overlay:
         // a member's chain predecessor is the previous member,
-        // so the chain check accepts exactly this lamport.
+        // so the chain check builds on exactly this head.
         std::uint64_t chain_lamport = 0;
+        std::uint64_t chain_hash = 0;
     };
 
     // Resolves a node's kind and (when it lives in the real table)
@@ -1246,27 +1275,61 @@ struct doc::impl {
     // always returns a real node.
     std::error_code validate_op(const detail::op& o, const group_overlay* ov,
                                 detail::node** resolved = nullptr) {
-        // The chain check comes first, even for ops into pruned
-        // nodes: recording an op ahead of its actor's
-        // predecessor would break the chain-prefix property the
-        // state vector relies on. The predecessor is satisfied
-        // when it is in the log, at or below the pruned
-        // frontier, or the previous member of this group.
-        if (o.prev_lamport != 0) {
-            const auto fit = pruned_frontier_.find(o.id.actor);
-            const std::uint64_t f =
-                fit == pruned_frontier_.end() ? 0 : fit->second;
-            const bool chained =
-                o.prev_lamport <= f ||
-                log_.find(detail::op_id{o.prev_lamport, o.id.actor}) !=
-                    log_.end() ||
-                (ov != nullptr && ov->chain_lamport == o.prev_lamport);
-            if (!chained) return make_error_code(errc::not_found);
-        }
         // The node this op acts on: the parent for map/list/text
         // ops, the counter itself for counter_inc.
         const detail::op_id& acted =
             o.kind == detail::op_kind::counter_inc ? o.target : o.parent;
+        // The chain check comes first, even for ops into pruned
+        // nodes: recording an op anywhere but on top of its
+        // actor's chain head would break the chain-prefix
+        // property the state vector relies on. The predecessor
+        // must be the head exactly — lamport and, when both are
+        // known, hash. A predecessor above the head is a missing
+        // dependency (the op buffers); a predecessor below the
+        // head, or at the head's lamport with a different hash,
+        // is a fork: the stream already passed that point with
+        // a different op, so this op can never apply and is
+        // malformed. A chained op naming no predecessor (an
+        // actor's first op, or a re-saved legacy op) applies
+        // only above the head; a snapshot exchange repairs the
+        // divergence if such an op was in fact forged (see
+        // save_incremental's ancestor walk). Unchained legacy
+        // ops (version 1 logs carry no predecessor) skip the
+        // check entirely: they have no chain position to verify,
+        // and every replica treats the same legacy stream the
+        // same way, so convergence is preserved.
+        // Ops at or below the pruned frontier skip the check:
+        // their chain position is spent (the frontier certifies
+        // the prefix was applied where the frontier state was
+        // built), and ingest treats them as absorbed except the
+        // two exempt shapes that must still apply — an op acting
+        // on a pruned node (a state no-op) and a creation op for
+        // a husked node (materializes it at its husk holder;
+        // bad_node_creation below verifies the holder, so a
+        // forged creator naming a live holder is still rejected
+        // there). See below_frontier_exempt.
+        {
+            const auto fit = pruned_frontier_.find(o.id.actor);
+            const std::uint64_t frontier =
+                fit == pruned_frontier_.end() ? 0 : fit->second.lamport;
+            const bool absorbed = o.id.lamport <= frontier;
+            if (!absorbed && o.chained) {
+                detail::chain_head head = chain_head_for(o.id.actor);
+                if (ov != nullptr && ov->chain_lamport != 0)
+                    head = {ov->chain_lamport, ov->chain_hash};
+                if (o.prev_lamport == 0) {
+                    if (o.id.lamport <= head.lamport)
+                        return make_error_code(errc::invalid_argument);
+                } else if (o.prev_lamport > head.lamport) {
+                    return make_error_code(errc::not_found);
+                } else if (o.prev_lamport < head.lamport) {
+                    return make_error_code(errc::invalid_argument);
+                } else if (o.prev_hash != 0 && head.hash != 0 &&
+                           o.prev_hash != head.hash) {
+                    return make_error_code(errc::invalid_argument);
+                }
+            }
+        }
         // A pruned node is gone: the op's effect is invisible, so
         // it validates as a no-op. Only the checks that do not need
         // the node's contents still apply — a text_insert must
@@ -1454,7 +1517,7 @@ struct doc::impl {
                             const std::uint64_t frontier =
                                 fit == pruned_frontier_.end()
                                     ? 0
-                                    : fit->second;
+                                    : fit->second.lamport;
                             if (el->id.lamport > frontier &&
                                 (o.data.tag != el->scalar.tag ||
                                  o.data.scalar != el->scalar.scalar))
@@ -1571,6 +1634,7 @@ struct doc::impl {
     // may write into it). Later members validate against it.
     void overlay_add(group_overlay& ov, const detail::op& o) {
         ov.chain_lamport = o.id.lamport;
+        ov.chain_hash = o.hash;
         switch (o.kind) {
             case detail::op_kind::map_put: {
                 detail::node::kind kind;
@@ -1889,7 +1953,7 @@ struct doc::impl {
                         const auto fit =
                             pruned_frontier_.find(el->id.actor);
                         const std::uint64_t frontier =
-                            fit == pruned_frontier_.end() ? 0 : fit->second;
+                            fit == pruned_frontier_.end() ? 0 : fit->second.lamport;
                         if (el->id.lamport <= frontier) el->scalar = o.data;
                     }
                     // A husk with a non-container tag cannot reach
@@ -2246,7 +2310,9 @@ struct doc::impl {
         std::vector<char> skip(idxs.size(), 0);
         for (std::size_t pos = 0; pos < idxs.size(); ++pos) {
             const detail::op& m = pending_[idxs[pos]];
-            if (below_frontier(m.id) && effect_present(m)) {
+            if (below_frontier(m.id) &&
+                (effect_present(m) ||
+                 (m.chained && !below_frontier_exempt(m)))) {
                 skip[pos] = 1;
                 overlay_add(ov, m);
                 continue;
@@ -2255,6 +2321,7 @@ struct doc::impl {
             if (ec == make_error_code(errc::not_found)) return false;
             if (ec) {
                 erase_group(gid, idxs);
+                dropped_malformed_ = true;
                 return true;
             }
             overlay_add(ov, m);
@@ -2352,8 +2419,37 @@ struct doc::impl {
     // state already (see doc::load).
     bool below_frontier(const detail::op_id& id) const {
         const auto fit = pruned_frontier_.find(id.actor);
-        const std::uint64_t f = fit == pruned_frontier_.end() ? 0 : fit->second;
+        const std::uint64_t f = fit == pruned_frontier_.end() ? 0 : fit->second.lamport;
         return id.lamport <= f;
+    }
+
+    // True when a below-frontier op must still apply instead of
+    // being treated as absorbed: an op acting on a pruned node
+    // (it records its created node as pruned, so later ops into
+    // that node resolve), and a creation op for a husked node
+    // (it materializes the node at its husk holder and carries
+    // the holder entry's LWW update). Every other chained op at
+    // or below the frontier is absorbed territory: the frontier
+    // certifies the actor's chain prefix up to that lamport was
+    // applied where the frontier state was built, so the op is
+    // either that prefix's own op (its effect is in the state,
+    // or a later op superseded it) or a forgery reusing a spent
+    // chain position — and a forgery must not apply, because
+    // the log no longer holds the honest op to conflict with.
+    bool below_frontier_exempt(const detail::op& o) {
+        const detail::op_id& acted =
+            o.kind == detail::op_kind::counter_inc ? o.target : o.parent;
+        if (is_pruned(acted)) return true;
+        if (o.kind == detail::op_kind::map_put ||
+            o.kind == detail::op_kind::list_insert) {
+            detail::node::kind want;
+            if (node_kind_for_tag(o.data.tag, want)) {
+                detail::node* n = find_node_any(o.id);
+                return husk_ids_.find(o.id) != husk_ids_.end() ||
+                       (n != nullptr && n->dropped_husk);
+            }
+        }
+        return false;
     }
 
     // True when a below-frontier op's effect is already in the
@@ -2489,6 +2585,7 @@ struct doc::impl {
                 } else if (ec == make_error_code(errc::invalid_argument)) {
                     pending_ids_.erase(it->id);
                     it = pending_.erase(it);  // malformed: drop
+                    dropped_malformed_ = true;
                 } else {
                     ++it;  // still missing a dependency
                 }
@@ -2503,16 +2600,45 @@ struct doc::impl {
     // apply and record the rest, buffer ops whose dependencies
     // are missing, then retry everything pending. Used by
     // doc::load and by load_snapshot's replay of the ops the
-    // snapshot does not cover.
-    void ingest_ops(std::vector<detail::op>& ops) {
+    // snapshot does not cover. Returns bad_data when the batch
+    // carries a different op under an id this doc already holds
+    // (nothing is ingested then), or when an op or group had to
+    // be dropped as malformed along the way (ops before it may
+    // have applied).
+    std::error_code ingest_ops(std::vector<detail::op>& ops) {
+        dropped_malformed_ = false;
+        // Identity pre-scan: an op id names one op forever, so
+        // the same id with a different hash — in the log, in
+        // pending, or at the pruned frontier's head — means the
+        // stream was corrupted or forked. Reject the batch
+        // whole rather than guess which copy is real.
+        std::unordered_map<detail::op_id, std::uint64_t,
+                           detail::op_id_hash>
+            pending_hashes;
+        pending_hashes.reserve(pending_.size());
+        for (const detail::op& p : pending_)
+            pending_hashes.emplace(p.id, p.hash);
+        for (const detail::op& o : ops) {
+            const auto lit = log_.find(o.id);
+            if (lit != log_.end() && lit->second.hash != o.hash)
+                return make_error_code(errc::bad_data);
+            const auto pit = pending_hashes.find(o.id);
+            if (pit != pending_hashes.end() && pit->second != o.hash)
+                return make_error_code(errc::bad_data);
+            const auto fit = pruned_frontier_.find(o.id.actor);
+            if (fit != pruned_frontier_.end() &&
+                o.id.lamport == fit->second.lamport &&
+                fit->second.hash != 0 && o.hash != fit->second.hash)
+                return make_error_code(errc::bad_data);
+        }
         for (detail::op& o : ops) {
             if (o.id.lamport > clock) clock = o.id.lamport;
             if (log_.find(o.id) != log_.end()) continue;
             if (pending_ids_.find(o.id) != pending_ids_.end()) continue;
-            // An op at or below the pruned frontier whose effect
-            // is already in the state is a duplicate: the
-            // frontier state (a snapshot, or compact's retained
-            // state) carries its effect, and peers behind the
+            // An op at or below the pruned frontier is absorbed:
+            // the frontier state (a snapshot, or compact's
+            // retained state) already reflects the actor's chain
+            // prefix up to that lamport, and peers behind the
             // frontier are caught up by snapshot, so the op is
             // never needed from the log again. Skipping it also
             // avoids re-applying a creation op, which would
@@ -2523,19 +2649,24 @@ struct doc::impl {
             // effect a snapshot already reflected: the log is
             // the replication source for peers above the
             // frontier, and apply is idempotent for such
-            // re-deliveries. An op whose effect is NOT in the
-            // state falls through and applies or buffers
-            // normally, even below the frontier: a husked
-            // node's creation op also carries its holder
-            // entry's LWW update, and skipping it would leave
-            // the entry winner behind the one replicas that
-            // applied it computed.
+            // re-deliveries. Two shapes still fall through and
+            // apply below the frontier (below_frontier_exempt):
+            // an op acting on a pruned node, and a husked
+            // node's creation op, which also carries its holder
+            // entry's LWW update — skipping it would leave the
+            // entry winner behind the one replicas that
+            // applied it computed. Unchained legacy ops keep
+            // the older rule (skip only when the effect is
+            // present): a version 1 stream has no chain prefix
+            // to certify, so a below-frontier legacy op may be
+            // filling a genuine gap.
             {
                 const auto pit = pruned_frontier_.find(o.id.actor);
                 const std::uint64_t frontier_for_actor =
-                    pit == pruned_frontier_.end() ? 0 : pit->second;
+                    pit == pruned_frontier_.end() ? 0 : pit->second.lamport;
                 if (o.id.lamport <= frontier_for_actor &&
-                    effect_present(o)) {
+                    (effect_present(o) ||
+                     (o.chained && !below_frontier_exempt(o)))) {
                     if (o.group_lamport == 0) continue;
                     const detail::op_id gid = detail::group_id(o);
                     auto git = groups_.find(gid);
@@ -2581,6 +2712,7 @@ struct doc::impl {
                 record(std::move(o));
             } else if (ec == make_error_code(errc::invalid_argument)) {
                 // Malformed op: drop it. It can never apply anywhere.
+                dropped_malformed_ = true;
             } else {
                 // The op is moved, never copied (it holds a
                 // unique_ptr for text_delete targets); capture the
@@ -2593,24 +2725,18 @@ struct doc::impl {
             }
         }
         retry_pending();
+        return dropped_malformed_ ? make_error_code(errc::bad_data)
+                                  : std::error_code{};
     }
 
-    // The doc's state vector: the pruned frontier merged with
-    // the log's per-actor maxima. A maximum is a sound coverage
-    // claim because ops chain per actor (each op names its
-    // actor's previous op, and an op applies only once its
-    // predecessor has): the applied set per actor is always a
-    // chain prefix, so every op at or below the maximum is
-    // reflected here.
-    void current_vector(
-        std::map<std::uint64_t, std::uint64_t>& out) const {
-        out = pruned_frontier_;
-        for (const auto& [id, o] : log_) {
-            (void)o;
-            std::uint64_t& v = out[id.actor];
-            if (id.lamport > v) v = id.lamport;
-        }
-    }
+    // The doc's state vector: the per-actor chain heads. A head
+    // is a sound coverage claim because ops chain per actor
+    // (each op names its actor's previous op and applies only
+    // on top of it): the applied set per actor is always one
+    // chain prefix, so every op at or below the head is
+    // reflected here, and the head's hash pins which op sits
+    // at the tip.
+    void current_vector(crdt::state_vector& out) const { out = heads_; }
 
     // One step of a patch path chain for the node `cur`: the
     // segment locating it under its holder, and the holder's id.
@@ -2801,10 +2927,11 @@ struct doc::impl {
     // visible node is kept whole.
     void drop_tombstoned_subtrees(
         const detail::flat_set<detail::op_id, detail::op_id_hash>& reachable,
-        const std::map<std::uint64_t, std::uint64_t>& frontier) {
+        const crdt::state_vector& frontier) {
         const auto below = [&](const detail::op_id& id) {
             const auto fit = frontier.find(id.actor);
-            const std::uint64_t f = fit == frontier.end() ? 0 : fit->second;
+            const std::uint64_t f =
+                fit == frontier.end() ? 0 : fit->second.lamport;
             return id.lamport <= f;
         };
         std::vector<detail::node*> roots;
@@ -2918,10 +3045,11 @@ struct doc::impl {
     // in the table, so it applies instead of waiting forever.
     // The version bump invalidates the lazy subtree-count caches.
     void drop_leaf_tombstones(
-        const std::map<std::uint64_t, std::uint64_t>& frontier) {
+        const crdt::state_vector& frontier) {
         const auto below = [&](const detail::op_id& id) {
             const auto fit = frontier.find(id.actor);
-            const std::uint64_t f = fit == frontier.end() ? 0 : fit->second;
+            const std::uint64_t f =
+                fit == frontier.end() ? 0 : fit->second.lamport;
             return id.lamport <= f;
         };
         std::vector<std::pair<detail::node*, detail::node::list_element*>>
@@ -2968,30 +3096,52 @@ struct doc::impl {
     // Prune the op log and tombstoned nodes against a frontier the
     // app asserts is stable. Validates first: a frontier entry
     // beyond this doc's state vector for that actor (including an
-    // actor this doc has never seen) is invalid_argument, and
-    // nothing is pruned. The frontier is merged into the pruned
-    // frontier first, so a second compact with a lower frontier
-    // still prunes everything below the merged one.
-    std::error_code compact(
-        const std::map<std::uint64_t, std::uint64_t>& stable_frontier) {
-        std::map<std::uint64_t, std::uint64_t> vec;
-        current_vector(vec);
-        for (const auto& [actor, lamport] : stable_frontier) {
+    // actor this doc has never seen), naming a lamport that is
+    // not a position on the actor's chain, or carrying a hash
+    // that disagrees with the op at that position is
+    // invalid_argument, and nothing is pruned. The frontier is
+    // merged into the pruned frontier first, so a second compact
+    // with a lower frontier still prunes everything below the
+    // merged one.
+    std::error_code compact(const crdt::state_vector& stable_frontier) {
+        // Resolve every entry to the head this doc actually holds
+        // at that lamport, so the merged frontier carries verified
+        // hashes even when the caller named only lamports.
+        crdt::state_vector resolved;
+        for (const auto& [actor, want] : stable_frontier) {
             if (actor == 0) return make_error_code(errc::invalid_argument);
-            const auto it = vec.find(actor);
-            const std::uint64_t have = it == vec.end() ? 0 : it->second;
-            if (lamport > have)
+            if (want.lamport == 0) continue;
+            const detail::chain_head have = chain_head_for(actor);
+            if (want.lamport > have.lamport)
                 return make_error_code(errc::invalid_argument);
+            detail::chain_head at = have;
+            if (want.lamport < have.lamport) {
+                const auto oit = log_.find({want.lamport, actor});
+                if (oit != log_.end()) {
+                    at = {want.lamport, oit->second.hash};
+                } else {
+                    const auto fit = pruned_frontier_.find(actor);
+                    if (fit == pruned_frontier_.end() ||
+                        want.lamport > fit->second.lamport)
+                        return make_error_code(errc::invalid_argument);
+                    at = {want.lamport,
+                          want.lamport == fit->second.lamport
+                              ? fit->second.hash
+                              : 0};
+                }
+            }
+            if (want.hash != 0 && at.hash != 0 && want.hash != at.hash)
+                return make_error_code(errc::invalid_argument);
+            resolved[actor] = at;
         }
-        for (const auto& [actor, lamport] : stable_frontier) {
-            if (lamport == 0) continue;
-            std::uint64_t& v = pruned_frontier_[actor];
-            if (lamport > v) v = lamport;
+        for (const auto& [actor, head] : resolved) {
+            detail::chain_head& v = pruned_frontier_[actor];
+            if (head.lamport > v.lamport) v = head;
         }
         const auto below = [&](const detail::op_id& id) {
             const auto fit = pruned_frontier_.find(id.actor);
             const std::uint64_t f =
-                fit == pruned_frontier_.end() ? 0 : fit->second;
+                fit == pruned_frontier_.end() ? 0 : fit->second.lamport;
             return id.lamport <= f;
         };
         // The prune set: ops below the frontier. A group is pruned
@@ -3323,6 +3473,7 @@ struct doc::impl {
         for (const detail::snapshot_node& sn : data.nodes)
             if (sn.husk) find_node(sn.id)->dropped_husk = true;
         pruned_frontier_ = data.frontier;
+        heads_ = data.frontier;
         for (const detail::op_id& id : data.pruned)
             pruned_nodes_.insert(id);
         // The chain continues from the snapshot's coverage of
@@ -3330,10 +3481,13 @@ struct doc::impl {
         // the frontier then raises own_last_ back to this
         // actor's real tip, so the chain never forks.
         const auto own_fit = data.frontier.find(actor_id);
-        own_last_ = own_fit == data.frontier.end() ? 0 : own_fit->second;
+        own_last_ =
+            own_fit == data.frontier.end() ? 0 : own_fit->second.lamport;
+        own_last_hash_ =
+            own_fit == data.frontier.end() ? 0 : own_fit->second.hash;
         clock = clock_floor;
-        for (const auto& [actor, lamport] : data.frontier)
-            if (lamport > clock) clock = lamport;
+        for (const auto& [actor, head] : data.frontier)
+            if (head.lamport > clock) clock = head.lamport;
     }
 
     // Build a doc holding the same visible state, for transaction
@@ -3445,6 +3599,8 @@ struct doc::impl {
         detail::op o;
         o.kind = detail::op_kind::text_insert;
         o.id = {clock + n, actor_id};
+        o.prev_lamport = own_last_;
+        o.prev_hash = own_last_hash_;
         o.parent = node->id;
         o.after = index == 0
                       ? detail::k_root_id
@@ -3637,17 +3793,7 @@ struct doc::impl {
             if (id != detail::k_root_id) created.push_back(id);
         }
         if (created.size() < 2) return std::error_code{};
-        const std::uint64_t group_lamport = created[0].lamport;
-        const std::uint32_t size =
-            static_cast<std::uint32_t>(created.size());
-        for (const detail::op_id& id : created) {
-            const auto found = log_.find(id);
-            if (found == log_.end())
-                return make_error_code(errc::internal_error);
-            found->second.group_lamport = group_lamport;
-            found->second.group_size = size;
-        }
-        return std::error_code{};
+        return tag_group(created);
     }
 
     // -- undo / redo --
@@ -3714,17 +3860,36 @@ struct doc::impl {
     // Tag a set of just-created ops as one group, so peers see them
     // atomically. `created` are the op ids, in apply order; the first
     // member's lamport is the group id. Only called with >= 2 ops.
+    // The tag is part of each member's hashed record, so tagging
+    // re-seals the members' hash chain in order: each member after
+    // the first re-points its prev_hash at the previous member's
+    // new hash, and the actor's head follows the last member.
     std::error_code tag_group(const std::vector<detail::op_id>& created) {
         const std::uint64_t group_lamport = created[0].lamport;
         const std::uint32_t size =
             static_cast<std::uint32_t>(created.size());
+        std::uint64_t prev_hash = 0;
+        std::uint64_t prev_lamport = 0;
+        bool first = true;
         for (const detail::op_id& id : created) {
             const auto found = log_.find(id);
             if (found == log_.end())
                 return make_error_code(errc::internal_error);
-            found->second.group_lamport = group_lamport;
-            found->second.group_size = size;
+            detail::op& o = found->second;
+            o.group_lamport = group_lamport;
+            o.group_size = size;
+            if (!first) {
+                o.prev_lamport = prev_lamport;
+                o.prev_hash = prev_hash;
+            }
+            o.hash = detail::compute_op_hash(o);
+            prev_lamport = o.id.lamport;
+            prev_hash = o.hash;
+            first = false;
         }
+        const detail::op_id last = created.back();
+        heads_[last.actor] = {last.lamport, prev_hash};
+        if (last.actor == actor_id) own_last_hash_ = prev_hash;
         return std::error_code{};
     }
 
@@ -4445,6 +4610,12 @@ struct doc::impl {
         created.reserve(inverses.size());
         for (std::size_t k = 0; k < inverses.size(); ++k) {
             detail::op& inv = inverses[k];
+            // Pass one built every inverse against the same chain
+            // head; re-point each at the head the previous
+            // inverse's record just made, so the inverses chain
+            // onto each other in apply order.
+            inv.prev_lamport = own_last_;
+            inv.prev_hash = own_last_hash_;
             if (inv.kind == detail::op_kind::text_delete &&
                 redos[k].undo.kind == detail::op_kind::text_insert) {
                 // Record what the delete is about to remove, before
@@ -4514,6 +4685,11 @@ struct doc::impl {
         created.reserve(forwards.size());
         for (std::size_t k = 0; k < forwards.size(); ++k) {
             detail::op& fwd = forwards[k];
+            // As in undo(): pass one built every forward op
+            // against the same chain head; re-point each at the
+            // head the previous forward's record just made.
+            fwd.prev_lamport = own_last_;
+            fwd.prev_hash = own_last_hash_;
             if (const std::error_code ec = apply_op(fwd, false); ec) {
                 // A guard that passed and an apply that fails is an
                 // internal bug. Push the partial undo step (the
@@ -4779,8 +4955,7 @@ std::error_code doc::dump(std::string& out) const {
     });
 }
 
-std::error_code doc::state_vector(
-    std::map<std::uint64_t, std::uint64_t>& out) const {
+std::error_code doc::state_vector(crdt::state_vector& out) const {
     return guard([&] {
         if (!impl_) return make_error_code(errc::internal_error);
         impl_->current_vector(out);
@@ -4796,30 +4971,126 @@ std::error_code doc::save(std::vector<std::uint8_t>& out) const {
     });
 }
 
-std::error_code doc::save_incremental(
-    const std::map<std::uint64_t, std::uint64_t>& since,
-    std::vector<std::uint8_t>& out) const {
+std::error_code doc::save_incremental(const crdt::state_vector& since,
+                                      std::vector<std::uint8_t>& out) const {
     return guard([&] {
         if (!impl_) return make_error_code(errc::internal_error);
-        // A peer behind the pruned frontier cannot be caught up
-        // from the log: the ops it is missing are gone. It needs a
-        // snapshot instead — and nothing is written here.
-        for (const auto& [actor, lamport] : impl_->pruned_frontier_) {
-            const auto it = since.find(actor);
-            const std::uint64_t have = it == since.end() ? 0 : it->second;
-            if (have < lamport) {
+        // Walk each actor's chain from this doc's head down to
+        // the peer's head, collecting the ops above it. The peer
+        // can be caught up from the log only when its head is on
+        // this doc's chain: the walk reaches an op with the
+        // peer's lamport whose hash agrees (a hash of 0 on either
+        // side names only the lamport and is accepted on it).
+        // Otherwise the peer is behind the pruned frontier or
+        // the streams forked — it needs a snapshot instead, and
+        // nothing is written here. A peer ahead of this doc (its
+        // head above mine) collects nothing: the peer drives its
+        // own catch-up of this doc, and its walk is the one that
+        // detects a fork in that direction.
+        std::vector<const detail::op*> send;
+        for (const auto& [actor, head] : impl_->heads_) {
+            const auto sit = since.find(actor);
+            const detail::chain_head peer =
+                sit == since.end() ? detail::chain_head{} : sit->second;
+            if (peer.lamport >= head.lamport) {
+                if (peer.lamport == head.lamport && peer.hash != 0 &&
+                    head.hash != 0 && peer.hash != head.hash) {
+                    out.clear();
+                    return make_error_code(errc::needs_snapshot);
+                }
+                continue;
+            }
+            // Collect descending, then append ascending below.
+            std::vector<const detail::op*> chain;
+            detail::op_id cur{head.lamport, actor};
+            bool reached = false;
+            bool legacy = false;
+            while (true) {
+                const auto oit = impl_->log_.find(cur);
+                if (oit == impl_->log_.end()) {
+                    // The walk stepped onto the pruned frontier:
+                    // reached only when the peer sits exactly on
+                    // it (hash agreeing when both are known).
+                    const auto fit = impl_->pruned_frontier_.find(actor);
+                    reached = fit != impl_->pruned_frontier_.end() &&
+                              cur.lamport == fit->second.lamport &&
+                              peer.lamport == cur.lamport &&
+                              (peer.hash == 0 || fit->second.hash == 0 ||
+                               peer.hash == fit->second.hash);
+                    break;
+                }
+                const detail::op& o = oit->second;
+                if (o.id.lamport == peer.lamport) {
+                    reached = peer.hash == 0 || o.hash == peer.hash;
+                    break;
+                }
+                chain.push_back(&o);
+                if (o.prev_lamport == 0) {
+                    // No predecessor named. That is the chain
+                    // start only when no earlier op of this actor
+                    // is in the log; a legacy op (version 1, or
+                    // re-saved from one) names no predecessor
+                    // mid-chain, and the walk cannot traverse it.
+                    bool earlier = false;
+                    for (const auto& [id, other] : impl_->log_) {
+                        (void)other;
+                        if (id.actor == actor &&
+                            id.lamport < o.id.lamport) {
+                            earlier = true;
+                            break;
+                        }
+                    }
+                    legacy = earlier;
+                    reached = peer.lamport == 0;
+                    break;
+                }
+                if (o.prev_lamport < peer.lamport) {
+                    // Stepped past the peer's lamport without
+                    // meeting it: the lamport falls in a gap
+                    // between chain positions. A lamport-only
+                    // claim (hash 0) is satisfied by the ops
+                    // above it; a hashed claim names an op this
+                    // chain does not hold — a fork.
+                    reached = peer.hash == 0;
+                    break;
+                }
+                cur = {o.prev_lamport, actor};
+            }
+            if (legacy) {
+                // The chain links run out at a legacy op: fall
+                // back to collecting by lamport (the pre-chain
+                // rule), which is sound for the honest legacy
+                // streams this path exists for. A peer behind
+                // the pruned frontier still needs a snapshot.
+                const auto fit = impl_->pruned_frontier_.find(actor);
+                const std::uint64_t frontier =
+                    fit == impl_->pruned_frontier_.end()
+                        ? 0
+                        : fit->second.lamport;
+                if (peer.lamport < frontier) {
+                    out.clear();
+                    return make_error_code(errc::needs_snapshot);
+                }
+                chain.clear();
+                for (const auto& [id, o] : impl_->log_)
+                    if (id.actor == actor && id.lamport > peer.lamport)
+                        chain.push_back(&o);
+                send.insert(send.end(), chain.begin(), chain.end());
+                continue;
+            }
+            if (!reached) {
                 out.clear();
                 return make_error_code(errc::needs_snapshot);
             }
+            send.insert(send.end(), chain.rbegin(), chain.rend());
         }
+        std::sort(send.begin(), send.end(),
+                  [](const detail::op* a, const detail::op* b) {
+                      return a->id < b->id;
+                  });
         detail::stream_encoder enc;
-        enc.begin(static_cast<std::uint32_t>(impl_->log_.size()));
-        for (const auto& [id, o] : impl_->log_) {
-            (void)o;
-            const auto it = since.find(id.actor);
-            const std::uint64_t have = it == since.end() ? 0 : it->second;
-            if (id.lamport > have) enc.push(o);
-        }
+        enc.begin(static_cast<std::uint32_t>(send.size()));
+        for (const detail::op* o : send) enc.push(*o);
         out = enc.finish();
         return std::error_code{};
     });
@@ -4833,8 +5104,7 @@ std::error_code doc::load(const std::uint8_t* data, std::size_t size) {
         std::vector<detail::op> ops;
         if (const std::error_code ec = detail::decode_ops(data, size, ops); ec)
             return ec;
-        impl_->ingest_ops(ops);
-        return std::error_code{};
+        return impl_->ingest_ops(ops);
     });
 }
 
@@ -4869,13 +5139,21 @@ std::error_code doc::load_snapshot(const std::uint8_t* data,
         // replay below draws from, and a snapshot whose
         // frontier does not cover them does not reflect them
         // either. Reject it rather than fork the chains the
-        // state vector claims. A fresh doc has no absorbed
+        // state vector claims. The same goes for a snapshot
+        // whose frontier head disagrees in hash with the
+        // absorbed head at the same lamport: the two frontiers
+        // absorbed different ops. A fresh doc has no absorbed
         // frontier and accepts any snapshot.
-        for (const auto& [actor, lamport] : impl_->pruned_frontier_) {
+        for (const auto& [actor, absorbed] : impl_->pruned_frontier_) {
             const auto fit = snap.frontier.find(actor);
-            const std::uint64_t covered =
-                fit == snap.frontier.end() ? 0 : fit->second;
-            if (covered < lamport)
+            const detail::chain_head covered =
+                fit == snap.frontier.end() ? detail::chain_head{}
+                                           : fit->second;
+            if (covered.lamport < absorbed.lamport)
+                return make_error_code(errc::invalid_argument);
+            if (covered.lamport == absorbed.lamport &&
+                covered.hash != 0 && absorbed.hash != 0 &&
+                covered.hash != absorbed.hash)
                 return make_error_code(errc::invalid_argument);
         }
         // Rebuild into a fresh doc and swap it in: a failure
@@ -4905,7 +5183,7 @@ std::error_code doc::load_snapshot(const std::uint8_t* data,
         for (auto& [id, o] : impl_->log_) {
             const auto fit = snap.frontier.find(id.actor);
             const std::uint64_t covered =
-                fit == snap.frontier.end() ? 0 : fit->second;
+                fit == snap.frontier.end() ? 0 : fit->second.lamport;
             if (id.lamport > covered) retained.push_back(std::move(o));
         }
         for (detail::op& o : impl_->pending_)
@@ -4924,8 +5202,7 @@ std::error_code doc::load_snapshot(const std::vector<std::uint8_t>& bytes) {
     return load_snapshot(bytes.data(), bytes.size());
 }
 
-std::error_code doc::compact(
-    const std::map<std::uint64_t, std::uint64_t>& stable_frontier) {
+std::error_code doc::compact(const crdt::state_vector& stable_frontier) {
     return guard([&] {
         if (!impl_) return make_error_code(errc::internal_error);
         return impl_->compact(stable_frontier);

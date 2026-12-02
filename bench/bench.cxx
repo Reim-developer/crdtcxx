@@ -355,7 +355,7 @@ void BM_IncrementalSave(benchmark::State& state) {
         (void)a.put({}, "extra_" + std::to_string(i),
                     crdt::value{static_cast<std::int64_t>(i)});
     }
-    std::map<std::uint64_t, std::uint64_t> bvec;
+    crdt::state_vector bvec;
     (void)b.state_vector(bvec);
     std::vector<std::uint8_t> out;
     std::int64_t done = 0;
@@ -378,7 +378,7 @@ void BM_IncrementalLoad(benchmark::State& state) {
         (void)a.put({}, "extra_" + std::to_string(i),
                     crdt::value{static_cast<std::int64_t>(i)});
     }
-    std::map<std::uint64_t, std::uint64_t> bvec;
+    crdt::state_vector bvec;
     {
         crdt::doc base(2);
         (void)base.load(log.bytes);
@@ -425,7 +425,7 @@ void BM_StateVectorLarge(benchmark::State& state) {
     const big_log& log = make_big_log();
     crdt::doc a(1);
     (void)a.load(log.bytes);
-    std::map<std::uint64_t, std::uint64_t> vec;
+    crdt::state_vector vec;
     for (auto _ : state) {
         if (a.state_vector(vec)) state.SkipWithError("state_vector failed");
         benchmark::DoNotOptimize(vec);
@@ -444,7 +444,7 @@ void BM_IncrementalSaveSmallDelta(benchmark::State& state) {
         (void)a.put({}, "extra_" + std::to_string(i),
                     crdt::value{static_cast<std::int64_t>(i)});
     }
-    std::map<std::uint64_t, std::uint64_t> bvec;
+    crdt::state_vector bvec;
     (void)b.state_vector(bvec);
     std::vector<std::uint8_t> out;
     std::int64_t bytes = 0;
@@ -524,7 +524,7 @@ void BM_SessionSyncSnapshotFallback(benchmark::State& state) {
         auto a = std::make_unique<crdt::doc>(1);
         auto b = std::make_unique<crdt::doc>(2);
         (void)a->load(log.bytes);
-        std::map<std::uint64_t, std::uint64_t> frontier;
+        crdt::state_vector frontier;
         (void)a->state_vector(frontier);
         (void)a->compact(frontier);
         crdt::sync_session sa(*a), sb(*b);
@@ -567,7 +567,7 @@ BENCHMARK(BM_Dump)->Iterations(20)->Repetitions(3)->Unit(benchmark::kMicrosecond
 struct churn_log {
     std::vector<std::uint8_t> bytes;
     std::size_t op_count = 0;
-    std::map<std::uint64_t, std::uint64_t> frontier;
+    crdt::state_vector frontier;
 };
 
 const churn_log& make_churn_log() {

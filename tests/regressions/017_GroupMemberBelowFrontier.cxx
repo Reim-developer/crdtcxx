@@ -127,7 +127,7 @@ TEST(GroupMemberBelowFrontier, SatisfiedMemberDoesNotReapply) {
     }
     ASSERT_FALSE(s.put({"a"}, "x", value(std::int64_t{1})));
     ASSERT_FALSE(s.remove({"a"}));
-    ASSERT_FALSE(s.compact({{5, 5}}));
+    ASSERT_FALSE(s.compact({{5, {5, 0}}}));
 
     doc t(6);
     ASSERT_FALSE(t.load_snapshot(snapshot_of(s)));
@@ -213,50 +213,72 @@ TEST(GroupMemberBelowFrontier, SatisfiedMemberDoesNotReapply) {
 
 TEST(GroupMemberBelowFrontier, UngroupedCreatorBelowFrontierApplies) {
     // The same effect check guards ungrouped ops: a creation
-    // op below the frontier whose node is absent must apply
-    // even when no pending op references it yet, because it
-    // also carries its holder entry's LWW update. Skipping it
-    // left the entry winner behind the one replicas that
-    // applied it computed.
+    // op whose node is absent must apply even when no pending
+    // op references it yet, because it also carries its holder
+    // entry's LWW update. Skipping it left the entry winner
+    // behind the one replicas that applied it computed. The
+    // ops below are chained (wire version 2), so the creator
+    // is delivered out of order: its successor pends on it,
+    // the creator applies and wins the entry, and a later
+    // re-delivery below the compacted frontier is the
+    // duplicate the effect check skips.
     doc s(5);
     ASSERT_FALSE(s.make_map({}, "m"));  // (1,5)
     ASSERT_FALSE(s.remove({"m"}));      // (2,5)
-    ASSERT_FALSE(s.compact({{5, 2}}));
+    ASSERT_FALSE(s.compact({{5, {2, 0}}}));
     doc t(6);
     ASSERT_FALSE(t.load_snapshot(snapshot_of(s)));
+    const auto hdr2 = [](std::uint32_t count) {
+        std::vector<std::uint8_t> b{'C', 'R', 'D', 'T'};
+        u16(b, 2);
+        u32(b, count);
+        return b;
+    };
+    const auto op_head2 = [](std::vector<std::uint8_t>& b, std::uint64_t l,
+                             std::uint64_t a, std::uint64_t prev,
+                             std::uint8_t kind) {
+        oid(b, l, a);
+        u64(b, prev);
+        b.push_back(kind);
+    };
     // Restore the husked map: entry m holds node (1,5).
-    auto rs = hdr(1);
-    op_head(rs, 4, 9, 9);  // map_restore
+    auto rs = hdr2(1);
+    op_head2(rs, 4, 9, 0, 9);  // map_restore
     oid(rs, 0, 0);
     keyb(rs, "m");
     oid(rs, 1, 5);
     rs.push_back(5);
     ASSERT_FALSE(t.load(rs));
     ASSERT_EQ(dump_of(t), "{\"m\":{}}");
-    // An unrelated op advances t's vector past (5,9), and a
-    // compact moves the frontier there — without t ever
-    // seeing (5,9).
-    auto putz = hdr(1);
-    op_head(putz, 7, 9, 0);
+    // (7,9) chains on (5,9), which t has not seen: it pends.
+    auto putz = hdr2(1);
+    op_head2(putz, 7, 9, 5, 0);
     oid(putz, 0, 0);
     keyb(putz, "z");
     tag_int(putz, 1);
     ASSERT_FALSE(t.load(putz));
-    ASSERT_FALSE(t.compact({{5, 2}, {9, 7}}));
-    // (5,9) creates a new map at m. It is below t's frontier
-    // and nothing pending references it, but its effect is
-    // absent: it must apply and win the entry.
-    auto mk = hdr(1);
-    op_head(mk, 5, 9, 0);  // map_put
+    EXPECT_EQ(t.pending_count(), 1u);
+    // (5,9) creates a new map at m: it applies, wins the entry
+    // over the restore, and releases (7,9).
+    auto mk = hdr2(1);
+    op_head2(mk, 5, 9, 4, 0);  // map_put
     oid(mk, 0, 0);
     keyb(mk, "m");
     mk.push_back(5);
     ASSERT_FALSE(t.load(mk));
     EXPECT_EQ(t.pending_count(), 0u);
+    EXPECT_EQ(dump_of(t), "{\"m\":{},\"z\":1}");
+    // Compact past (5,9), then re-deliver it: below the
+    // frontier with its effect present, it is a duplicate —
+    // skipped, not recorded again.
+    ASSERT_FALSE(t.compact({{5, {2, 0}}, {9, {7, 0}}}));
+    const std::size_t ops_before = t.op_count();
+    ASSERT_FALSE(t.load(mk));
+    EXPECT_EQ(t.op_count(), ops_before);
     // A put into the new map lands (on the unfixed code the
     // creator was skipped and this put pended forever).
-    auto putx = hdr(1);
-    op_head(putx, 8, 9, 0);
+    auto putx = hdr2(1);
+    op_head2(putx, 8, 9, 7, 0);
     oid(putx, 5, 9);  // parent: the new map
     keyb(putx, "x");
     tag_int(putx, 1);

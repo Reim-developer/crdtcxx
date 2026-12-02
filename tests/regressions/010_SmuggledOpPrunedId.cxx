@@ -87,14 +87,17 @@ TEST(Regression010, SmuggledOpRecreatingPrunedNodeIsDropped) {
     ASSERT_FALSE(d.put({crdt::path_segment::key_of("a")}, "x",
                        crdt::value(1)));
     ASSERT_FALSE(d.remove({crdt::path_segment::key_of("a")}));
-    ASSERT_FALSE(d.compact(std::map<std::uint64_t, std::uint64_t>{{1, 3}}));
+    ASSERT_FALSE(d.compact(crdt::state_vector{{1, {3, 0}}}));
     EXPECT_EQ(d.op_count(), 0u);
     EXPECT_EQ(dump(d), "{}");
 
     // The smuggled map_put would recreate the pruned node. On the
     // unfixed code it applies, the node renders, but a put into it
     // silently no-ops and the doc's own snapshot stops loading.
-    ASSERT_FALSE(d.load(smuggled_log()));
+    // The stream is malformed (the smuggled op forks the chain),
+    // so load reports bad_data and the state is untouched.
+    EXPECT_EQ(d.load(smuggled_log()),
+              crdt::make_error_code(crdt::errc::bad_data));
     EXPECT_EQ(d.op_count(), 0u);
     EXPECT_EQ(dump(d), "{}");
     std::vector<std::uint8_t> snap;

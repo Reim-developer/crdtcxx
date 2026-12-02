@@ -400,7 +400,7 @@ TEST(Patches, PendingOpPatchesOnRetry) {
     // Slice with only the insert (lamport > 1): its parent list is
     // missing on b, so it buffers and reports nothing.
     std::vector<std::uint8_t> only_insert;
-    ASSERT_FALSE(a.save_incremental({{1, 1}}, only_insert));
+    ASSERT_FALSE(a.save_incremental({{1, {1, 0}}}, only_insert));
     ASSERT_FALSE(b.load(only_insert));
     EXPECT_EQ(b.pending_count(), 1u);
     EXPECT_TRUE(drain(b).empty());
@@ -950,7 +950,7 @@ TEST(Patches, MirrorProperty) {
                 const std::uint64_t next =
                     std::min(top, cutoff + 1 + rng() % 7);
                 std::vector<std::uint8_t> bytes;
-                EXPECT_FALSE(d.save_incremental({{actor, cutoff}}, bytes));
+                EXPECT_FALSE(d.save_incremental({{actor, {cutoff, 0}}}, bytes));
                 slices.push_back(std::move(bytes));
                 cutoff = next;
             }

@@ -36,11 +36,18 @@ namespace {
 // did on the doc that dropped them. Older snapshots leave the
 // set to be inferred from the frontier, which cannot tell a
 // pruned node from a scalar element sharing its id.
+// Version 6 carries each frontier head's hash (so a loaded doc
+// can tell its absorbed chain from a forked one) and ends with
+// an integrity hash over every preceding byte: a corrupted
+// snapshot fails to load instead of materializing as a
+// different state. Older snapshots load with head hashes
+// unknown (0) and no body hash to verify.
 constexpr std::uint8_t k_snapshot_magic[4] = {'C', 'R', 'D', 'S'};
-constexpr std::uint16_t k_snapshot_version = 5;
+constexpr std::uint16_t k_snapshot_version = 6;
 constexpr std::uint16_t k_snapshot_version_v2 = 2;
 constexpr std::uint16_t k_snapshot_version_v3 = 3;
 constexpr std::uint16_t k_snapshot_version_v4 = 4;
+constexpr std::uint16_t k_snapshot_version_v5 = 5;
 
 // A flag byte is 0 or 1; anything else is corrupt.
 bool read_flag(reader& r, bool& out) {
@@ -215,22 +222,27 @@ void encode_counter_slots(byte_writer& w, const snapshot_node& n) {
     }
 }
 
-std::error_code decode_frontier(reader& r, snapshot_data& out) {
+std::error_code decode_frontier(reader& r, snapshot_data& out,
+                                std::uint16_t version) {
     std::uint32_t frontier_count = 0;
     if (!r.u32(frontier_count)) return make_error_code(errc::bad_data);
-    // One frontier entry is 16 bytes; a larger count cannot be real.
-    if (static_cast<std::size_t>(frontier_count) * 16 > r.n)
+    // One frontier entry is 16 bytes (24 from version 6, which
+    // adds the head hash); a larger count cannot be real.
+    const std::size_t entry_size = version >= k_snapshot_version ? 24 : 16;
+    if (static_cast<std::size_t>(frontier_count) * entry_size > r.n)
         return make_error_code(errc::bad_data);
     for (std::uint32_t i = 0; i < frontier_count; ++i) {
         std::uint64_t actor = 0;
-        std::uint64_t lamport = 0;
-        if (!r.u64(actor) || !r.u64(lamport))
+        chain_head head;
+        if (!r.u64(actor) || !r.u64(head.lamport))
+            return make_error_code(errc::bad_data);
+        if (version >= k_snapshot_version && !r.u64(head.hash))
             return make_error_code(errc::bad_data);
         if (actor == 0) return make_error_code(errc::bad_data);
         // A zero lamport means "nothing seen": it carries no
         // information, so it is dropped, not stored.
-        if (lamport == 0) continue;
-        if (!out.frontier.emplace(actor, lamport).second)
+        if (head.lamport == 0) continue;
+        if (!out.frontier.emplace(actor, head).second)
             return make_error_code(errc::bad_data);  // repeated actor
     }
     return std::error_code{};
@@ -603,11 +615,12 @@ std::error_code check_holder_links(
 // (the clock only advances from the frontier).
 std::error_code check_id_bounds(
     const std::vector<snapshot_node>& nodes,
-    const std::map<std::uint64_t, std::uint64_t>& frontier) {
+    const std::map<std::uint64_t, chain_head>& frontier) {
     const auto within = [&](const op_id& id) {
         if (id == k_root_id) return true;
         const auto fit = frontier.find(id.actor);
-        const std::uint64_t bound = fit == frontier.end() ? 0 : fit->second;
+        const std::uint64_t bound =
+            fit == frontier.end() ? 0 : fit->second.lamport;
         return id.lamport <= bound;
     };
     for (const snapshot_node& n : nodes) {
@@ -629,7 +642,7 @@ std::error_code check_id_bounds(
             for (const auto& [actor, slot] : n.slots) {
                 const auto fit = frontier.find(actor);
                 const std::uint64_t bound =
-                    fit == frontier.end() ? 0 : fit->second;
+                    fit == frontier.end() ? 0 : fit->second.lamport;
                 if (slot.first > bound)
                     return make_error_code(errc::bad_data);
             }
@@ -646,9 +659,10 @@ std::vector<std::uint8_t> encode_snapshot(const snapshot_data& snap) {
     w.bytes(k_snapshot_magic, 4);
     w.u16(k_snapshot_version);
     w.u32(static_cast<std::uint32_t>(snap.frontier.size()));
-    for (const auto& [actor, lamport] : snap.frontier) {
+    for (const auto& [actor, head] : snap.frontier) {
         w.u64(actor);
-        w.u64(lamport);
+        w.u64(head.lamport);
+        w.u64(head.hash);
     }
     w.u32(static_cast<std::uint32_t>(snap.pruned.size()));
     for (const op_id& id : snap.pruned) w.id(id);
@@ -673,6 +687,8 @@ std::vector<std::uint8_t> encode_snapshot(const snapshot_data& snap) {
                 break;
         }
     }
+    // Integrity hash over every preceding byte.
+    w.u64(w.hash_from(0));
     return out;
 }
 
@@ -693,8 +709,20 @@ std::error_code decode_snapshot(const std::uint8_t* data, std::size_t size,
     if (!r.u16(version) || version == 0 ||
         version > k_snapshot_version)
         return make_error_code(errc::bad_data);
-    if (auto ec = decode_frontier(r, out); ec) return ec;
     if (version >= k_snapshot_version) {
+        // The last 8 bytes are the integrity hash over every
+        // preceding byte. Verify before parsing anything else,
+        // then parse within the hashed range so the bounds and
+        // trailing-byte checks below see the body only.
+        if (size < 8 + 6) return make_error_code(errc::bad_data);
+        std::uint64_t stored = 0;
+        reader tail{data + size - 8, 8};
+        if (!tail.u64(stored) || stored != fnv1a64(data, size - 8))
+            return make_error_code(errc::bad_data);
+        r.n = size - 8 - 6;
+    }
+    if (auto ec = decode_frontier(r, out, version); ec) return ec;
+    if (version >= k_snapshot_version_v5) {
         std::uint32_t pruned_count = 0;
         if (!r.u32(pruned_count))
             return make_error_code(errc::bad_data);
@@ -751,7 +779,7 @@ std::error_code decode_snapshot(const std::uint8_t* data, std::size_t size,
         for (const op_id& id : out.pruned) {
             const auto fit = out.frontier.find(id.actor);
             const std::uint64_t bound =
-                fit == out.frontier.end() ? 0 : fit->second;
+                fit == out.frontier.end() ? 0 : fit->second.lamport;
             if (id.lamport > bound || node_ids.contains(id) ||
                 seen.contains(id))
                 return make_error_code(errc::bad_data);

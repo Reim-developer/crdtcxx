@@ -63,7 +63,7 @@ int main() {
 
     // Compact Alice's log below her own state vector: every op is
     // pruned, so her next save is just the (empty) header.
-    std::map<std::uint64_t, std::uint64_t> frontier;
+    crdt::state_vector frontier;
     if (!check(alice.state_vector(frontier), "state_vector")) return 1;
     if (!check(alice.compact(frontier), "compact")) return 1;
     std::vector<std::uint8_t> pruned;
@@ -75,7 +75,7 @@ int main() {
     // frontier: incremental sync refuses, and the app recovers by
     // sending the snapshot instead.
     crdt::doc late(3);
-    std::map<std::uint64_t, std::uint64_t> empty_vec;
+    crdt::state_vector empty_vec;
     std::vector<std::uint8_t> inc;
     const std::error_code ec = alice.save_incremental(empty_vec, inc);
     if (ec != crdt::make_error_code(crdt::errc::needs_snapshot)) {

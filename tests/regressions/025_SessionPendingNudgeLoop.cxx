@@ -56,7 +56,7 @@ TEST(Regression025, PendingOpsDoNotSpinThePump) {
     ASSERT_FALSE(carol.make_list({}, "items"));
     ASSERT_FALSE(carol.insert({crdt::path_segment::key_of("items")}, 0,
                               crdt::value{"x"}));
-    std::map<std::uint64_t, std::uint64_t> past_first{{9, 1}};
+    crdt::state_vector past_first{{9, {1, 0}}};
     std::vector<std::uint8_t> orphan;
     ASSERT_FALSE(carol.save_incremental(past_first, orphan));
     std::vector<std::uint8_t> update;

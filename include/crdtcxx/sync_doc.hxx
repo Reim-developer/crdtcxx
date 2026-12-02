@@ -231,7 +231,7 @@ public:
     }
 
     [[nodiscard]] std::error_code state_vector(
-        std::map<std::uint64_t, std::uint64_t>& out) const {
+        crdt::state_vector& out) const {
         std::lock_guard<std::mutex> guard(mutex_);
         return doc_.state_vector(out);
     }
@@ -241,7 +241,7 @@ public:
         return doc_.save(out);
     }
     [[nodiscard]] std::error_code save_incremental(
-        const std::map<std::uint64_t, std::uint64_t>& since,
+        const crdt::state_vector& since,
         std::vector<std::uint8_t>& out) const {
         std::lock_guard<std::mutex> guard(mutex_);
         return doc_.save_incremental(since, out);
@@ -272,7 +272,7 @@ public:
         return doc_.load_snapshot(bytes);
     }
     [[nodiscard]] std::error_code compact(
-        const std::map<std::uint64_t, std::uint64_t>& stable_frontier) {
+        const crdt::state_vector& stable_frontier) {
         std::lock_guard<std::mutex> guard(mutex_);
         return doc_.compact(stable_frontier);
     }

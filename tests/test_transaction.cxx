@@ -348,7 +348,7 @@ TEST(Transaction, PartialGroupDeliverySeesNothing) {
     // The group members are lamports 1..4. The suffix (lamports
     // 2..4) is everything above cutoff 1.
     std::vector<std::uint8_t> suffix;
-    ASSERT_FALSE(d.save_incremental({{1, 1}}, suffix));
+    ASSERT_FALSE(d.save_incremental({{1, {1, 0}}}, suffix));
     crdt::doc peer(2);
     ASSERT_FALSE(peer.load(suffix));
     EXPECT_EQ(dump_of(peer), "{}");
@@ -396,10 +396,10 @@ TEST(Transaction, InterleavedGroupsApply) {
     // Member 7 first, then 6: the applying group's members arrive
     // in descending lamport order.
     std::vector<std::uint8_t> s;
-    ASSERT_FALSE(d.save_incremental({{1, 6}}, s));
+    ASSERT_FALSE(d.save_incremental({{1, {6, 0}}}, s));
     ASSERT_FALSE(peer.load(s));
     EXPECT_EQ(peer.pending_count(), 1u);
-    ASSERT_FALSE(d.save_incremental({{1, 5}}, s));
+    ASSERT_FALSE(d.save_incremental({{1, {5, 0}}}, s));
     ASSERT_FALSE(peer.load(s));
     EXPECT_EQ(peer.pending_count(), 2u);
     // Now members 2..5: pending_ is [7, 6, 2, 3, 4, 5]. Group
@@ -408,7 +408,7 @@ TEST(Transaction, InterleavedGroupsApply) {
     // (member 5's predecessor is member 4), so neither group
     // applies yet. "c" is absent: the counter itself (op 1) has
     // not arrived yet.
-    ASSERT_FALSE(d.save_incremental({{1, 1}}, s));
+    ASSERT_FALSE(d.save_incremental({{1, {1, 0}}}, s));
     ASSERT_FALSE(peer.load(s));
     EXPECT_EQ(dump_of(peer), "{}");
     EXPECT_EQ(peer.pending_count(), 6u);
@@ -430,7 +430,7 @@ TEST(Transaction, OutOfOrderGroupDeliveryConverges) {
         ASSERT_FALSE(tx.commit());
     }
     std::vector<std::uint8_t> suffix;
-    ASSERT_FALSE(d.save_incremental({{1, 1}}, suffix));
+    ASSERT_FALSE(d.save_incremental({{1, {1, 0}}}, suffix));
     // Peer 1 gets the suffix first, then the full save. Peer 2
     // gets the full save at once. Both must converge
     // byte-identically with the source.
@@ -526,7 +526,7 @@ TEST(Transaction, CompleteGroupWaitsForDependency) {
     // The tx members are lamports 2..3; the suffix above cutoff 1
     // is the complete group, without its dependency (lamport 1).
     std::vector<std::uint8_t> group_only;
-    ASSERT_FALSE(d.save_incremental({{1, 1}}, group_only));
+    ASSERT_FALSE(d.save_incremental({{1, {1, 0}}}, group_only));
     crdt::doc peer(2);
     ASSERT_FALSE(peer.load(group_only));
     EXPECT_EQ(dump_of(peer), "{}");
