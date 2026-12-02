@@ -373,7 +373,7 @@ TEST(Snapshot, PatchesDroppedByCompact) {
     EXPECT_EQ(patches[0].kind, crdt::patch_kind::put);
 }
 
-TEST(Snapshot, HuskParentPendsUntilRestore) {
+TEST(Snapshot, HuskParentAppliesWhileInvisible) {
     crdt::doc a(1), b(2);
     EXPECT_FALSE(a.make_map({}, "m"));
     EXPECT_FALSE(a.put(k("m"), "x", crdt::value{std::int64_t{1}}));
@@ -395,24 +395,24 @@ TEST(Snapshot, HuskParentPendsUntilRestore) {
     EXPECT_FALSE(b.load(removed));
     EXPECT_FALSE(a.compact(vec(a)));
     EXPECT_FALSE(b.compact(vec(b)));
-    // The concurrent put targets the husked map: it waits for the
-    // husk to come back rather than recording a no-op that a
-    // later restore would silently lose.
+    // The concurrent put targets the husked map: it applies
+    // to the retained interior at once (a doc that never
+    // compacted applies it to the orphan node), staying
+    // invisible until a restore materializes the husk.
     EXPECT_FALSE(a.load(concurrent));
-    EXPECT_EQ(a.pending_count(), 1u);
+    EXPECT_EQ(a.pending_count(), 0u);
     EXPECT_EQ(dump(a), "{}");
     EXPECT_FALSE(b.load(concurrent));
-    EXPECT_EQ(b.pending_count(), 1u);
+    EXPECT_EQ(b.pending_count(), 0u);
     EXPECT_EQ(dump(b), dump(a));
-    // d undoes the remove: the restore materializes the husk and
-    // the pending put lands. (x was compacted away with the
-    // subtree; only the post-compact write survives.)
+    // d undoes the remove: the restore materializes the husk
+    // with its contents, the concurrent put included.
     EXPECT_FALSE(d.undo());
     std::vector<std::uint8_t> restored;
     EXPECT_FALSE(d.save_incremental(vec(a), restored));
     EXPECT_FALSE(a.load(restored));
     EXPECT_EQ(a.pending_count(), 0u);
-    EXPECT_EQ(dump(a), "{\"m\":{\"y\":2}}");
+    EXPECT_EQ(dump(a), "{\"m\":{\"x\":1,\"y\":2}}");
     EXPECT_FALSE(b.load(restored));
     EXPECT_EQ(b.pending_count(), 0u);
     EXPECT_EQ(dump(b), dump(a));

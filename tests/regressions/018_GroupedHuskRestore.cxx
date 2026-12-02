@@ -158,7 +158,7 @@ TEST(GroupedHuskRestore, RestoreThenPutOnSnapshotDoc) {
     ASSERT_FALSE(t.load_snapshot(snapshot_of(s)));
     ASSERT_FALSE(t.load(restore_then_put_group()));
     EXPECT_EQ(t.pending_count(), 0u);
-    EXPECT_EQ(dump_of(t), "{\"m\":{\"z\":3}}");
+    EXPECT_EQ(dump_of(t), "{\"m\":{\"x\":1,\"z\":3}}");
 }
 
 TEST(GroupedHuskRestore, PutThenRestoreOnSnapshotDoc) {
@@ -167,21 +167,21 @@ TEST(GroupedHuskRestore, PutThenRestoreOnSnapshotDoc) {
     ASSERT_FALSE(t.load_snapshot(snapshot_of(s)));
     ASSERT_FALSE(t.load(put_then_restore_group()));
     EXPECT_EQ(t.pending_count(), 0u);
-    EXPECT_EQ(dump_of(t), "{\"m\":{\"z\":3}}");
+    EXPECT_EQ(dump_of(t), "{\"m\":{\"x\":1,\"z\":3}}");
 }
 
 TEST(GroupedHuskRestore, RestoreThenPutOnSelfCompactedDoc) {
     doc t = husked_map_doc();
     ASSERT_FALSE(t.load(restore_then_put_group()));
     EXPECT_EQ(t.pending_count(), 0u);
-    EXPECT_EQ(dump_of(t), "{\"m\":{\"z\":3}}");
+    EXPECT_EQ(dump_of(t), "{\"m\":{\"x\":1,\"z\":3}}");
 }
 
 TEST(GroupedHuskRestore, PutThenRestoreOnSelfCompactedDoc) {
     doc t = husked_map_doc();
     ASSERT_FALSE(t.load(put_then_restore_group()));
     EXPECT_EQ(t.pending_count(), 0u);
-    EXPECT_EQ(dump_of(t), "{\"m\":{\"z\":3}}");
+    EXPECT_EQ(dump_of(t), "{\"m\":{\"x\":1,\"z\":3}}");
 }
 
 TEST(GroupedHuskRestore, UngroupedRestoreOnSelfCompactedDoc) {
@@ -194,9 +194,9 @@ TEST(GroupedHuskRestore, UngroupedRestoreOnSelfCompactedDoc) {
     rs.push_back(5);
     ASSERT_FALSE(t.load(rs));
     EXPECT_EQ(t.pending_count(), 0u);
-    EXPECT_EQ(dump_of(t), "{\"m\":{}}");
+    EXPECT_EQ(dump_of(t), "{\"m\":{\"x\":1}}");
     ASSERT_FALSE(t.put({"m"}, "y", value(std::int64_t{2})));
-    EXPECT_EQ(dump_of(t), "{\"m\":{\"y\":2}}");
+    EXPECT_EQ(dump_of(t), "{\"m\":{\"x\":1,\"y\":2}}");
 }
 
 TEST(GroupedHuskRestore, ScalarWinOverHuskThenRestore) {
@@ -222,9 +222,9 @@ TEST(GroupedHuskRestore, ScalarWinOverHuskThenRestore) {
     rs.push_back(5);
     ASSERT_FALSE(t.load(rs));
     EXPECT_EQ(t.pending_count(), 0u);
-    EXPECT_EQ(dump_of(t), "{\"m\":{}}");
+    EXPECT_EQ(dump_of(t), "{\"m\":{\"x\":1}}");
     ASSERT_FALSE(t.put({"m"}, "y", value(std::int64_t{2})));
-    EXPECT_EQ(dump_of(t), "{\"m\":{\"y\":2}}");
+    EXPECT_EQ(dump_of(t), "{\"m\":{\"x\":1,\"y\":2}}");
 }
 
 TEST(GroupedHuskRestore, ContainerWinOverHuskThenRestore) {
@@ -252,7 +252,7 @@ TEST(GroupedHuskRestore, ContainerWinOverHuskThenRestore) {
     rs.push_back(5);
     ASSERT_FALSE(t.load(rs));
     EXPECT_EQ(t.pending_count(), 0u);
-    EXPECT_EQ(dump_of(t), "{\"m\":{}}");
+    EXPECT_EQ(dump_of(t), "{\"m\":{\"x\":1}}");
 }
 
 TEST(GroupedHuskRestore, GroupedCreatorWithRehomedHusk) {

@@ -266,16 +266,17 @@ struct node {
     mutable std::uint64_t chain_epoch = 0;
     mutable bool chain_list_above = false;
 
-    // Set by compact() when this node was dropped as the root of
-    // a tombstoned subtree whose holder was marked a husk: the
-    // node object stays in the table as an emptied shell, but it
-    // is absent — find_node() does not return it — until a
-    // restore or a duplicate creation op materializes it back
-    // (create_node clears the flag and reuses the shell). A
-    // dropped node whose holder was NOT husk-marked is pruned
-    // instead (gone for good); the two states differ exactly in
-    // whether the node may come back, so they are tracked
-    // separately.
+    // Set by compact() when this node is the root of a
+    // tombstoned subtree whose holder was marked a husk: the
+    // subtree is retained with its contents (a restore must
+    // bring back the same state a doc that never compacted
+    // would restore), but the node is absent — find_node()
+    // does not return it — until a restore or a duplicate
+    // creation op materializes it back (create_node clears
+    // the flag). A tombstoned subtree whose holder was NOT
+    // husk-marked is pruned instead (gone for good); the two
+    // states differ exactly in whether the node may come
+    // back, so they are tracked separately.
     bool dropped_husk = false;
 
     struct map_entry {
@@ -654,6 +655,11 @@ struct snapshot_node {
     op_id holder = k_root_id;
     std::string holder_key;
     op_id holder_element = k_root_id;
+    // The node is a retained husk interior: its holder entry or
+    // element marks it husked (absent), but the node's contents
+    // are carried so a later restore brings back the same state
+    // a doc that never compacted would restore.
+    bool husk = false;
     std::vector<snapshot_entry> entries;    // map only
     std::vector<snapshot_element> elements; // list/text only
     // counter only: actor -> (lamport of latest inc, its total)

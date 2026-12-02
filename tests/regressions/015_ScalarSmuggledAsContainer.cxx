@@ -261,9 +261,9 @@ TEST(HuskScalarSmuggle, LegitHuskMaterializationStillWorks) {
     oid(rs2, 1, 5);  // target: the husked map
     rs2.push_back(5);  // tag map
     ASSERT_FALSE(t2.load(rs2));
-    EXPECT_EQ(dump_of(t2), "{\"a\":{}}");
+    EXPECT_EQ(dump_of(t2), "{\"a\":{\"x\":1}}");
     ASSERT_FALSE(t2.put(keys({"a"}), "y", value(std::int64_t{2})));
-    EXPECT_EQ(dump_of(t2), "{\"a\":{\"y\":2}}");
+    EXPECT_EQ(dump_of(t2), "{\"a\":{\"x\":1,\"y\":2}}");
     // But a restore naming the wrong node id for that husk is not
     // the husk's restore: it must not materialize a node.
     doc t3(6);

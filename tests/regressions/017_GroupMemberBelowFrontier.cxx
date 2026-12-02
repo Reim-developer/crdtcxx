@@ -133,14 +133,15 @@ TEST(GroupMemberBelowFrontier, SatisfiedMemberDoesNotReapply) {
     ASSERT_FALSE(t.load_snapshot(snapshot_of(s)));
     ASSERT_EQ(dump_of(t), "{\"c\":counter(5)}");
 
-    // A put into the husked node pends.
+    // A put into the husked node applies to its retained
+     // interior, invisible until a restore.
     auto put_y = hdr(1);
     op_head(put_y, 6, 9, 0);  // map_put
     oid(put_y, 2, 5);         // parent: the husked map
     keyb(put_y, "y");
     tag_int(put_y, 2);
     ASSERT_FALSE(t.load(put_y));
-    ASSERT_EQ(t.pending_count(), 1u);
+    ASSERT_EQ(t.pending_count(), 0u);
 
     // The transaction's make_map member arrives below the
     // frontier. The husk means its effect is absent, so it is
@@ -151,10 +152,10 @@ TEST(GroupMemberBelowFrontier, SatisfiedMemberDoesNotReapply) {
     keyb(g_make, "a");
     g_make.push_back(5);  // tag map
     ASSERT_FALSE(t.load(g_make));
-    ASSERT_EQ(t.pending_count(), 2u);
+    ASSERT_EQ(t.pending_count(), 1u);
 
-    // A restore materializes the husk at a; the pending put
-    // lands. The group member stays buffered (its group is
+    // A restore materializes the husk at a, revealing the
+    // put. The group member stays buffered (its group is
     // incomplete).
     auto rs_a = hdr(1);
     op_head(rs_a, 7, 9, 9);  // map_restore
@@ -163,7 +164,7 @@ TEST(GroupMemberBelowFrontier, SatisfiedMemberDoesNotReapply) {
     oid(rs_a, 2, 5);
     rs_a.push_back(5);
     ASSERT_FALSE(t.load(rs_a));
-    ASSERT_EQ(dump_of(t), "{\"a\":{\"y\":2},\"c\":counter(5)}");
+    ASSERT_EQ(dump_of(t), "{\"a\":{\"x\":1,\"y\":2},\"c\":counter(5)}");
     ASSERT_EQ(t.pending_count(), 1u);
 
     // a is overwritten with a scalar, then the node is re-homed
@@ -181,7 +182,7 @@ TEST(GroupMemberBelowFrontier, SatisfiedMemberDoesNotReapply) {
     oid(rs_b, 2, 5);
     rs_b.push_back(5);
     ASSERT_FALSE(t.load(rs_b));
-    ASSERT_EQ(dump_of(t), "{\"a\":9,\"b\":{\"y\":2},\"c\":counter(5)}");
+    ASSERT_EQ(dump_of(t), "{\"a\":9,\"b\":{\"x\":1,\"y\":2},\"c\":counter(5)}");
 
     // The transaction's counter member arrives and completes
     // the group. Both members' effects are already in the
@@ -196,7 +197,7 @@ TEST(GroupMemberBelowFrontier, SatisfiedMemberDoesNotReapply) {
     ASSERT_FALSE(t.load(g_inc));
     EXPECT_EQ(t.pending_count(), 0u);
     EXPECT_EQ(t.op_count(), 4u);  // put_y, both restores, put9
-    EXPECT_EQ(dump_of(t), "{\"a\":9,\"b\":{\"y\":2},\"c\":counter(5)}");
+    EXPECT_EQ(dump_of(t), "{\"a\":9,\"b\":{\"x\":1,\"y\":2},\"c\":counter(5)}");
 
     // The node's holder still points at b: a write into it
     // patches /b/z, not /a/z. (On the unfixed code the group

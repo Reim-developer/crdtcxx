@@ -132,18 +132,19 @@ TEST(BelowFrontierDuplicate, MissingEffectStillResolvesPending) {
     doc t(6);
     ASSERT_FALSE(t.load_snapshot(snapshot_of(s)));
     ASSERT_EQ(dump_of(t), "{\"items\":[]}");
-    // A peer's put into the dropped map pends: its parent is gone.
+    // A peer's put into the dropped map applies to the
+    // retained interior: invisible, but recorded.
     auto put = hdr(1);
     op_head(put, 5, 9, 0);  // map_put
     oid(put, 2, 5);         // parent: the dropped map
     keyb(put, "y");
     tag_int(put, 2);
     ASSERT_FALSE(t.load(put));
-    ASSERT_EQ(t.pending_count(), 1u);
+    ASSERT_EQ(t.pending_count(), 0u);
     // The map's creation op arrives, below t's frontier. Its effect
-    // is genuinely absent, so it counts as needed: it applies, the
-    // node comes back (still unreachable — the element stays
-    // removed), and the pending put resolves into it.
+    // is genuinely absent, so it counts as needed: it applies and
+    // the node comes back (still unreachable — the element stays
+    // removed), with the put already inside it.
     auto ins = hdr(1);
     op_head(ins, 2, 5, 2);  // list_insert
     oid(ins, 1, 5);         // parent: the list
@@ -195,9 +196,9 @@ TEST(BelowFrontierDuplicate, MapRestoreBringsBackHuskedNode) {
     rs.push_back(5);       // tag map
     ASSERT_FALSE(t.load(rs));
     EXPECT_EQ(t.pending_count(), 0u);
-    EXPECT_EQ(dump_of(t), "{\"a\":{}}");
+    EXPECT_EQ(dump_of(t), "{\"a\":{\"x\":1}}");
     ASSERT_FALSE(t.put(keys({"a"}), "y", value(std::int64_t{2})));
-    EXPECT_EQ(dump_of(t), "{\"a\":{\"y\":2}}");
+    EXPECT_EQ(dump_of(t), "{\"a\":{\"x\":1,\"y\":2}}");
 }
 
 }  // namespace

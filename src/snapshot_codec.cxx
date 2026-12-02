@@ -26,10 +26,16 @@ namespace {
 // husk defaulting to false — a husk from an old snapshot is
 // treated as a scalar, so a duplicate creation op or restore for
 // it is dropped rather than materializing a node it cannot prove.
+// Version 4 carries retained husk interiors: a node whose holder
+// marks it husked is serialized with its contents and a husk
+// flag, so a restore after the load brings back the same state
+// as on the doc that took the snapshot. Older snapshots carry
+// no interiors; their husks materialize empty, as before.
 constexpr std::uint8_t k_snapshot_magic[4] = {'C', 'R', 'D', 'S'};
-constexpr std::uint16_t k_snapshot_version = 3;
-constexpr std::uint16_t k_snapshot_version_v1 = 1;
+constexpr std::uint16_t k_snapshot_version = 4;
 constexpr std::uint16_t k_snapshot_version_v2 = 2;
+constexpr std::uint16_t k_snapshot_version_v3 = 3;
+constexpr std::uint16_t k_snapshot_version_v4 = 4;
 
 // A flag byte is 0 or 1; anything else is corrupt.
 bool read_flag(reader& r, bool& out) {
@@ -227,7 +233,8 @@ std::error_code decode_frontier(reader& r, snapshot_data& out) {
 
 std::error_code decode_node_header(
     reader& r, snapshot_node& n, bool& have_root,
-    detail::flat_set<op_id, op_id_hash>& node_ids) {
+    detail::flat_set<op_id, op_id_hash>& node_ids,
+    std::uint16_t version) {
     if (!r.id(n.id)) return make_error_code(errc::bad_data);
     std::uint8_t kind = 0;
     if (!r.u8(kind) || kind > 3) return make_error_code(errc::bad_data);
@@ -235,6 +242,13 @@ std::error_code decode_node_header(
     if (!r.id(n.holder) || !r.str(n.holder_key) ||
         !r.id(n.holder_element))
         return make_error_code(errc::bad_data);
+    if (version >= k_snapshot_version_v4) {
+        if (!read_flag(r, n.husk))
+            return make_error_code(errc::bad_data);
+        // The root is never a husk: it has no holder to mark it.
+        if (n.husk && n.id == k_root_id)
+            return make_error_code(errc::bad_data);
+    }
     if (n.id == k_root_id) {
         if (n.kind != node::kind::map || have_root)
             return make_error_code(errc::bad_data);
@@ -254,7 +268,7 @@ std::error_code decode_map_entries(reader& r, snapshot_node& n,
     // One entry is at least 23 bytes in versions 1-2, 24 in
     // version 3 (the husk flag), plus 16 more for a husk entry.
     const std::size_t min_entry =
-        version == k_snapshot_version ? 24 : 23;
+        version >= k_snapshot_version_v3 ? 24 : 23;
     if (static_cast<std::size_t>(count) * min_entry > r.n)
         return make_error_code(errc::bad_data);
     n.entries.reserve(count);
@@ -277,7 +291,7 @@ std::error_code decode_map_entries(reader& r, snapshot_node& n,
         if (!read_flag(r, has_child))
             return make_error_code(errc::bad_data);
         bool husk = false;
-        if (version == k_snapshot_version) {
+        if (version >= k_snapshot_version_v3) {
             if (!read_flag(r, husk))
                 return make_error_code(errc::bad_data);
         }
@@ -321,7 +335,7 @@ std::error_code decode_list_elements(reader& r, snapshot_node& n,
     // 51 in version 2 (the tombstone winner is 16 more),
     // 52 in version 3 (the husk flag is 1 more).
     const std::size_t min_element =
-        version == k_snapshot_version
+        version >= k_snapshot_version_v3
             ? 52
             : (version == k_snapshot_version_v2 ? 51 : 35);
     if (static_cast<std::size_t>(count) * min_element > r.n)
@@ -340,8 +354,7 @@ std::error_code decode_list_elements(reader& r, snapshot_node& n,
         // A version 1 snapshot carries no winner: the
         // element's own id is the creation baseline.
         e.removed_by = e.id;
-        if (version == k_snapshot_version ||
-            version == k_snapshot_version_v2) {
+        if (version >= k_snapshot_version_v2) {
             if (!r.id(e.removed_by))
                 return make_error_code(errc::bad_data);
             if (e.removed_by.lamport == 0 ||
@@ -352,7 +365,7 @@ std::error_code decode_list_elements(reader& r, snapshot_node& n,
         if (!read_flag(r, has_child))
             return make_error_code(errc::bad_data);
         bool husk = false;
-        if (version == k_snapshot_version) {
+        if (version >= k_snapshot_version_v3) {
             if (!read_flag(r, husk))
                 return make_error_code(errc::bad_data);
         }
@@ -451,21 +464,43 @@ std::error_code check_child_links(
             if (found == nullptr) return false;
             const snapshot_node* c = *found;
             return child.lamport > n.id.lamport &&
-                   node_ids.contains(child) && c->holder == n.id &&
+                   node_ids.contains(child) && !c->husk &&
+                   c->holder == n.id &&
+                   c->holder_key == holder_key &&
+                   c->holder_element == holder_element;
+        };
+        // A husk mark naming a node the snapshot carries must
+        // name a husk-flagged node held by exactly this entry or
+        // element: the interior and its proof travel together.
+        const auto check_husk_ref = [&](const op_id& husk_id,
+                                        const std::string& holder_key,
+                                        const op_id& holder_element) {
+            const auto* found = node_by_id.find(husk_id);
+            if (found == nullptr) return true;  // interior not carried
+            const snapshot_node* c = *found;
+            return c->husk && c->holder == n.id &&
                    c->holder_key == holder_key &&
                    c->holder_element == holder_element;
         };
         if (n.kind == node::kind::map) {
-            for (const snapshot_entry& e : n.entries)
+            for (const snapshot_entry& e : n.entries) {
                 if (e.child != k_root_id &&
                     !check_child(e.child, e.key, k_root_id))
                     return make_error_code(errc::bad_data);
+                if (e.husk &&
+                    !check_husk_ref(e.husk_id, e.key, k_root_id))
+                    return make_error_code(errc::bad_data);
+            }
         } else if (n.kind == node::kind::list ||
                    n.kind == node::kind::text) {
-            for (const snapshot_element& e : n.elements)
+            for (const snapshot_element& e : n.elements) {
                 if (e.child != k_root_id &&
                     !check_child(e.child, std::string{}, e.id))
                     return make_error_code(errc::bad_data);
+                if (e.husk &&
+                    !check_husk_ref(e.id, std::string{}, e.id))
+                    return make_error_code(errc::bad_data);
+            }
         }
     }
     return std::error_code{};
@@ -530,6 +565,24 @@ std::error_code check_holder_links(
             const auto* ids = elements_by_node.find(n.holder);
             if (ids == nullptr || !ids->contains(n.holder_element))
                 return make_error_code(errc::bad_data);
+        }
+        // A husk-flagged node is held only by its holder's husk
+        // mark: the entry or element must name this node as its
+        // husk, or the flag claims an absence nothing proves.
+        if (n.husk) {
+            bool proved = false;
+            if (by_key) {
+                for (const snapshot_entry& e : (*holder)->entries)
+                    if (e.key == n.holder_key && e.husk &&
+                        e.husk_id == n.id && e.child == k_root_id)
+                        proved = true;
+            } else {
+                for (const snapshot_element& e : (*holder)->elements)
+                    if (e.id == n.holder_element && e.husk &&
+                        e.id == n.id)
+                        proved = true;
+            }
+            if (!proved) return make_error_code(errc::bad_data);
         }
     }
     return std::error_code{};
@@ -599,6 +652,7 @@ std::vector<std::uint8_t> encode_snapshot(const snapshot_data& snap) {
         w.id(n.holder);
         w.str(n.holder_key);
         w.id(n.holder_element);
+        w.u8(n.husk ? 1 : 0);
         switch (n.kind) {
             case node::kind::map:
                 encode_map_entries(w, n);
@@ -628,9 +682,8 @@ std::error_code decode_snapshot(const std::uint8_t* data, std::size_t size,
     if (std::memcmp(magic, k_snapshot_magic, 4) != 0)
         return make_error_code(errc::bad_data);
     std::uint16_t version = 0;
-    if (!r.u16(version) || (version != k_snapshot_version &&
-                            version != k_snapshot_version_v2 &&
-                            version != k_snapshot_version_v1))
+    if (!r.u16(version) || version == 0 ||
+        version > k_snapshot_version)
         return make_error_code(errc::bad_data);
     if (auto ec = decode_frontier(r, out); ec) return ec;
     std::uint32_t node_count = 0;
@@ -645,7 +698,7 @@ std::error_code decode_snapshot(const std::uint8_t* data, std::size_t size,
     bool have_root = false;
     for (std::uint32_t i = 0; i < node_count; ++i) {
         snapshot_node n;
-        if (auto ec = decode_node_header(r, n, have_root, node_ids); ec)
+        if (auto ec = decode_node_header(r, n, have_root, node_ids, version); ec)
             return ec;
         switch (n.kind) {
             case node::kind::map:

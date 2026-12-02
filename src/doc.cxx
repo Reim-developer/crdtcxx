@@ -773,14 +773,33 @@ struct doc::impl {
         return *found;
     }
 
+    // find_node for op application: a retained husk subtree is
+    // absent from the visible tree, but its contents are real
+    // state — an op acting on it (a put into the husked map,
+    // an increment of the husked counter) applies to those
+    // contents exactly as it would on a doc that never
+    // compacted, where the node sits present as an orphan.
+    // Buffering such ops until a restore instead would stall
+    // their actor's whole chain behind a materialization that
+    // may never come, while uncompacted replicas apply them
+    // at once. Visibility (dump, paths, patches) keeps using
+    // find_node: the husk stays invisible until a restore or
+    // duplicate creation op materializes it.
+    detail::node* find_node_any(const detail::op_id& id) {
+        if (is_pruned(id)) return nullptr;
+        auto* found = nodes_.find(id);
+        if (found == nullptr) return nullptr;
+        return *found;
+    }
+
     detail::node* root() { return nodes_.at(detail::k_root_id); }
 
     detail::node* create_node(const detail::op_id& id, detail::node::kind kind) {
         if (detail::node* existing = find_node(id)) return existing;
         husk_ids_.erase(id);  // materializing: no longer a husk
         husk_holders_.erase(id);
-        // A husk shell left by compact() is reused: it is already
-        // emptied, so clearing the flag brings the node back.
+        // A retained husk subtree is reused as-is: clearing the
+        // flag brings the node back with its contents.
         if (auto* found = nodes_.find(id);
             found != nullptr && (*found)->dropped_husk) {
             detail::node* n = *found;
@@ -1128,6 +1147,27 @@ struct doc::impl {
         return false;
     }
 
+    // resolve_node for the node an op acts on: a retained husk
+    // subtree counts as present (see find_node_any), so ops
+    // into it apply instead of buffering behind a restore.
+    bool resolve_acted(const detail::op_id& id, const group_overlay* ov,
+                       detail::node::kind& kind, detail::node** node) {
+        if (detail::node* n = find_node_any(id)) {
+            kind = n->type;
+            *node = n;
+            return true;
+        }
+        if (ov != nullptr) {
+            const auto* found = ov->nodes.find(id);
+            if (found != nullptr) {
+                kind = *found;
+                *node = nullptr;
+                return true;
+            }
+        }
+        return false;
+    }
+
     // True when the element exists in the parent's real elements or
     // in the group overlay (created by an earlier member). `parent`
     // is the node resolve_node returned (null when the parent exists
@@ -1259,7 +1299,7 @@ struct doc::impl {
         }
         detail::node::kind kind;
         detail::node* node = nullptr;
-        if (!resolve_node(acted, ov, kind, &node))
+        if (!resolve_acted(acted, ov, kind, &node))
             return make_error_code(errc::not_found);
         if (resolved != nullptr) *resolved = node;
         switch (o.kind) {
@@ -2591,18 +2631,16 @@ struct doc::impl {
     }
 
     // Drop a tombstoned subtree rooted at `n`: free every node's
-    // members and record every node id as pruned — except the
-    // root when its holder was husk-marked (`root_is_husk`): a
-    // husk root may be materialized back by a later restore or
-    // duplicate creation op, so it is flagged dropped_husk
-    // instead of pruned (pruned means gone for good, and the
-    // materialization paths key off that distinction). The
-    // holder's link to the root is cleared by the caller. The
-    // node structs themselves stay in the arena (and in the node
-    // table, emptied) — the arena never shrinks — but their heap
-    // storage (entries/slots tables, element payloads) is freed,
-    // and the tables are left empty for reuse.
-    void drop_subtree(detail::node* n, bool root_is_husk) {
+    // members and record every node id as pruned (gone for
+    // good). Husk-marked roots never reach here — their
+    // subtrees are retained for a later restore (see
+    // drop_tombstoned_subtrees). The holder's link to the root
+    // is cleared by the caller. The node structs themselves
+    // stay in the arena (and in the node table, emptied) — the
+    // arena never shrinks — but their heap storage
+    // (entries/slots tables, element payloads) is freed, and
+    // the tables are left empty for reuse.
+    void drop_subtree(detail::node* n) {
         std::vector<detail::node*> stack;
         stack.push_back(n);
         std::vector<detail::node*> order;
@@ -2647,11 +2685,7 @@ struct doc::impl {
             cur->holder_element = nullptr;
             cur->holder_key.clear();
             cur->version = 0;
-            if (cur == n && root_is_husk) {
-                cur->dropped_husk = true;
-            } else {
-                pruned_nodes_.insert(cur->id);
-            }
+            pruned_nodes_.insert(cur->id);
         }
     }
 
@@ -2722,10 +2756,10 @@ struct doc::impl {
             // it would disconnect the visible state. The holder
             // becomes a husk (see map_entry::husk): it held a
             // container, so a later duplicate creation op or
-            // restore may bring the node back empty — and only a
-            // marked husk may. The husk records the dropped
-            // node's kind tag in its scalar, so a wrong-kind
-            // op cannot rebuild it as another kind.
+            // restore may bring the node back — and only a
+            // marked husk may. The husk records the node's kind
+            // tag in its scalar, so a wrong-kind op cannot
+            // rebuild it as another kind.
             detail::node* holder = r->holder_node;
             bool husk_marked = false;
             if (holder->type == detail::node::kind::map) {
@@ -2752,8 +2786,20 @@ struct doc::impl {
                 husk_ids_.insert(r->id);
                 if (holder->type == detail::node::kind::map)
                     husk_holders_[r->id] = {holder->id, r->holder_key};
+                // Retain the subtree: a restore must bring back
+                // the same state a doc that never compacted
+                // would restore (counter totals, list elements,
+                // map entries), and the ops that built that
+                // state sit below the frontier, so no sync will
+                // ever re-send them. The root is flagged absent
+                // (find_node hides it) until a restore or a
+                // duplicate creation op materializes it; the
+                // subtree becomes droppable when the holder's
+                // husk proof is overwritten.
+                r->dropped_husk = true;
+            } else {
+                drop_subtree(r);
             }
-            drop_subtree(r, husk_marked);
         }
     }
 
@@ -2915,7 +2961,7 @@ struct doc::impl {
         nodes.reserve(nodes_.size());
         for (auto& [id, n] : nodes_) {
             (void)id;
-            if (is_pruned(n->id) || n->dropped_husk) continue;
+            if (is_pruned(n->id)) continue;
             nodes.push_back(n);
         }
         std::sort(nodes.begin(), nodes.end(),
@@ -2926,6 +2972,7 @@ struct doc::impl {
             detail::snapshot_node sn;
             sn.kind = n->type;
             sn.id = n->id;
+            sn.husk = n->dropped_husk;
             if (n->holder_node != nullptr) {
                 sn.holder = n->holder_node->id;
                 sn.holder_key = n->holder_key;
@@ -3165,7 +3212,13 @@ struct doc::impl {
                     ? nullptr
                     : *holder->elements.find(sn.holder_element);
         }
+        // Husk interiors are absent until materialized; flag
+        // them only now, after the linking above used find_node.
+        for (const detail::snapshot_node& sn : data.nodes)
+            if (sn.husk) find_node(sn.id)->dropped_husk = true;
         pruned_frontier_ = data.frontier;
+        const auto own_fit = data.frontier.find(actor_id);
+        own_last_ = own_fit == data.frontier.end() ? 0 : own_fit->second;
         clock = clock_floor;
         for (const auto& [actor, lamport] : data.frontier)
             if (lamport > clock) clock = lamport;
