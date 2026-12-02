@@ -138,9 +138,20 @@ std::error_code sync_session::recompute(doc& d) const {
     // Keep the peer's picture of us current. The equal-but-
     // pending case also lands here: re-announcing makes the
     // peer resend its update batch, which carries whatever
-    // the pending ops are waiting on.
-    if (vec_sent_ != my || (equal && d.pending_count() != 0))
+    // the pending ops are waiting on. That nudge fires once
+    // per (my vector, peer vector) pair — if the resent batch
+    // still cannot resolve the pending ops, nothing more can
+    // be done until a vector changes, and re-announcing in a
+    // loop would spin take_outgoing() forever.
+    if (vec_sent_ != my) {
         queue_hello(my);
+    } else if (equal && d.pending_count() != 0) {
+        const auto key = std::make_pair(my, peer_vec_);
+        if (pending_nudge_for_ != key) {
+            queue_hello(my);
+            pending_nudge_for_ = key;
+        }
+    }
     return {};
 }
 
@@ -231,20 +242,31 @@ bool sync_session::converged_impl(doc& d) const {
            d.pending_count() == 0;
 }
 
+// The public entry points catch bad_alloc from the session's
+// own buffers and report no_memory, matching doc's contract
+// that no method throws.
 std::error_code sync_session::start() {
-    if (sync_doc_ != nullptr)
-        return sync_doc_->with_lock(
-            [this](doc& d) { return start_impl(d); });
-    return start_impl(*doc_);
+    try {
+        if (sync_doc_ != nullptr)
+            return sync_doc_->with_lock(
+                [this](doc& d) { return start_impl(d); });
+        return start_impl(*doc_);
+    } catch (const std::bad_alloc&) {
+        return make_error_code(errc::no_memory);
+    }
 }
 
 std::error_code sync_session::deliver(const std::uint8_t* data,
                                       std::size_t size) {
-    if (sync_doc_ != nullptr)
-        return sync_doc_->with_lock([this, data, size](doc& d) {
-            return deliver_impl(d, data, size);
-        });
-    return deliver_impl(*doc_, data, size);
+    try {
+        if (sync_doc_ != nullptr)
+            return sync_doc_->with_lock([this, data, size](doc& d) {
+                return deliver_impl(d, data, size);
+            });
+        return deliver_impl(*doc_, data, size);
+    } catch (const std::bad_alloc&) {
+        return make_error_code(errc::no_memory);
+    }
 }
 
 std::error_code sync_session::deliver(
@@ -253,24 +275,33 @@ std::error_code sync_session::deliver(
 }
 
 bool sync_session::take_outgoing(std::vector<std::uint8_t>& out) {
-    if (sync_doc_ != nullptr)
-        return sync_doc_->with_lock([this, &out](doc& d) {
-            return take_outgoing_impl(d, out);
-        });
-    return take_outgoing_impl(*doc_, out);
+    try {
+        if (sync_doc_ != nullptr)
+            return sync_doc_->with_lock([this, &out](doc& d) {
+                return take_outgoing_impl(d, out);
+            });
+        return take_outgoing_impl(*doc_, out);
+    } catch (const std::bad_alloc&) {
+        return false;
+    }
 }
 
 bool sync_session::converged() const {
-    if (sync_doc_ != nullptr)
-        return sync_doc_->with_lock(
-            [this](doc& d) { return converged_impl(d); });
-    return converged_impl(*doc_);
+    try {
+        if (sync_doc_ != nullptr)
+            return sync_doc_->with_lock(
+                [this](doc& d) { return converged_impl(d); });
+        return converged_impl(*doc_);
+    } catch (const std::bad_alloc&) {
+        return false;
+    }
 }
 
 std::error_code run_sync(sync_session& session,
                          sync_transport& transport) {
     if (const std::error_code ec = session.start()) return ec;
     std::vector<std::uint8_t> msg;
+    try {
     while (!session.converged()) {
         while (session.take_outgoing(msg)) {
             if (const std::error_code ec =
@@ -282,6 +313,9 @@ std::error_code run_sync(sync_session& session,
             return ec;
         if (const std::error_code ec = session.deliver(msg))
             return ec;
+    }
+    } catch (const std::bad_alloc&) {
+        return make_error_code(errc::no_memory);
     }
     return {};
 }

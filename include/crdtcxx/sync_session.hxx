@@ -10,6 +10,7 @@
 #include <map>
 #include <optional>
 #include <system_error>
+#include <utility>
 #include <vector>
 
 namespace crdt {
@@ -39,6 +40,10 @@ namespace crdt {
 // re-announce and restart the exchange. Malformed messages
 // return bad_data and leave the session usable.
 //
+// Like doc, no session method throws: allocation failure is
+// reported as errc::no_memory (take_outgoing() and converged()
+// report it as false).
+//
 // A session is single-threaded, like the doc it wraps, and the
 // doc must outlive it. A session built on a sync_doc locks it
 // for every call, so the pump may run on a different thread
@@ -56,7 +61,7 @@ public:
     // Queue a hello announcing this doc's state vector. Call
     // once to begin; call again to re-announce after a lost
     // message or a reconnect.
-    std::error_code start();
+    [[nodiscard]] std::error_code start();
 
     // Feed one message received from the peer. Replies, if any,
     // are queued for take_outgoing().
@@ -103,6 +108,10 @@ private:
     mutable std::optional<vec> done_sent_for_;
     mutable std::optional<vec> update_sent_for_;
     mutable std::optional<vec> snapshot_sent_for_;
+    // (my vector, peer vector) at the last re-announce sent
+    // because ops were pending despite equal vectors; keeps
+    // that nudge from repeating until something changes.
+    mutable std::optional<std::pair<vec, vec>> pending_nudge_for_;
 };
 
 // A blocking transport for run_sync: send one whole message,
