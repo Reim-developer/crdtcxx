@@ -543,13 +543,16 @@ TEST(Transaction, CompleteGroupWaitsForDependency) {
 // for the group is malformed and dropped on arrival; the group
 // waits, and recovers when the member arrives with the right size.
 // The forged byte is the low byte of the second op's group-size
-// field. Layout of a 2-put tx save (actor 1): header 10 bytes,
-// then op 1 (68 bytes: id 16, prev 8, marker 1, group lamport 8,
-// size 4, kind 1, parent 16, key len 4, key 1, tag 1, i64 8), so
-// op 2 starts at 78; its marker is at 102 and its group size at
-// 111..114. The marker assertions anchor the layout: if the
-// encoding changes, they fail first instead of patching a silent
-// wrong byte.
+// field, and the record hash is recomputed over the forged
+// record so the decoder accepts it and the group layer is what
+// drops the member. Layout of a 2-put tx save (actor 1): header
+// 10 bytes, then op 1 (84 bytes: id 16, prev lamport 8, prev
+// hash 8, marker 1, group lamport 8, size 4, kind 1, parent 16,
+// key len 4, key 1, tag 1, i64 8, record hash 8), so op 2 starts
+// at 94; its marker is at 126 and its group size at 135..138.
+// The marker assertions anchor the layout: if the encoding
+// changes, they fail first instead of patching a silent wrong
+// byte.
 TEST(Transaction, GroupSizeMismatchDropsMember) {
     crdt::doc d(1);
     {
@@ -559,11 +562,21 @@ TEST(Transaction, GroupSizeMismatchDropsMember) {
         ASSERT_FALSE(tx.commit());
     }
     const std::vector<std::uint8_t> valid = save_of(d);
-    ASSERT_EQ(valid.size(), 146u);  // 10 header + 68 + 68
-    ASSERT_EQ(valid[34], 7u);       // op 1 marker
-    ASSERT_EQ(valid[102], 7u);      // op 2 marker
+    ASSERT_EQ(valid.size(), 178u);  // 10 header + 84 + 84
+    ASSERT_EQ(valid[42], 7u);       // op 1 marker
+    ASSERT_EQ(valid[126], 7u);      // op 2 marker
     std::vector<std::uint8_t> forged = valid;
-    forged[111] = 3;  // op 2 now claims group size 3; op 1 claims 2
+    forged[135] = 3;  // op 2 now claims group size 3; op 1 claims 2
+    // Re-seal op 2's record hash (FNV-1a 64 over the record bytes
+    // before it) so the forgery reaches the group layer.
+    std::uint64_t hash = 14695981039346656037ULL;
+    for (std::size_t i = 94; i < 170; ++i) {
+        hash ^= forged[i];
+        hash *= 1099511628211ULL;
+    }
+    for (int i = 0; i < 8; ++i)
+        forged[170 + i] =
+            static_cast<std::uint8_t>(hash >> (8 * i));
     crdt::doc peer(2);
     ASSERT_FALSE(peer.load(forged));
     // Member 1 is held (group size 2); member 2 was dropped.

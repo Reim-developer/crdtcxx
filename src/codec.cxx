@@ -15,10 +15,13 @@
 // (if constexpr on std::endian) and byte loops elsewhere.
 //
 // Layout:
-//   magic "CRDT" (4 bytes), version u16 = 2, op_count u32
+//   magic "CRDT" (4 bytes), version u16 = 3, op_count u32
 //   per op: lamport u64, actor u64, prev_lamport u64 (the
-//   actor's previous op; 0 for its first), kind u8, then kind
-//   fields:
+//   actor's previous op; 0 for its first; all-ones for a
+//   re-saved legacy op with no chain link), prev_hash u64
+//   (that op's hash; 0 when there is none), kind u8, then kind
+//   fields, then the op's own hash u64 (FNV-1a over the record
+//   bytes before it):
 //     map_put:     parent id (u64,u64), key (u32 len + bytes), value
 //     map_remove:  parent id, key
 //     list_insert: parent id, after id, value
@@ -35,9 +38,14 @@
 //
 // Wire compatibility: version 2 adds prev_lamport to every op,
 // so a version 1 reader rejects a version 2 save with bad_data
-// (its version check) instead of misreading it. This reader
-// accepts version 1 saves, decoding their ops with prev_lamport
-// 0. Within a version, new op kinds are the extension point —
+// (its version check) instead of misreading it. Version 3 adds
+// prev_hash and the op's own hash: the hash chain makes a
+// corrupted or forked stream detectable at load time instead
+// of silently divergent. This reader accepts version 1 saves
+// (ops decode unchained, prev_lamport 0) and version 2 saves
+// (prev_hash unknown, decoded as 0; each op's hash is computed
+// from its fields so chain checks and duplicate detection work
+// the same). Within a version, new op kinds are the extension point —
 // a reader rejects any op whose kind byte it does not know
 // with a clean bad_data, so a save containing newer kinds
 // fails loudly on old readers instead of silently corrupting
@@ -50,6 +58,7 @@
 
 #include <bit>
 #include <cstring>
+#include <limits>
 #include <utility>
 
 namespace crdt::detail {
@@ -57,10 +66,12 @@ namespace {
 
 constexpr std::uint8_t k_magic[4] = {'C', 'R', 'D', 'T'};
 // Version 2 adds each op's prev_lamport (its actor's previous
-// op) after the op id. Version 1 logs decode with prev_lamport
-// 0: their ops carry no chain, so they apply in delivery order
-// as before.
-constexpr std::uint16_t k_format_version = 2;
+// op) after the op id. Version 3 adds prev_hash after it and
+// the op's own hash at the end of the record. Version 1 logs
+// decode with prev_lamport 0 and no chain; version 2 logs
+// decode with prev_hash 0 (unknown) and a hash computed from
+// the op's fields.
+constexpr std::uint16_t k_format_version = 3;
 
 constexpr std::uint8_t k_op_map_put = 0;
 constexpr std::uint8_t k_op_map_remove = 1;
@@ -236,10 +247,25 @@ inline constexpr void (*k_op_encoders[])(byte_writer&, const op&) = {
     encode_op_typed<op_kind::map_restore>,
 };
 
-inline void encode_op(byte_writer& w, const op& o) {
+// Predecessor-Lamport sentinel for an unchained legacy op (one
+// decoded from a version 1 log, which carries no chain link).
+// Re-saving such an op as a chained first op (predecessor 0)
+// would subject it to the chain-head rule on reload, and a
+// legacy op that applied out of Lamport order (its dependency
+// arrived later) would then be dropped as a fork — the save
+// would not round-trip. The sentinel keeps it unchained: it
+// applies in dependency order, exactly as it did from the
+// version 1 bytes.
+inline constexpr std::uint64_t k_prev_unchained =
+    (std::numeric_limits<std::uint64_t>::max)();
+
+// One op record without its trailing hash: id, chain link,
+// group marker when grouped, then the kind fields.
+inline void write_op_record(byte_writer& w, const op& o) {
     w.u64(o.id.lamport);
     w.u64(o.id.actor);
-    w.u64(o.prev_lamport);
+    w.u64(o.chained ? o.prev_lamport : k_prev_unchained);
+    w.u64(o.prev_hash);
     if (o.group_lamport != 0) {
         // Grouped op: the marker, the group lamport, and the group
         // size go before the real kind byte. 13 bytes per member.
@@ -248,6 +274,12 @@ inline void encode_op(byte_writer& w, const op& o) {
         w.u32(o.group_size);
     }
     k_op_encoders[static_cast<std::size_t>(o.kind)](w, o);
+}
+
+inline void encode_op(byte_writer& w, const op& o) {
+    const std::size_t start = w.mark();
+    write_op_record(w, o);
+    w.u64(w.hash_from(start));
 }
 
 template <std::uint8_t T>
@@ -398,6 +430,14 @@ inline constexpr bool (*k_op_decoders[])(reader&, op&) = {
 
 }  // namespace
 
+std::uint64_t compute_op_hash(const op& o) {
+    std::vector<std::uint8_t> buf;
+    buf.reserve(64);
+    byte_writer w(buf);
+    write_op_record(w, o);
+    return w.hash_from(0);
+}
+
 std::vector<std::uint8_t> encode_ops(const std::vector<op>& ops) {
     std::vector<std::uint8_t> out;
     out.reserve(10 + ops.size() * 40);  // ~40 bytes per op, observed
@@ -455,9 +495,12 @@ std::error_code decode_ops(const std::uint8_t* data, std::size_t size,
         return make_error_code(errc::bad_data);
     std::uint32_t count = 0;
     if (!r.u32(count)) return make_error_code(errc::bad_data);
-    // Every op is at least 17 bytes (id + kind); a larger count cannot
-    // be real. This also bounds the reserve below by the input size.
-    if (static_cast<std::size_t>(count) * 17 > r.n)
+    // Every op is at least 17 bytes in version 1 (id + kind), 25
+    // in version 2 (prev_lamport), 41 in version 3 (prev_hash and
+    // the record hash); a larger count cannot be real. This also
+    // bounds the reserve below by the input size.
+    const std::size_t min_record = version >= 3 ? 41 : (version == 2 ? 25 : 17);
+    if (static_cast<std::size_t>(count) * min_record > r.n)
         return make_error_code(errc::bad_data);
     out.reserve(count);
     // Op ids are unique in a valid log. A repeated id is corrupt input:
@@ -471,6 +514,7 @@ std::error_code decode_ops(const std::uint8_t* data, std::size_t size,
     seen.reserve(count);
     for (std::uint32_t i = 0; i < count; ++i) {
         op o;
+        const std::uint8_t* record_start = r.p;
         if (!r.u64(o.id.lamport) || !r.u64(o.id.actor))
             return make_error_code(errc::bad_data);
         if (o.id.lamport == 0 || o.id.actor == 0)
@@ -480,9 +524,24 @@ std::error_code decode_ops(const std::uint8_t* data, std::size_t size,
         if (version >= 2) {
             if (!r.u64(o.prev_lamport))
                 return make_error_code(errc::bad_data);
-            // The predecessor is an earlier op of the same
-            // actor: its lamport is strictly below this op's.
-            if (o.prev_lamport >= o.id.lamport)
+            if (version >= 3 && o.prev_lamport == k_prev_unchained) {
+                // A re-saved legacy op: no chain link (see
+                // write_op_record).
+                o.chained = false;
+                o.prev_lamport = 0;
+            } else if (o.prev_lamport >= o.id.lamport) {
+                // The predecessor is an earlier op of the same
+                // actor: its lamport is strictly below this op's.
+                return make_error_code(errc::bad_data);
+            }
+        } else {
+            o.chained = false;
+        }
+        if (version >= 3) {
+            if (!r.u64(o.prev_hash))
+                return make_error_code(errc::bad_data);
+            // No predecessor, no predecessor hash.
+            if (o.prev_lamport == 0 && o.prev_hash != 0)
                 return make_error_code(errc::bad_data);
         }
         std::uint8_t kind = 0;
@@ -518,6 +577,19 @@ std::error_code decode_ops(const std::uint8_t* data, std::size_t size,
         o.kind = kind_from_wire(kind);
         if (!k_op_decoders[static_cast<std::size_t>(o.kind)](r, o))
             return make_error_code(errc::bad_data);
+        if (version >= 3) {
+            // The record hash covers every record byte before it:
+            // any flipped byte in the id, chain link, or payload
+            // fails here instead of applying as a different op.
+            const std::uint8_t* hash_at = r.p;
+            if (!r.u64(o.hash)) return make_error_code(errc::bad_data);
+            if (fnv1a64(record_start,
+                        static_cast<std::size_t>(hash_at - record_start)) !=
+                o.hash)
+                return make_error_code(errc::bad_data);
+        } else {
+            o.hash = compute_op_hash(o);
+        }
         out.push_back(std::move(o));
     }
     if (r.n != 0) return make_error_code(errc::bad_data);  // trailing bytes

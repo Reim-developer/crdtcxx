@@ -467,6 +467,23 @@ TEST(Text, DuplicateDeleteTargetIsHarmless) {
                           target_c.end());
     ASSERT_NE(at, bytes.end());
     std::copy(target_b.begin(), target_b.end(), at);  // targets: b, b, d
+    // Re-seal the delete record's hash (FNV-1a 64 over the record
+    // bytes before it) so the forgery reaches the apply layer:
+    // the duplicate target, not byte corruption, is under test.
+    // The delete op's id (8, 1) occurs once, at its record start.
+    const std::vector<std::uint8_t> delete_id = id_bytes(8);
+    ASSERT_EQ(count_occurrences(delete_id), 1u);
+    const auto rec = std::search(bytes.begin(), bytes.end(),
+                                 delete_id.begin(), delete_id.end());
+    ASSERT_NE(rec, bytes.end());
+    std::uint64_t hash = 14695981039346656037ULL;
+    for (auto it = rec; it != bytes.end() - 8; ++it) {
+        hash ^= *it;
+        hash *= 1099511628211ULL;
+    }
+    for (int i = 0; i < 8; ++i)
+        bytes[bytes.size() - 8 + i] =
+            static_cast<std::uint8_t>(hash >> (8 * i));
     crdt::doc e(2);
     ASSERT_FALSE(e.load(bytes));
     EXPECT_EQ(get_str(e, k("t")), "acef");

@@ -193,15 +193,32 @@ struct op {
     std::uint32_t group_size = 0;
     std::uint64_t group_lamport = 0;
     // The lamport of this actor's previous op (0 for the actor's
-    // first op). Ops chain per actor: an op applies only once
-    // its predecessor has, so the applied set per actor is
-    // always a chain prefix and the per-actor maximum lamport
-    // is a sound coverage claim for the state vector. Without
-    // the chain, an op delivered ahead of a same-actor
+    // first op). Ops chain per actor: an op applies only when
+    // its predecessor is the actor's current chain head, so the
+    // applied set per actor is always one chain prefix and the
+    // head is a sound coverage claim for the state vector.
+    // Without the chain, an op delivered ahead of a same-actor
     // predecessor (a group held back while a later ungrouped op
     // applies) would advance the maximum past the missing op,
     // and incremental sync would never re-send it.
     std::uint64_t prev_lamport = 0;
+    // The hash of the predecessor op (0 when there is none, or
+    // when the op was decoded from a pre-hash wire version and
+    // the predecessor's hash is unknown). Together with
+    // prev_lamport this pins the predecessor's identity, not
+    // just its position: two different ops cannot both claim
+    // the same head.
+    std::uint64_t prev_hash = 0;
+    // This op's own hash: FNV-1a over its wire record (see
+    // codec.cxx). Computed when the op is recorded or decoded;
+    // 0 only transiently, before either happens.
+    std::uint64_t hash = 0;
+    // True when prev_lamport is authoritative (wire version 2
+    // and later, and locally created ops). Version 1 logs carry
+    // no predecessor; their ops decode with prev_lamport 0 and
+    // chained false, and the chain check treats them as
+    // unchained legacy ops.
+    bool chained = true;
     op_id parent{};  // map_put/map_remove/map_restore/list_insert/
                       // list_remove/list_restore
     std::string key;  // map_put/map_remove/map_restore
@@ -615,6 +632,10 @@ struct stream_encoder {
 std::vector<std::uint8_t> encode_ops(const std::vector<op>& ops);
 std::error_code decode_ops(const std::uint8_t* data, std::size_t size,
                            std::vector<op>& out);
+// The op's integrity hash: FNV-1a over its wire record (the
+// record carries prev_hash, so the hash binds the op to its
+// predecessor). Deterministic in the op's fields alone.
+std::uint64_t compute_op_hash(const op& o);
 
 // Snapshot materialization: the doc's applied state as plain data,
 // for encode_snapshot/decode_snapshot. One entry per map key, one

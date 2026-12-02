@@ -12,6 +12,20 @@
 
 namespace crdt::detail {
 
+// FNV-1a 64-bit: the integrity hash for op records and snapshot
+// bodies. It detects corruption (a flipped byte anywhere in the
+// hashed range changes the result); it is not a signature — a
+// peer that recomputes hashes can still forge a consistent
+// chain, so authenticity remains the transport's job.
+inline std::uint64_t fnv1a64(const std::uint8_t* p, std::size_t n) noexcept {
+    std::uint64_t h = 14695981039346656037ULL;
+    for (std::size_t i = 0; i < n; ++i) {
+        h ^= p[i];
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
 // Payload tags (value: tag u8 + payload). Shared so the snapshot
 // codec writes the same scalar encoding as the op log.
 constexpr std::uint8_t k_tag_null = 0;
@@ -55,6 +69,12 @@ struct byte_writer {
     void str(const std::string& s) {
         u32(static_cast<std::uint32_t>(s.size()));
         bytes(s.data(), s.size());
+    }
+    // The current end position, for hashing a record just
+    // written: hash_from(mark) hashes the bytes since `mark`.
+    std::size_t mark() const { return out->size(); }
+    std::uint64_t hash_from(std::size_t start) const {
+        return fnv1a64(out->data() + start, out->size() - start);
     }
 
 private:

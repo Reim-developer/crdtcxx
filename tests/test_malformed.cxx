@@ -71,7 +71,7 @@ TEST(Malformed, BadMagicVersionAndTrailingBytes) {
     EXPECT_EQ(d1.op_count(), 0u);
 
     std::vector<std::uint8_t> bad_version = good;
-    bad_version[4] = 3;  // version u16 LE low byte: from the future
+    bad_version[4] = 4;  // version u16 LE low byte: from the future
     crdt::doc d2(3);
     EXPECT_TRUE(is_bad_data(d2.load(bad_version)));
     EXPECT_EQ(d2.op_count(), 0u);

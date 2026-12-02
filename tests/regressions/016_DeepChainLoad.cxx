@@ -143,10 +143,24 @@ TEST(Regression016, DeepChainLoadIsLinear) {
     EXPECT_EQ(std::get<std::int64_t>(v.data), 42);
     EXPECT_EQ(d.get(deep_path(kDepth, "missing"), v),
               make_error_code(errc::not_found));
-    // The log round-trips byte-identically.
+    // The log round-trips: the hand-crafted bytes are wire
+    // version 2, so the re-save is version 3 — loading it into
+    // a fresh doc reproduces the state, and saving that is
+    // byte-identical.
     std::vector<std::uint8_t> resaved;
     ASSERT_FALSE(d.save(resaved));
-    EXPECT_EQ(resaved, bytes);
+    crdt::doc d2(9);
+    ASSERT_FALSE(d2.load(resaved));
+    EXPECT_EQ(d2.op_count(), d.op_count());
+    std::map<std::uint64_t, std::uint64_t> sv2;
+    ASSERT_FALSE(d2.state_vector(sv2));
+    EXPECT_EQ(sv2, sv);
+    value v2;
+    ASSERT_FALSE(d2.get(deep_path(kDepth, "leaf"), v2));
+    EXPECT_EQ(std::get<std::int64_t>(v2.data), 42);
+    std::vector<std::uint8_t> resaved2;
+    ASSERT_FALSE(d2.save(resaved2));
+    EXPECT_EQ(resaved2, resaved);
 
     // A local mutation at full depth still lands and reads back.
     path parent;
