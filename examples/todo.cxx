@@ -27,7 +27,7 @@ bool sync(crdt::doc& from, crdt::doc& to) {
 
 std::string dump_of(const crdt::doc& d) {
     std::string text;
-    d.dump(text);
+    if (d.dump(text)) return "<dump failed>";
     return text;
 }
 

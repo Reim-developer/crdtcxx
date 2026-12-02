@@ -8,6 +8,7 @@
 
 #include <gtest/gtest.h>
 
+#include <atomic>
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
@@ -367,9 +368,10 @@ TEST(SyncSession, SyncDocBackedSession) {
 
     // Another thread edits Alice's doc through sync_doc while
     // the main thread pumps the session.
+    std::atomic<bool> edit_failed{false};
     std::thread editor([&] {
         for (int i = 0; i < 100; ++i)
-            alice.increment({"views"}, 1);
+            if (alice.increment({"views"}, 1)) edit_failed = true;
     });
     pipe_stats stats;
     std::vector<std::uint8_t> msg;
@@ -379,6 +381,7 @@ TEST(SyncSession, SyncDocBackedSession) {
         if (sa.converged() && sb.converged()) break;
     }
     editor.join();
+    EXPECT_FALSE(edit_failed.load());
     ASSERT_TRUE(pump(sa, sb, stats));
     std::string da;
     ASSERT_FALSE(alice.dump(da));

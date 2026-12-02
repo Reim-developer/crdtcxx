@@ -40,48 +40,48 @@ public:
     sync_transaction(sync_transaction&&) = default;
     sync_transaction& operator=(sync_transaction&&) = default;
 
-    std::error_code put(const path& parent, const std::string& key,
+    [[nodiscard]] std::error_code put(const path& parent, const std::string& key,
                         const value& scalar) {
         return tx_.put(parent, key, scalar);
     }
-    std::error_code put_counter(const path& parent,
+    [[nodiscard]] std::error_code put_counter(const path& parent,
                                 const std::string& key) {
         return tx_.put_counter(parent, key);
     }
-    std::error_code make_map(const path& parent, const std::string& key) {
+    [[nodiscard]] std::error_code make_map(const path& parent, const std::string& key) {
         return tx_.make_map(parent, key);
     }
-    std::error_code make_list(const path& parent, const std::string& key) {
+    [[nodiscard]] std::error_code make_list(const path& parent, const std::string& key) {
         return tx_.make_list(parent, key);
     }
-    std::error_code make_text(const path& parent, const std::string& key) {
+    [[nodiscard]] std::error_code make_text(const path& parent, const std::string& key) {
         return tx_.make_text(parent, key);
     }
-    std::error_code insert(const path& parent, std::size_t index,
+    [[nodiscard]] std::error_code insert(const path& parent, std::size_t index,
                            const value& scalar) {
         return tx_.insert(parent, index, scalar);
     }
-    std::error_code insert_counter(const path& parent, std::size_t index) {
+    [[nodiscard]] std::error_code insert_counter(const path& parent, std::size_t index) {
         return tx_.insert_counter(parent, index);
     }
-    std::error_code make_map_at(const path& parent, std::size_t index) {
+    [[nodiscard]] std::error_code make_map_at(const path& parent, std::size_t index) {
         return tx_.make_map_at(parent, index);
     }
-    std::error_code make_list_at(const path& parent, std::size_t index) {
+    [[nodiscard]] std::error_code make_list_at(const path& parent, std::size_t index) {
         return tx_.make_list_at(parent, index);
     }
-    std::error_code make_text_at(const path& parent, std::size_t index) {
+    [[nodiscard]] std::error_code make_text_at(const path& parent, std::size_t index) {
         return tx_.make_text_at(parent, index);
     }
-    std::error_code remove(const path& target) { return tx_.remove(target); }
-    std::error_code increment(const path& target, std::int64_t delta) {
+    [[nodiscard]] std::error_code remove(const path& target) { return tx_.remove(target); }
+    [[nodiscard]] std::error_code increment(const path& target, std::int64_t delta) {
         return tx_.increment(target, delta);
     }
-    std::error_code insert_text(const path& target, std::size_t index,
+    [[nodiscard]] std::error_code insert_text(const path& target, std::size_t index,
                                 std::string_view text) {
         return tx_.insert_text(target, index, text);
     }
-    std::error_code delete_text(const path& target, std::size_t index,
+    [[nodiscard]] std::error_code delete_text(const path& target, std::size_t index,
                                 std::size_t length) {
         return tx_.delete_text(target, index, length);
     }
@@ -135,73 +135,73 @@ public:
         return doc_.pending_count();
     }
 
-    std::error_code put(const path& parent, const std::string& key,
+    [[nodiscard]] std::error_code put(const path& parent, const std::string& key,
                         const value& scalar) {
         std::lock_guard<std::mutex> guard(mutex_);
         return doc_.put(parent, key, scalar);
     }
-    std::error_code put_counter(const path& parent,
+    [[nodiscard]] std::error_code put_counter(const path& parent,
                                 const std::string& key) {
         std::lock_guard<std::mutex> guard(mutex_);
         return doc_.put_counter(parent, key);
     }
-    std::error_code make_map(const path& parent, const std::string& key) {
+    [[nodiscard]] std::error_code make_map(const path& parent, const std::string& key) {
         std::lock_guard<std::mutex> guard(mutex_);
         return doc_.make_map(parent, key);
     }
-    std::error_code make_list(const path& parent, const std::string& key) {
+    [[nodiscard]] std::error_code make_list(const path& parent, const std::string& key) {
         std::lock_guard<std::mutex> guard(mutex_);
         return doc_.make_list(parent, key);
     }
-    std::error_code insert(const path& parent, std::size_t index,
+    [[nodiscard]] std::error_code insert(const path& parent, std::size_t index,
                            const value& scalar) {
         std::lock_guard<std::mutex> guard(mutex_);
         return doc_.insert(parent, index, scalar);
     }
-    std::error_code insert_counter(const path& parent, std::size_t index) {
+    [[nodiscard]] std::error_code insert_counter(const path& parent, std::size_t index) {
         std::lock_guard<std::mutex> guard(mutex_);
         return doc_.insert_counter(parent, index);
     }
-    std::error_code make_map_at(const path& parent, std::size_t index) {
+    [[nodiscard]] std::error_code make_map_at(const path& parent, std::size_t index) {
         std::lock_guard<std::mutex> guard(mutex_);
         return doc_.make_map_at(parent, index);
     }
-    std::error_code make_list_at(const path& parent, std::size_t index) {
+    [[nodiscard]] std::error_code make_list_at(const path& parent, std::size_t index) {
         std::lock_guard<std::mutex> guard(mutex_);
         return doc_.make_list_at(parent, index);
     }
-    std::error_code remove(const path& target) {
+    [[nodiscard]] std::error_code remove(const path& target) {
         std::lock_guard<std::mutex> guard(mutex_);
         return doc_.remove(target);
     }
-    std::error_code increment(const path& target, std::int64_t delta) {
+    [[nodiscard]] std::error_code increment(const path& target, std::int64_t delta) {
         std::lock_guard<std::mutex> guard(mutex_);
         return doc_.increment(target, delta);
     }
-    std::error_code make_text(const path& parent, const std::string& key) {
+    [[nodiscard]] std::error_code make_text(const path& parent, const std::string& key) {
         std::lock_guard<std::mutex> guard(mutex_);
         return doc_.make_text(parent, key);
     }
-    std::error_code make_text_at(const path& parent, std::size_t index) {
+    [[nodiscard]] std::error_code make_text_at(const path& parent, std::size_t index) {
         std::lock_guard<std::mutex> guard(mutex_);
         return doc_.make_text_at(parent, index);
     }
-    std::error_code insert_text(const path& target, std::size_t index,
+    [[nodiscard]] std::error_code insert_text(const path& target, std::size_t index,
                                 std::string_view text) {
         std::lock_guard<std::mutex> guard(mutex_);
         return doc_.insert_text(target, index, text);
     }
-    std::error_code delete_text(const path& target, std::size_t index,
+    [[nodiscard]] std::error_code delete_text(const path& target, std::size_t index,
                                 std::size_t length) {
         std::lock_guard<std::mutex> guard(mutex_);
         return doc_.delete_text(target, index, length);
     }
 
-    std::error_code get(const path& target, value& out) const {
+    [[nodiscard]] std::error_code get(const path& target, value& out) const {
         std::lock_guard<std::mutex> guard(mutex_);
         return doc_.get(target, out);
     }
-    std::error_code dump(std::string& out) const {
+    [[nodiscard]] std::error_code dump(std::string& out) const {
         std::lock_guard<std::mutex> guard(mutex_);
         return doc_.dump(out);
     }
@@ -213,11 +213,11 @@ public:
         return sync_transaction(doc_.begin_transaction(), std::move(lock));
     }
 
-    std::error_code undo() {
+    [[nodiscard]] std::error_code undo() {
         std::lock_guard<std::mutex> guard(mutex_);
         return doc_.undo();
     }
-    std::error_code redo() {
+    [[nodiscard]] std::error_code redo() {
         std::lock_guard<std::mutex> guard(mutex_);
         return doc_.redo();
     }
@@ -230,7 +230,7 @@ public:
         return doc_.can_redo();
     }
 
-    std::error_code state_vector(
+    [[nodiscard]] std::error_code state_vector(
         std::map<std::uint64_t, std::uint64_t>& out) const {
         std::lock_guard<std::mutex> guard(mutex_);
         return doc_.state_vector(out);
@@ -276,7 +276,7 @@ public:
         std::lock_guard<std::mutex> guard(mutex_);
         return doc_.compact(stable_frontier);
     }
-    std::error_code take_patches(std::vector<patch>& out) {
+    [[nodiscard]] std::error_code take_patches(std::vector<patch>& out) {
         std::lock_guard<std::mutex> guard(mutex_);
         return doc_.take_patches(out);
     }

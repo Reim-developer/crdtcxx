@@ -137,23 +137,23 @@ public:
     transaction& operator=(const transaction&) = delete;
 
     // -- staging: same methods as doc, staging instead of applying --
-    std::error_code put(const path& parent, const std::string& key,
+    [[nodiscard]] std::error_code put(const path& parent, const std::string& key,
                         const value& scalar);
-    std::error_code put_counter(const path& parent, const std::string& key);
-    std::error_code make_map(const path& parent, const std::string& key);
-    std::error_code make_list(const path& parent, const std::string& key);
-    std::error_code make_text(const path& parent, const std::string& key);
-    std::error_code insert(const path& parent, std::size_t index,
+    [[nodiscard]] std::error_code put_counter(const path& parent, const std::string& key);
+    [[nodiscard]] std::error_code make_map(const path& parent, const std::string& key);
+    [[nodiscard]] std::error_code make_list(const path& parent, const std::string& key);
+    [[nodiscard]] std::error_code make_text(const path& parent, const std::string& key);
+    [[nodiscard]] std::error_code insert(const path& parent, std::size_t index,
                            const value& scalar);
-    std::error_code insert_counter(const path& parent, std::size_t index);
-    std::error_code make_map_at(const path& parent, std::size_t index);
-    std::error_code make_list_at(const path& parent, std::size_t index);
-    std::error_code make_text_at(const path& parent, std::size_t index);
-    std::error_code remove(const path& target);
-    std::error_code increment(const path& target, std::int64_t delta);
-    std::error_code insert_text(const path& target, std::size_t index,
+    [[nodiscard]] std::error_code insert_counter(const path& parent, std::size_t index);
+    [[nodiscard]] std::error_code make_map_at(const path& parent, std::size_t index);
+    [[nodiscard]] std::error_code make_list_at(const path& parent, std::size_t index);
+    [[nodiscard]] std::error_code make_text_at(const path& parent, std::size_t index);
+    [[nodiscard]] std::error_code remove(const path& target);
+    [[nodiscard]] std::error_code increment(const path& target, std::int64_t delta);
+    [[nodiscard]] std::error_code insert_text(const path& target, std::size_t index,
                                 std::string_view text);
-    std::error_code delete_text(const path& target, std::size_t index,
+    [[nodiscard]] std::error_code delete_text(const path& target, std::size_t index,
                                 std::size_t length);
 
     // Apply all staged ops as one atomic group. On any failure nothing
@@ -210,21 +210,21 @@ public:
     //
     // put/insert carry scalars only (null/bool/int/double/string);
     // containers and counters have their own ops below.
-    std::error_code put(const path& parent, const std::string& key,
+    [[nodiscard]] std::error_code put(const path& parent, const std::string& key,
                         const value& scalar);
-    std::error_code put_counter(const path& parent, const std::string& key);
-    std::error_code make_map(const path& parent, const std::string& key);
-    std::error_code make_list(const path& parent, const std::string& key);
+    [[nodiscard]] std::error_code put_counter(const path& parent, const std::string& key);
+    [[nodiscard]] std::error_code make_map(const path& parent, const std::string& key);
+    [[nodiscard]] std::error_code make_list(const path& parent, const std::string& key);
     // Insert at `index` in the visible list; index == size appends.
-    std::error_code insert(const path& parent, std::size_t index,
+    [[nodiscard]] std::error_code insert(const path& parent, std::size_t index,
                            const value& scalar);
-    std::error_code insert_counter(const path& parent, std::size_t index);
-    std::error_code make_map_at(const path& parent, std::size_t index);
-    std::error_code make_list_at(const path& parent, std::size_t index);
+    [[nodiscard]] std::error_code insert_counter(const path& parent, std::size_t index);
+    [[nodiscard]] std::error_code make_map_at(const path& parent, std::size_t index);
+    [[nodiscard]] std::error_code make_list_at(const path& parent, std::size_t index);
     // Remove the map entry or list element at `target` (not the root).
-    std::error_code remove(const path& target);
+    [[nodiscard]] std::error_code remove(const path& target);
     // Add `delta` to the counter at `target` (may be negative).
-    std::error_code increment(const path& target, std::int64_t delta);
+    [[nodiscard]] std::error_code increment(const path& target, std::int64_t delta);
 
     // -- text: a node kind with character-level merging --
     // A text node reads back as a plain string via get()/dump(); it
@@ -239,19 +239,19 @@ public:
     // empty insert, or a delete of length 0, succeeds and creates
     // no op. An index past the end is invalid_argument; a delete
     // length running past the end is clamped to the end.
-    std::error_code make_text(const path& parent, const std::string& key);
-    std::error_code make_text_at(const path& parent, std::size_t index);
-    std::error_code insert_text(const path& target, std::size_t index,
+    [[nodiscard]] std::error_code make_text(const path& parent, const std::string& key);
+    [[nodiscard]] std::error_code make_text_at(const path& parent, std::size_t index);
+    [[nodiscard]] std::error_code insert_text(const path& target, std::size_t index,
                                 std::string_view text);
-    std::error_code delete_text(const path& target, std::size_t index,
+    [[nodiscard]] std::error_code delete_text(const path& target, std::size_t index,
                                 std::size_t length);
 
     // -- reads --
     // Snapshot of the visible subtree at `target` (empty path = root).
-    std::error_code get(const path& target, value& out) const;
+    [[nodiscard]] std::error_code get(const path& target, value& out) const;
     // Canonical text form of the whole visible tree, for tests and
     // debugging. Deterministic: same state, same bytes.
-    std::error_code dump(std::string& out) const;
+    [[nodiscard]] std::error_code dump(std::string& out) const;
 
     // -- transactions --
     // Begin a multi-op transaction (see `transaction`). While one is
@@ -284,8 +284,8 @@ public:
     // applied by load() do not. load_snapshot() and compact() clear
     // both stacks. undo() and redo() while a transaction is open
     // return transaction_open.
-    std::error_code undo();
-    std::error_code redo();
+    [[nodiscard]] std::error_code undo();
+    [[nodiscard]] std::error_code redo();
     bool can_undo() const noexcept;
     bool can_redo() const noexcept;
 
@@ -294,7 +294,7 @@ public:
     // chain per actor (an op applies only after its actor's
     // previous op), so the highest lamport also means every
     // earlier op from that actor is reflected here.
-    std::error_code state_vector(
+    [[nodiscard]] std::error_code state_vector(
         std::map<std::uint64_t, std::uint64_t>& out) const;
     // Serialize the whole op log.
     [[nodiscard]] std::error_code save(std::vector<std::uint8_t>& out) const;
@@ -367,7 +367,7 @@ public:
     // regularly in a long-lived process. compact() drops the
     // undrained patches for the ops it prunes; drain before
     // compacting if you need them.
-    std::error_code take_patches(std::vector<patch>& out);
+    [[nodiscard]] std::error_code take_patches(std::vector<patch>& out);
 
 private:
     struct impl;
