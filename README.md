@@ -49,6 +49,7 @@ comment saying what it shows:
 - `examples/sync.cxx` — full and incremental sync between two docs
 - `examples/snapshot.cxx` — snapshots, compaction, and `needs_snapshot` recovery
 - `examples/undo.cxx` — undo/redo round-trip, group undo, and the two-doc guard and identity cases
+- `examples/todo.cxx` — two devices edit one list offline, then sync both ways
 
 ## Use in your project
 
