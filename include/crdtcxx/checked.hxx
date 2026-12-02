@@ -92,6 +92,9 @@ public:
     void make_text_at(const path& parent, std::size_t index) {
         must(tx_.make_text_at(parent, index));
     }
+    void move(const path& list, std::size_t from, std::size_t to) {
+        must(tx_.move(list, from, to));
+    }
     void remove(const path& target) { must(tx_.remove(target)); }
     void increment(const path& target, std::int64_t delta) {
         must(tx_.increment(target, delta));
@@ -163,6 +166,9 @@ public:
     }
     void make_list_at(const path& parent, std::size_t index) {
         must(doc_.make_list_at(parent, index));
+    }
+    void move(const path& list, std::size_t from, std::size_t to) {
+        must(doc_.move(list, from, to));
     }
     void remove(const path& target) { must(doc_.remove(target)); }
     void increment(const path& target, std::int64_t delta) {

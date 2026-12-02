@@ -94,10 +94,14 @@ constexpr std::uint8_t k_op_grouped = 7;
 // between the wire byte and the enum at the boundary below.
 constexpr std::uint8_t k_op_list_restore = 8;
 constexpr std::uint8_t k_op_map_restore = 9;
+// list_move (enum 9): wire byte 10, the next free value. A
+// reader from v0.13.x or earlier rejects kind 10 with bad_data.
+constexpr std::uint8_t k_op_list_move = 10;
 
 inline op_kind kind_from_wire(std::uint8_t b) {
     if (b == k_op_list_restore) return op_kind::list_restore;
     if (b == k_op_map_restore) return op_kind::map_restore;
+    if (b == k_op_list_move) return op_kind::list_move;
     return static_cast<op_kind>(b);
 }
 
@@ -203,6 +207,12 @@ void encode_op_fields(W& w, const op& o) {
         w.str(o.key);
         w.id(o.target);
         encode_payload(w, o.data);
+        break;
+    case op_kind::list_move:
+        w.u8(k_op_list_move);
+        w.id(o.parent);
+        w.id(o.target);
+        w.id(o.after);
         break;
     }
 }
@@ -375,8 +385,12 @@ bool decode_op_typed<op_kind::map_restore>(reader& r, op& o) {
     return r.id(o.parent) && r.str(o.key) && r.id(o.target) &&
            read_payload(r, o.data);
 }
+template <>
+bool decode_op_typed<op_kind::list_move>(reader& r, op& o) {
+    return r.id(o.parent) && r.id(o.target) && r.id(o.after);
+}
 
-// Table order matches op_kind (map_put..map_restore = 0..8).
+// Table order matches op_kind (map_put..list_move = 0..9).
 inline constexpr bool (*k_op_decoders[])(reader&, op&) = {
     decode_op_typed<op_kind::map_put>,
     decode_op_typed<op_kind::map_remove>,
@@ -387,6 +401,7 @@ inline constexpr bool (*k_op_decoders[])(reader&, op&) = {
     decode_op_typed<op_kind::text_delete>,
     decode_op_typed<op_kind::list_restore>,
     decode_op_typed<op_kind::map_restore>,
+    decode_op_typed<op_kind::list_move>,
 };
 
 }  // namespace
@@ -508,7 +523,7 @@ std::error_code decode_ops(const std::uint8_t* data, std::size_t size,
                 return make_error_code(errc::bad_data);
         }
         std::uint8_t kind = 0;
-        if (!r.u8(kind) || kind > k_op_map_restore)
+        if (!r.u8(kind) || kind > k_op_list_move)
             return make_error_code(errc::bad_data);
         if (kind == k_op_grouped) {
             // Grouped op: group lamport + group size, then the real
@@ -533,7 +548,7 @@ std::error_code decode_ops(const std::uint8_t* data, std::size_t size,
                 return make_error_code(errc::bad_data);
             o.group_lamport = group_lamport;
             o.group_size = group_size;
-            if (!r.u8(kind) || kind > k_op_map_restore ||
+            if (!r.u8(kind) || kind > k_op_list_move ||
                 kind == k_op_grouped)
                 return make_error_code(errc::bad_data);
         }

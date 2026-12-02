@@ -26,6 +26,7 @@ const char* kind_name(crdt::patch_kind k) {
         case crdt::patch_kind::make_text: return "make_text";
         case crdt::patch_kind::insert: return "insert";
         case crdt::patch_kind::remove: return "remove";
+        case crdt::patch_kind::move: return "move";
         case crdt::patch_kind::counter_inc: return "counter_inc";
         case crdt::patch_kind::text_insert: return "text_insert";
         case crdt::patch_kind::text_delete: return "text_delete";
@@ -60,6 +61,9 @@ bool show_patches(const char* who, crdt::doc& d) {
         }
         if (p.kind == crdt::patch_kind::text_delete) {
             std::printf(" length %zu", p.length);
+        }
+        if (p.kind == crdt::patch_kind::move) {
+            std::printf(" %zu -> %zu", p.from_index, p.to_index);
         }
         std::printf("\n");
     }

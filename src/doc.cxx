@@ -150,11 +150,12 @@ detail::payload_tag tag_for_node_kind(detail::node::kind kind) {
 // is the path argument: the parent for put/insert, the target for
 // remove/increment/text.
 struct intent {
-    enum class kind : std::uint8_t { put, insert, remove, increment, insert_text, delete_text };
+    enum class kind : std::uint8_t { put, insert, remove, increment, insert_text, delete_text, move };
     kind k = kind::put;
     path target;
     std::string key;  // put family
-    std::size_t index = 0;  // insert family / text ops
+    std::size_t index = 0;  // insert family / text ops / move: from
+    std::size_t to_index = 0;  // move: destination index
     detail::payload data;  // put/insert payload (tag picks counter/map/list/text)
     std::int64_t delta = 0;  // increment
     std::string text;  // insert_text run
@@ -430,7 +431,11 @@ struct doc::impl {
         std::string key;         // map ops
         detail::op_id target{};  // list ops: element id;
                                  // counter_inc: counter id
-        detail::op_id after{};   // list_insert/text_insert anchor
+        detail::op_id after{};   // list_insert/text_insert anchor;
+                                 // list_move: destination anchor
+        detail::op_id pre_anchor{};  // list_move: the claim anchor
+                                     // before the move (the undo
+                                     // moves back behind it)
         detail::payload payload;  // map_put/list_insert value
         detail::op_id node = detail::k_root_id;  // container node the
                                  // op created (put/insert), if any
@@ -1067,6 +1072,163 @@ struct doc::impl {
         ++list->version;
     }
 
+    // True when `el` sits on a cycle of claimed parents (its
+    // claim chain leads back to itself).
+    bool in_claimed_cycle(detail::node* list,
+                          detail::node::list_element* el) {
+        std::unordered_set<detail::node::list_element*> seen;
+        detail::node::list_element* cur = el;
+        while (true) {
+            cur = claimed_parent(list, cur);
+            if (cur == el) return true;
+            if (cur == nullptr || !seen.insert(cur).second) return false;
+        }
+    }
+
+    // True when following claimed parents from `from` reaches
+    // `target` (so claiming `from` as target's parent would
+    // close a cycle).
+    bool claimed_chain_reaches(detail::node* list,
+                               detail::node::list_element* from,
+                               const detail::node::list_element* target) {
+        std::unordered_set<detail::node::list_element*> seen;
+        detail::node::list_element* cur = from;
+        while (cur != nullptr) {
+            if (cur == target) return true;
+            if (!seen.insert(cur).second) return false;
+            cur = claimed_parent(list, cur);
+        }
+        return false;
+    }
+
+    // Apply a winning list_move: install the new claim and put
+    // the visible sequence back in claim order, recording the
+    // move patches that transform the old sequence into the
+    // new one. The common case touches no cycle: the element's
+    // visible subtree is one contiguous segment of the
+    // sequence, and the move relocates that segment (treap
+    // split/merge). When the move forms, breaks, or reshapes a
+    // cycle, another element's effective parent can change
+    // with it (the cycle victim), so the whole list order is
+    // rebuilt from the claims and the patch stream is the
+    // segment-by-segment transform between the two sequences.
+    void apply_move(detail::node* list, const detail::op& o,
+                    detail::node::list_element* el, bool known_visible) {
+        using element = detail::node::list_element;
+        element* anchor_el =
+            o.after == detail::k_root_id
+                ? nullptr
+                : *list->elements.find(o.after);
+        const bool cycle =
+            in_claimed_cycle(list, el) ||
+            claimed_chain_reaches(list, anchor_el, el);
+        if (cycle) {
+            std::vector<element*> before;
+            before.reserve(list->visible_.size());
+            for (element* e : list->visible_) before.push_back(e);
+            el->claim_stamp = o.id;
+            el->claim_anchor = o.after;
+            rebuild_list_order(list);
+            // Transform `before` into the new sequence with
+            // single-element moves: at each position, bring
+            // the wanted element forward. The mirror applies
+            // the patches in order, so each patch's indices
+            // are in the coordinates of the sequence as the
+            // previous patches left it.
+            std::unordered_map<element*, std::size_t> pos;
+            pos.reserve(before.size());
+            for (std::size_t i = 0; i < before.size(); ++i)
+                pos.emplace(before[i], i);
+            std::size_t i = 0;
+            for (element* want : list->visible_) {
+                if (before[i] != want) {
+                    const std::size_t j = pos[want];
+                    record_patch(list, o, static_cast<std::uint64_t>(j),
+                                 known_visible,
+                                 static_cast<std::uint64_t>(i));
+                    element* moved = before[j];
+                    before.erase(before.begin() +
+                                 static_cast<std::ptrdiff_t>(j));
+                    before.insert(before.begin() +
+                                      static_cast<std::ptrdiff_t>(i),
+                                  moved);
+                    for (std::size_t k = i; k <= j; ++k) pos[before[k]] = k;
+                }
+                ++i;
+            }
+            return;
+        }
+        // Acyclic: detach the element's visible segment, relink
+        // the element under its new anchor, and merge the
+        // segment back at its new position. The segment's
+        // internal order cannot change (no descendant's claim
+        // moved), and neither can the relative order of the
+        // elements outside it.
+        const std::size_t seg_pos =
+            visible_index(list, el->parent, el->claim_stamp, el->id);
+        const std::size_t seg_len = subtree_count(list, el);
+        using seq = detail::node::visible_seq;
+        element* head = nullptr;
+        element* rest = nullptr;
+        element* segment = nullptr;
+        element* tail = nullptr;
+        seq::split(list->visible_.root, seg_pos, head, rest);
+        seq::split(rest, seg_len, segment, tail);
+        std::vector<element*>* old_siblings =
+            el->parent == nullptr ? &list->root_children
+                                  : &el->parent->children;
+        const auto at = std::find(old_siblings->begin(),
+                                  old_siblings->end(), el);
+        if (at != old_siblings->end()) old_siblings->erase(at);
+        el->claim_stamp = o.id;
+        el->claim_anchor = o.after;
+        el->parent = anchor_el;
+        std::vector<element*>* new_siblings =
+            anchor_el == nullptr ? &list->root_children
+                                 : &anchor_el->children;
+        std::size_t lo = 0, hi = new_siblings->size();
+        while (lo < hi) {
+            const std::size_t mid = (lo + hi) / 2;
+            if (claim_key_before((*new_siblings)[mid], el->claim_stamp,
+                                 el->id)) {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        new_siblings->insert(new_siblings->begin() +
+                                 static_cast<std::ptrdiff_t>(lo),
+                             el);
+        ++list->version;
+        const std::size_t new_pos =
+            visible_index(list, el->parent, el->claim_stamp, el->id);
+        element* joined = seq::merge(head, tail);
+        element* left = nullptr;
+        element* right = nullptr;
+        seq::split(joined, new_pos, left, right);
+        list->visible_.root = seq::merge(seq::merge(left, segment), right);
+        if (seg_len == 0 || new_pos == seg_pos) return;
+        // One patch per visible element of the segment, each
+        // moving it to its final place: rightward, every
+        // element moves from the segment's start to its end
+        // slot; leftward, element k moves from seg_pos + k to
+        // new_pos + k. Either way the elements land in segment
+        // order and the rest of the sequence is untouched.
+        if (new_pos > seg_pos) {
+            for (std::size_t k = 0; k < seg_len; ++k)
+                record_patch(list, o, static_cast<std::uint64_t>(seg_pos),
+                             known_visible,
+                             static_cast<std::uint64_t>(new_pos + seg_len -
+                                                         1));
+        } else {
+            for (std::size_t k = 0; k < seg_len; ++k)
+                record_patch(list, o,
+                             static_cast<std::uint64_t>(seg_pos + k),
+                             known_visible,
+                             static_cast<std::uint64_t>(new_pos + k));
+        }
+    }
+
     // Link a freshly created element into the RGA order at a
     // PRECOMPUTED visible index: sorted children of its parent, an
     // insert into the cached visible sequence, and a version bump
@@ -1548,6 +1710,21 @@ struct doc::impl {
                 if (kind != detail::node::kind::list)
                     return make_error_code(errc::invalid_argument);
                 if (!element_exists(node, o.parent, o.target, ov))
+                    return make_error_code(errc::not_found);
+                return std::error_code{};
+            }
+            case detail::op_kind::list_move: {
+                if (kind != detail::node::kind::list)
+                    return make_error_code(errc::invalid_argument);
+                // Both the moved element and its anchor must be
+                // elements of THIS list (an element of another
+                // list is simply not here, exactly as a remove
+                // naming it is not_found): the op pends until
+                // they arrive.
+                if (!element_exists(node, o.parent, o.target, ov))
+                    return make_error_code(errc::not_found);
+                if (o.after != detail::k_root_id &&
+                    !element_exists(node, o.parent, o.after, ov))
                     return make_error_code(errc::not_found);
                 return std::error_code{};
             }
@@ -2040,6 +2217,21 @@ struct doc::impl {
                     record_patch(parent, o, static_cast<std::uint64_t>(index),
                                  known_visible);
                 }
+                return std::error_code{};
+            }
+            case detail::op_kind::list_move: {
+                detail::node* parent = resolved;
+                auto* found = parent->elements.find(o.target);
+                detail::node::list_element* el = *found;
+                // The position claim is last-writer-wins on the
+                // op id: a move that does not beat the current
+                // claim stamp changes nothing (and records no
+                // patch). A winning move on a tombstoned element
+                // still updates the claim — delete wins for
+                // visibility, and the element's children keep
+                // ordering through its position.
+                if (!(el->claim_stamp < o.id)) return std::error_code{};
+                apply_move(parent, o, el, known_visible);
                 return std::error_code{};
             }
             case detail::op_kind::list_restore: {
@@ -2662,6 +2854,13 @@ struct doc::impl {
                 if (parent == nullptr) return false;
                 auto* found = parent->elements.find(o.target);
                 return found != nullptr && !((*found)->removed_by < o.id);
+            }
+            case detail::op_kind::list_move: {
+                detail::node* parent = find_node(o.parent);
+                if (parent == nullptr) return false;
+                auto* found = parent->elements.find(o.target);
+                return found != nullptr &&
+                       !((*found)->claim_stamp < o.id);
             }
             case detail::op_kind::map_restore: {
                 if (is_pruned(o.target)) return true;
@@ -3687,6 +3886,48 @@ struct doc::impl {
         return std::error_code{};
     }
 
+    std::error_code move_impl(const path& list, std::size_t from,
+                              std::size_t to) {
+        detail::node* p = nullptr;
+        if (const std::error_code ec = resolve_node(list, p); ec) return ec;
+        if (p->type != detail::node::kind::list)
+            return make_error_code(errc::type_mismatch);
+        const std::size_t size = p->visible_.size();
+        if (from >= size || to >= size)
+            return make_error_code(errc::invalid_argument);
+        if (from == to) return std::error_code{};  // already there: no op
+        detail::node::list_element* el = p->visible_[from];
+        // The anchor is the element that will precede the moved
+        // element at its destination: the element at index
+        // to - 1 of the list with the moved element removed
+        // (the head when to == 0). Anchoring behind it puts the
+        // element exactly at `to`: the move's stamp outranks
+        // every sibling claim, so the element becomes the
+        // anchor's first child, ahead of the anchor's existing
+        // descendants.
+        detail::op_id anchor = detail::k_root_id;
+        if (to != 0)
+            anchor = (to - 1 < from ? p->visible_[to - 1]
+                                    : p->visible_[to])
+                         ->id;
+        undo_member m;
+        m.kind = detail::op_kind::list_move;
+        m.parent = p->id;
+        m.target = el->id;
+        m.after = anchor;
+        m.pre_anchor = el->claim_anchor;
+        detail::op o = new_op(detail::op_kind::list_move);
+        o.parent = p->id;
+        o.target = el->id;
+        o.after = anchor;
+        m.orig = o.id;
+        // Local op: the list was resolved through the visible tree.
+        if (const std::error_code ec = apply_op(o, true); ec) return ec;
+        record(std::move(o));
+        pending_undo_.push_back(std::move(m));
+        return std::error_code{};
+    }
+
     // The text/remove/increment mutations as impl methods, so the
     // public doc methods and the transaction's apply_intent share
     // them (put_impl/insert_impl already had this shape). The public
@@ -3873,6 +4114,9 @@ struct doc::impl {
                 break;
             case intent::kind::delete_text:
                 ec = delete_text_impl(in.target, in.index, in.length);
+                break;
+            case intent::kind::move:
+                ec = move_impl(in.target, in.index, in.to_index);
                 break;
         }
         if (ec) return ec;
@@ -4236,6 +4480,26 @@ struct doc::impl {
                 redo.inverse = inverse.id;
                 return true;
             }
+            case detail::op_kind::list_move: {
+                detail::node* parent = find_node(m.parent);
+                if (parent == nullptr || !is_visible(parent)) return false;
+                auto* found = parent->elements.find(m.target);
+                if (found == nullptr) return false;
+                detail::node::list_element* el = *found;
+                // Invert only while my move still holds the
+                // claim: a peer's later move superseded it, and
+                // moving back would clobber theirs. A peer's
+                // delete does not supersede the claim, so the
+                // inverse still records (the element stays
+                // deleted; its position claim returns).
+                if (el->claim_stamp != m.orig) return false;
+                inverse = new_op(detail::op_kind::list_move);
+                inverse.parent = m.parent;
+                inverse.target = m.target;
+                inverse.after = m.pre_anchor;
+                redo.inverse = inverse.id;
+                return true;
+            }
             case detail::op_kind::counter_inc: {
                 detail::node* counter = find_node(m.target);
                 if (counter == nullptr || !is_visible(counter)) return false;
@@ -4422,6 +4686,25 @@ struct doc::impl {
                 forward = new_op(detail::op_kind::list_remove);
                 forward.parent = m.parent;
                 forward.target = m.target;
+                rebuilt = m;
+                rebuilt.orig = forward.id;
+                return true;
+            }
+            case detail::op_kind::list_move: {
+                detail::node* parent = find_node(m.parent);
+                if (parent == nullptr || !is_visible(parent)) return false;
+                auto* found = parent->elements.find(m.target);
+                if (found == nullptr) return false;
+                detail::node::list_element* el = *found;
+                // The undo's move must still hold the claim;
+                // its anchor is the pre-move anchor, which is
+                // what the rebuilt member keeps as its own
+                // pre-image.
+                if (el->claim_stamp != rm.inverse) return false;
+                forward = new_op(detail::op_kind::list_move);
+                forward.parent = m.parent;
+                forward.target = m.target;
+                forward.after = m.after;
                 rebuilt = m;
                 rebuilt.orig = forward.id;
                 return true;
@@ -4906,6 +5189,17 @@ std::error_code doc::insert(const path& parent, std::size_t index,
         if (!scalar.is_scalar()) return make_error_code(errc::invalid_argument);
         const std::size_t before = impl_->log_.size();
         const std::error_code ec = impl_->insert_impl(parent, index, payload_from_value(scalar));
+        if (!ec) impl_->note_local_mutation(before);
+        return ec;
+    });
+}
+
+std::error_code doc::move(const path& list, std::size_t from,
+                          std::size_t to) {
+    return guard([&] {
+        if (!impl_) return make_error_code(errc::internal_error);
+        const std::size_t before = impl_->log_.size();
+        const std::error_code ec = impl_->move_impl(list, from, to);
         if (!ec) impl_->note_local_mutation(before);
         return ec;
     });
@@ -5416,6 +5710,16 @@ std::error_code doc::take_patches(std::vector<patch>& out) {
                     p.target.push_back(path_segment::index_of(
                         static_cast<std::size_t>(rec.list_index)));
                     break;
+                case detail::op_kind::list_move:
+                    // The target is the list itself (the prefix
+                    // already names it); the record carries the
+                    // element's visible indices before and after
+                    // this step of the move.
+                    p.kind = patch_kind::move;
+                    p.from_index =
+                        static_cast<std::size_t>(rec.list_index);
+                    p.to_index = static_cast<std::size_t>(rec.extra);
+                    break;
                 case detail::op_kind::list_restore:
                     // The restored element's value comes from the
                     // op, not the table: the element may have been
@@ -5686,6 +5990,21 @@ std::error_code transaction::make_text_at(const path& parent,
         in.data.tag = detail::payload_tag::text;
         return impl_->stage(std::move(in), [&](doc& d) {
             return d.make_text_at(parent, index);
+        });
+    });
+}
+
+std::error_code transaction::move(const path& list, std::size_t from,
+                                  std::size_t to) {
+    return guard([&] {
+        if (!impl_) return make_error_code(errc::invalid_argument);
+        intent in;
+        in.k = intent::kind::move;
+        in.target = list;
+        in.index = from;
+        in.to_index = to;
+        return impl_->stage(std::move(in), [&](doc& d) {
+            return d.move(list, from, to);
         });
     });
 }

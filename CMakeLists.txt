@@ -68,6 +68,7 @@ if(CRDTCXX_BUILD_TESTS)
         tests/test_checked.cxx
         tests/test_sync_doc.cxx
         tests/test_sync_session.cxx
+        tests/test_move.cxx
     )
     find_package(Threads REQUIRED)
     target_link_libraries(crdtcxx_tests PRIVATE crdtcxx GTest::gtest_main

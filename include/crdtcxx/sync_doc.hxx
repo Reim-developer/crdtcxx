@@ -73,6 +73,10 @@ public:
     [[nodiscard]] std::error_code make_text_at(const path& parent, std::size_t index) {
         return tx_.make_text_at(parent, index);
     }
+    [[nodiscard]] std::error_code move(const path& list, std::size_t from,
+                                       std::size_t to) {
+        return tx_.move(list, from, to);
+    }
     [[nodiscard]] std::error_code remove(const path& target) { return tx_.remove(target); }
     [[nodiscard]] std::error_code increment(const path& target, std::int64_t delta) {
         return tx_.increment(target, delta);
@@ -169,6 +173,11 @@ public:
     [[nodiscard]] std::error_code make_list_at(const path& parent, std::size_t index) {
         std::lock_guard<std::mutex> guard(mutex_);
         return doc_.make_list_at(parent, index);
+    }
+    [[nodiscard]] std::error_code move(const path& list, std::size_t from,
+                                       std::size_t to) {
+        std::lock_guard<std::mutex> guard(mutex_);
+        return doc_.move(list, from, to);
     }
     [[nodiscard]] std::error_code remove(const path& target) {
         std::lock_guard<std::mutex> guard(mutex_);

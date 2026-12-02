@@ -174,7 +174,13 @@ enum class op_kind : std::uint8_t {
     // that edit. The payload carries the element's value (list) or
     // the child's kind tag (map) for patch reporting.
     list_restore,
-    map_restore
+    map_restore,
+    // Move one list element to a new position: parent is the
+    // list, target the element, after the element it moves
+    // behind (the root id for the head). The move wins the
+    // element's position claim when its id exceeds the claim
+    // stamp (see list_element).
+    list_move
 };
 
 struct op {
@@ -225,11 +231,12 @@ struct op {
     // unchained legacy ops.
     bool chained = true;
     op_id parent{};  // map_put/map_remove/map_restore/list_insert/
-                      // list_remove/list_restore
+                      // list_remove/list_restore/list_move
     std::string key;  // map_put/map_remove/map_restore
     op_id after{};    // list_insert/text_insert: element to insert after
-                      // (k_root_id = head)
-    op_id target{};   // list_remove/list_restore: element id;
+                      // (k_root_id = head); list_move: element to move
+                      // behind (k_root_id = head)
+    op_id target{};   // list_remove/list_restore/list_move: element id;
                       // counter_inc: counter id; map_restore: child id
     payload data;     // map_put/list_insert value; text_insert run;
                       // list_restore: the element's value;

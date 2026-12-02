@@ -103,6 +103,8 @@ enum class patch_kind {
     make_text,     // a text node appeared; new_value is an empty string
     insert,        // a scalar was inserted into a list; new_value is it
     remove,        // a map key or list element disappeared
+    move,          // a list element moved; target is the list,
+                   // from_index/to_index are its visible indices
     counter_inc,   // a counter changed; delta is the signed change
     text_insert,   // text was inserted; new_value is the inserted run
     text_delete    // text was deleted; length is the code points removed
@@ -114,6 +116,8 @@ struct patch {
     value new_value;  // put/insert/make_*/text_insert: the new value
     std::int64_t delta = 0;  // counter_inc only: signed change in value
     std::size_t length = 0;  // text_delete only: code points removed
+    std::size_t from_index = 0;  // move only: visible index before
+    std::size_t to_index = 0;    // move only: visible index after
     bool operator==(const patch&) const = default;
 };
 
@@ -167,6 +171,8 @@ public:
     [[nodiscard]] std::error_code make_map_at(const path& parent, std::size_t index);
     [[nodiscard]] std::error_code make_list_at(const path& parent, std::size_t index);
     [[nodiscard]] std::error_code make_text_at(const path& parent, std::size_t index);
+    [[nodiscard]] std::error_code move(const path& list, std::size_t from,
+                                       std::size_t to);
     [[nodiscard]] std::error_code remove(const path& target);
     [[nodiscard]] std::error_code increment(const path& target, std::int64_t delta);
     [[nodiscard]] std::error_code insert_text(const path& target, std::size_t index,
@@ -239,6 +245,19 @@ public:
     [[nodiscard]] std::error_code insert_counter(const path& parent, std::size_t index);
     [[nodiscard]] std::error_code make_map_at(const path& parent, std::size_t index);
     [[nodiscard]] std::error_code make_list_at(const path& parent, std::size_t index);
+    // Move the visible element at index `from` of the list at
+    // `list` so it ends at visible index `to`; its whole subtree
+    // (a container element's contents, and elements anchored
+    // behind it) travels with it. from == to succeeds and
+    // creates no op. An index at or past the list's size is
+    // invalid_argument; a path that is not a list (a text node
+    // included) is type_mismatch. Concurrent moves of the same
+    // element resolve last-writer-wins on the op id, like every
+    // other conflict; a move of a deleted element still records
+    // (the element stays deleted). Undoing a move moves the
+    // element back behind its previous anchor.
+    [[nodiscard]] std::error_code move(const path& list, std::size_t from,
+                                       std::size_t to);
     // Remove the map entry or list element at `target` (not the root).
     [[nodiscard]] std::error_code remove(const path& target);
     // Add `delta` to the counter at `target` (may be negative).

@@ -62,6 +62,21 @@ bool apply_patch(crdt::value& root, const crdt::patch& p) {
         c.value = sat_add(c.value, p.delta);
         return true;
     }
+    if (p.kind == kind::move) {
+        // The target is the list itself: take the element at
+        // from_index out and put it back at to_index.
+        crdt::value* v = navigate(root, p.target);
+        if (v == nullptr || v->type() != crdt::value::kind::list)
+            return false;
+        auto& l = std::get<crdt::value::list>(v->data);
+        if (p.from_index >= l.size() || p.to_index >= l.size())
+            return false;
+        crdt::value moved = std::move(l[p.from_index]);
+        l.erase(l.begin() + static_cast<std::ptrdiff_t>(p.from_index));
+        l.insert(l.begin() + static_cast<std::ptrdiff_t>(p.to_index),
+                 std::move(moved));
+        return true;
+    }
     const crdt::path parent_path(p.target.begin(), p.target.end() - 1);
     crdt::value* parent = navigate(root, parent_path);
     if (parent == nullptr) return false;
@@ -137,6 +152,7 @@ bool apply_patch(crdt::value& root, const crdt::patch& p) {
             return true;
         }
         case kind::counter_inc:
+        case kind::move:
             return false;  // handled above
     }
     return false;
