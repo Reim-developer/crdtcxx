@@ -3,6 +3,7 @@
 #include "crdtcxx/value.hxx"
 #include "arena.hxx"
 #include "internal.hxx"
+#include "op_log.hxx"
 
 #include <algorithm>
 #include <charconv>
@@ -310,11 +311,11 @@ struct doc::impl {
     // incrementally because the chain check consults the head
     // for every op it validates.
     std::map<std::uint64_t, detail::chain_head> heads_;
-    // Applied ops, by (lamport, actor). Kept as a std::map on purpose:
-    // save() iterates it, and the sorted order is what makes two
-    // replicas' saved bytes identical (the convergence test checks
-    // byte identity). Everything else below is hashed.
-    std::map<detail::op_id, detail::op> log_;
+    // Applied ops, one chain per actor (see op_log.hxx). The
+    // merged op-id order save() writes is what makes two
+    // replicas' saved bytes identical (the convergence test
+    // checks byte identity).
+    detail::op_log log_;
     // Bump arena for nodes (and, below, list elements): one 64 KiB
     // block holds ~280 nodes, so node creation is a pointer bump
     // instead of a malloc. Declared first so its destructor runs
@@ -853,7 +854,7 @@ struct doc::impl {
         o.hash = detail::compute_op_hash(o);
         const detail::op_id id = o.id;
         const std::uint64_t hash = o.hash;
-        log_.emplace(id, std::move(o));
+        log_.insert(std::move(o));
         if (id.lamport > clock) clock = id.lamport;
         detail::chain_head& head = heads_[id.actor];
         if (id.lamport > head.lamport) head = {id.lamport, hash};
@@ -876,10 +877,7 @@ struct doc::impl {
     std::error_code save_to(std::vector<std::uint8_t>& out) const {
         detail::stream_encoder enc;
         enc.begin(static_cast<std::uint32_t>(log_.size()));
-        for (const auto& [id, o] : log_) {
-            (void)id;
-            enc.push(o);
-        }
+        log_.for_each([&](const detail::op& o) { enc.push(o); });
         out = enc.finish();
         return std::error_code{};
     }
@@ -2571,7 +2569,7 @@ struct doc::impl {
                     ++it;
                     continue;
                 }
-                if (log_.find(it->id) != log_.end()) {
+                if (log_.contains(it->id)) {
                     pending_ids_.erase(it->id);
                     it = pending_.erase(it);
                     continue;
@@ -2619,8 +2617,8 @@ struct doc::impl {
         for (const detail::op& p : pending_)
             pending_hashes.emplace(p.id, p.hash);
         for (const detail::op& o : ops) {
-            const auto lit = log_.find(o.id);
-            if (lit != log_.end() && lit->second.hash != o.hash)
+            const detail::op* lit = log_.find(o.id);
+            if (lit != nullptr && lit->hash != o.hash)
                 return make_error_code(errc::bad_data);
             const auto pit = pending_hashes.find(o.id);
             if (pit != pending_hashes.end() && pit->second != o.hash)
@@ -2633,7 +2631,7 @@ struct doc::impl {
         }
         for (detail::op& o : ops) {
             if (o.id.lamport > clock) clock = o.id.lamport;
-            if (log_.find(o.id) != log_.end()) continue;
+            if (log_.contains(o.id)) continue;
             if (pending_ids_.find(o.id) != pending_ids_.end()) continue;
             // An op at or below the pruned frontier is absorbed:
             // the frontier state (a snapshot, or compact's
@@ -2796,13 +2794,13 @@ struct doc::impl {
                     rec.op = detail::k_root_id;
                     continue;
                 }
-                const auto found = log_.find(rec.op);
-                if (found == log_.end()) continue;
+                const detail::op* found = log_.find(rec.op);
+                if (found == nullptr) continue;
                 bool survives = true;
                 detail::op_id cur =
-                    found->second.kind == detail::op_kind::counter_inc
-                        ? found->second.target
-                        : found->second.parent;
+                    found->kind == detail::op_kind::counter_inc
+                        ? found->target
+                        : found->parent;
                 std::size_t steps = 0;
                 while (survives && cur != detail::k_root_id) {
                     // A chain visits distinct nodes (holder links
@@ -3116,9 +3114,9 @@ struct doc::impl {
                 return make_error_code(errc::invalid_argument);
             detail::chain_head at = have;
             if (want.lamport < have.lamport) {
-                const auto oit = log_.find({want.lamport, actor});
-                if (oit != log_.end()) {
-                    at = {want.lamport, oit->second.hash};
+                const detail::op* oit = log_.find({want.lamport, actor});
+                if (oit != nullptr) {
+                    at = {want.lamport, oit->hash};
                 } else {
                     const auto fit = pruned_frontier_.find(actor);
                     if (fit == pruned_frontier_.end() ||
@@ -3149,8 +3147,8 @@ struct doc::impl {
         // group would deliver a partial group later, which a peer
         // can never complete.
         std::map<detail::op_id, bool> group_prunable;
-        for (const auto& [id, o] : log_) {
-            if (o.group_lamport == 0) continue;
+        log_.for_each([&](const detail::op& o) {
+            if (o.group_lamport == 0) return;
             const detail::op_id gid = detail::group_id(o);
             const bool prunable = below(o.id);
             const auto git = group_prunable.find(gid);
@@ -3159,27 +3157,22 @@ struct doc::impl {
             } else if (!prunable) {
                 git->second = false;
             }
-        }
+        });
         detail::flat_set<detail::op_id, detail::op_id_hash> pruned;
-        for (const auto& [id, o] : log_) {
+        log_.for_each([&](const detail::op& o) {
             bool prune = below(o.id);
             if (prune && o.group_lamport != 0) {
                 const auto git = group_prunable.find(detail::group_id(o));
                 prune = git != group_prunable.end() && git->second;
             }
             if (prune) pruned.insert(o.id);
-        }
+        });
         // Erase the pruned ops from the log, drop the tombstoned
         // subtrees and leaves, then drop the patch records the
         // prune makes unconvertible (it walks the node table, so
         // it runs after the drops).
-        for (auto it = log_.begin(); it != log_.end();) {
-            if (pruned.contains(it->first)) {
-                it = log_.erase(it);
-            } else {
-                ++it;
-            }
-        }
+        log_.erase_if(
+            [&](const detail::op& o) { return pruned.contains(o.id); });
         detail::flat_set<detail::op_id, detail::op_id_hash> reachable;
         reachable_nodes(reachable);
         drop_tombstoned_subtrees(reachable, pruned_frontier_);
@@ -3872,10 +3865,10 @@ struct doc::impl {
         std::uint64_t prev_lamport = 0;
         bool first = true;
         for (const detail::op_id& id : created) {
-            const auto found = log_.find(id);
-            if (found == log_.end())
+            detail::op* found = log_.find_mut(id);
+            if (found == nullptr)
                 return make_error_code(errc::internal_error);
-            detail::op& o = found->second;
+            detail::op& o = *found;
             o.group_lamport = group_lamport;
             o.group_size = size;
             if (!first) {
@@ -4341,21 +4334,21 @@ struct doc::impl {
                 // still be tombstoned. The inverse op (a
                 // text_delete) is in the log: its targets are the
                 // characters.
-                const auto inv = log_.find(rm.inverse);
-                if (inv == log_.end() || inv->second.targets == nullptr)
+                const detail::op* inv = log_.find(rm.inverse);
+                if (inv == nullptr || inv->targets == nullptr)
                     return false;
-                for (const detail::op_id& id : *inv->second.targets) {
+                for (const detail::op_id& id : *inv->targets) {
                     auto* found = parent->elements.find(id);
                     if (found == nullptr || !(*found)->tombstoned)
                         return false;
                 }
                 // The run comes from the original op, in the log.
-                const auto orig = log_.find(m.orig);
-                if (orig == log_.end() ||
-                    orig->second.data.tag != detail::payload_tag::string)
+                const detail::op* orig = log_.find(m.orig);
+                if (orig == nullptr ||
+                    orig->data.tag != detail::payload_tag::string)
                     return false;
                 const std::string& run =
-                    std::get<std::string>(orig->second.data.scalar);
+                    std::get<std::string>(orig->data.scalar);
                 const std::size_t n = detail::utf8_count(run);
                 if (n == 0) return false;
                 if (clock > (std::numeric_limits<std::uint64_t>::max)() - n)
@@ -4474,19 +4467,19 @@ struct doc::impl {
         if (parent == nullptr || !is_visible(parent)) return false;
         // The undo re-inserted the run as new characters; the
         // inverse op (a text_insert) is in the log.
-        const auto inv = log_.find(rm.inverse);
-        if (inv == log_.end() ||
-            inv->second.data.tag != detail::payload_tag::string)
+        const detail::op* inv = log_.find(rm.inverse);
+        if (inv == nullptr ||
+            inv->data.tag != detail::payload_tag::string)
             return false;
         const std::string& run =
-            std::get<std::string>(inv->second.data.scalar);
+            std::get<std::string>(inv->data.scalar);
         const std::size_t n = detail::utf8_count(run);
         if (n == 0) return false;
-        const std::uint64_t base = inv->second.id.lamport - n;
+        const std::uint64_t base = inv->id.lamport - n;
         std::vector<detail::op_id> targets;
         targets.reserve(n);
         for (std::size_t i = 0; i < n; ++i) {
-            detail::op_id cid{base + 1 + i, inv->second.id.actor};
+            detail::op_id cid{base + 1 + i, inv->id.actor};
             auto* found = parent->elements.find(cid);
             if (found != nullptr && !(*found)->tombstoned) {
                 targets.push_back(cid);
@@ -5006,8 +4999,8 @@ std::error_code doc::save_incremental(const crdt::state_vector& since,
             bool reached = false;
             bool legacy = false;
             while (true) {
-                const auto oit = impl_->log_.find(cur);
-                if (oit == impl_->log_.end()) {
+                const detail::op* oit = impl_->log_.find(cur);
+                if (oit == nullptr) {
                     // The walk stepped onto the pruned frontier:
                     // reached only when the peer sits exactly on
                     // it (hash agreeing when both are known).
@@ -5019,7 +5012,7 @@ std::error_code doc::save_incremental(const crdt::state_vector& since,
                                peer.hash == fit->second.hash);
                     break;
                 }
-                const detail::op& o = oit->second;
+                const detail::op& o = *oit;
                 if (o.id.lamport == peer.lamport) {
                     reached = peer.hash == 0 || o.hash == peer.hash;
                     break;
@@ -5032,14 +5025,9 @@ std::error_code doc::save_incremental(const crdt::state_vector& since,
                     // re-saved from one) names no predecessor
                     // mid-chain, and the walk cannot traverse it.
                     bool earlier = false;
-                    for (const auto& [id, other] : impl_->log_) {
-                        (void)other;
-                        if (id.actor == actor &&
-                            id.lamport < o.id.lamport) {
-                            earlier = true;
-                            break;
-                        }
-                    }
+                    impl_->log_.for_actor(actor, [&](const detail::op& other) {
+                        if (other.id.lamport < o.id.lamport) earlier = true;
+                    });
                     legacy = earlier;
                     reached = peer.lamport == 0;
                     break;
@@ -5072,9 +5060,9 @@ std::error_code doc::save_incremental(const crdt::state_vector& since,
                     return make_error_code(errc::needs_snapshot);
                 }
                 chain.clear();
-                for (const auto& [id, o] : impl_->log_)
-                    if (id.actor == actor && id.lamport > peer.lamport)
-                        chain.push_back(&o);
+                impl_->log_.for_actor(actor, [&](const detail::op& o) {
+                    if (o.id.lamport > peer.lamport) chain.push_back(&o);
+                });
                 send.insert(send.end(), chain.begin(), chain.end());
                 continue;
             }
@@ -5180,12 +5168,14 @@ std::error_code doc::load_snapshot(const std::uint8_t* data,
         // as pending, as load() would buffer it.
         std::vector<detail::op> retained;
         retained.reserve(impl_->log_.size() + impl_->pending_.size());
-        for (auto& [id, o] : impl_->log_) {
-            const auto fit = snap.frontier.find(id.actor);
-            const std::uint64_t covered =
-                fit == snap.frontier.end() ? 0 : fit->second.lamport;
-            if (id.lamport > covered) retained.push_back(std::move(o));
-        }
+        impl_->log_.extract_if(
+            [&](const detail::op& o) {
+                const auto fit = snap.frontier.find(o.id.actor);
+                const std::uint64_t covered =
+                    fit == snap.frontier.end() ? 0 : fit->second.lamport;
+                return o.id.lamport > covered;
+            },
+            retained);
         for (detail::op& o : impl_->pending_)
             retained.push_back(std::move(o));
         std::sort(retained.begin(), retained.end(),
@@ -5232,10 +5222,10 @@ std::error_code doc::take_patches(std::vector<patch>& out) {
             // record deliberately does not copy on the hot path.
             // compact() drops a record when it prunes its op, so
             // a record that reaches here always finds its op.
-            const auto found = impl_->log_.find(rec.op);
-            if (found == impl_->log_.end())
+            const detail::op* found = impl_->log_.find(rec.op);
+            if (found == nullptr)
                 return make_error_code(errc::internal_error);
-            const detail::op& o = found->second;
+            const detail::op& o = *found;
             patch p;
             // Rebuild the path from the op's parent chain. Segments
             // are collected bottom-up, then reversed: a map-held
