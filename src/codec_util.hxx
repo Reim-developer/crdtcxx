@@ -145,6 +145,13 @@ private:
 };
 
 
+// Payload encode/decode shared with the presence codec: the
+// same tag+scalar wire form the op log uses. Defined in
+// codec.cxx next to the op codec's own payload code.
+struct reader;
+void write_payload(byte_writer& w, const payload& p);
+bool decode_payload(reader& r, payload& p);
+
 struct reader {
     const std::uint8_t* p = nullptr;
     std::size_t n = 0;

@@ -9,6 +9,7 @@ add_library(crdtcxx
     src/codec.cxx
     src/doc.cxx
     src/error.cxx
+    src/presence.cxx
     src/snapshot_codec.cxx
     src/sync_session.cxx
 )
@@ -69,6 +70,7 @@ if(CRDTCXX_BUILD_TESTS)
         tests/test_sync_doc.cxx
         tests/test_sync_session.cxx
         tests/test_move.cxx
+        tests/test_presence.cxx
     )
     find_package(Threads REQUIRED)
     target_link_libraries(crdtcxx_tests PRIVATE crdtcxx GTest::gtest_main

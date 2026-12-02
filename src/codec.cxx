@@ -406,6 +406,12 @@ inline constexpr bool (*k_op_decoders[])(reader&, op&) = {
 
 }  // namespace
 
+void write_payload(byte_writer& w, const payload& p) {
+    encode_payload(w, p);
+}
+
+bool decode_payload(reader& r, payload& p) { return read_payload(r, p); }
+
 std::uint64_t compute_op_hash(const op& o) {
     hash_writer w;
     write_op_record(w, o);
