@@ -18,6 +18,7 @@
 #include <vector>
 
 #include "check_input.hxx"
+#include "check_presence.hxx"
 #include "check_session.hxx"
 #include "check_snapshot.hxx"
 
@@ -104,6 +105,8 @@ int main(int argc, char** argv) {
         check = crdt_check_snapshot;
     } else if (std::strcmp(argv[1], "session") == 0) {
         check = crdt_check_session;
+    } else if (std::strcmp(argv[1], "presence") == 0) {
+        check = crdt_check_presence;
     } else {
         std::fprintf(stderr, "corpus_replay: unknown mode %s\n",
                      argv[1]);

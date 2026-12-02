@@ -130,6 +130,11 @@ if(CRDTCXX_BUILD_TESTS)
     add_test(NAME corpus_replay_session
         COMMAND crdtcxx_corpus_replay session
             ${CRDTCXX_SESSION_CORPUS_FILES})
+    file(GLOB CRDTCXX_PRESENCE_CORPUS_FILES LIST_DIRECTORIES false
+        "${CMAKE_CURRENT_SOURCE_DIR}/fuzz/corpus-presence/*")
+    add_test(NAME corpus_replay_presence
+        COMMAND crdtcxx_corpus_replay presence
+            ${CRDTCXX_PRESENCE_CORPUS_FILES})
 endif()
 
 if(CRDTCXX_BUILD_EXAMPLES)
@@ -216,7 +221,7 @@ if(CRDTCXX_FUZZING)
     target_compile_options(crdtcxx PRIVATE -fsanitize=fuzzer,address)
     target_link_options(crdtcxx INTERFACE -fsanitize=address)
 
-    foreach(CRDTCXX_FUZZ_TARGET fuzz_decode fuzz_snapshot fuzz_session)
+    foreach(CRDTCXX_FUZZ_TARGET fuzz_decode fuzz_snapshot fuzz_session fuzz_presence)
         add_executable(${CRDTCXX_FUZZ_TARGET}
             fuzz/${CRDTCXX_FUZZ_TARGET}.cxx)
         target_link_libraries(${CRDTCXX_FUZZ_TARGET} PRIVATE crdtcxx)
