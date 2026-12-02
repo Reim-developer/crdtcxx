@@ -42,12 +42,17 @@ namespace {
 // snapshot fails to load instead of materializing as a
 // different state. Older snapshots load with head hashes
 // unknown (0) and no body hash to verify.
+// Version 7 carries each list element's position claim (the
+// winning move's stamp and anchor), so a snapshot of a doc
+// with moved elements restores their order. Older snapshots
+// load with every claim at its insert anchor.
 constexpr std::uint8_t k_snapshot_magic[4] = {'C', 'R', 'D', 'S'};
-constexpr std::uint16_t k_snapshot_version = 6;
+constexpr std::uint16_t k_snapshot_version = 7;
 constexpr std::uint16_t k_snapshot_version_v2 = 2;
 constexpr std::uint16_t k_snapshot_version_v3 = 3;
 constexpr std::uint16_t k_snapshot_version_v4 = 4;
 constexpr std::uint16_t k_snapshot_version_v5 = 5;
+constexpr std::uint16_t k_snapshot_version_v6 = 6;
 
 // A flag byte is 0 or 1; anything else is corrupt.
 bool read_flag(reader& r, bool& out) {
@@ -210,6 +215,8 @@ void encode_list_elements(byte_writer& w, const snapshot_node& n) {
             w.u8(e.husk ? 1 : 0);
             write_scalar(w, e.scalar);
         }
+        w.id(e.claim_stamp);
+        w.id(e.claim_anchor);
     }
 }
 
@@ -228,7 +235,8 @@ std::error_code decode_frontier(reader& r, snapshot_data& out,
     if (!r.u32(frontier_count)) return make_error_code(errc::bad_data);
     // One frontier entry is 16 bytes (24 from version 6, which
     // adds the head hash); a larger count cannot be real.
-    const std::size_t entry_size = version >= k_snapshot_version ? 24 : 16;
+    const std::size_t entry_size =
+        version >= k_snapshot_version_v6 ? 24 : 16;
     if (static_cast<std::size_t>(frontier_count) * entry_size > r.n)
         return make_error_code(errc::bad_data);
     for (std::uint32_t i = 0; i < frontier_count; ++i) {
@@ -236,7 +244,7 @@ std::error_code decode_frontier(reader& r, snapshot_data& out,
         chain_head head;
         if (!r.u64(actor) || !r.u64(head.lamport))
             return make_error_code(errc::bad_data);
-        if (version >= k_snapshot_version && !r.u64(head.hash))
+        if (version >= k_snapshot_version_v6 && !r.u64(head.hash))
             return make_error_code(errc::bad_data);
         if (actor == 0) return make_error_code(errc::bad_data);
         // A zero lamport means "nothing seen": it carries no
@@ -350,16 +358,21 @@ std::error_code decode_list_elements(reader& r, snapshot_node& n,
     if (!r.u32(count)) return make_error_code(errc::bad_data);
     // One element is at least 35 bytes in version 1,
     // 51 in version 2 (the tombstone winner is 16 more),
-    // 52 in version 3 (the husk flag is 1 more).
+    // 52 in version 3 (the husk flag is 1 more),
+    // 84 in version 7 (the position claim is 32 more).
     const std::size_t min_element =
-        version >= k_snapshot_version_v3
-            ? 52
-            : (version == k_snapshot_version_v2 ? 51 : 35);
+        version >= k_snapshot_version
+            ? 84
+            : (version >= k_snapshot_version_v3
+                   ? 52
+                   : (version == k_snapshot_version_v2 ? 51 : 35));
     if (static_cast<std::size_t>(count) * min_element > r.n)
         return make_error_code(errc::bad_data);
     n.elements.reserve(count);
     detail::flat_set<op_id, op_id_hash> element_ids;
     element_ids.reserve(count);
+    detail::flat_set<op_id, op_id_hash> claim_stamps;
+    claim_stamps.reserve(count);
     for (std::uint32_t j = 0; j < count; ++j) {
         snapshot_element e;
         if (!r.id(e.id)) return make_error_code(errc::bad_data);
@@ -415,9 +428,30 @@ std::error_code decode_list_elements(reader& r, snapshot_node& n,
                 return ec;
             }
         }
+        // The position claim (version 7). Older snapshots carry
+        // none: the claim defaults to the insert anchor.
+        e.claim_stamp = e.id;
+        e.claim_anchor = e.after;
+        if (version >= k_snapshot_version) {
+            if (!r.id(e.claim_stamp) || !r.id(e.claim_anchor))
+                return make_error_code(errc::bad_data);
+        }
         if (e.id.lamport == 0 || e.id.actor == 0)
             return make_error_code(errc::bad_data);
         if (!element_ids.insert(e.id))
+            return make_error_code(errc::bad_data);
+        // A claim stamp is an op id (the element's own, or a
+        // move's): nonzero, never below the element's id, and
+        // unique in the list — two elements cannot win the same
+        // move. Text elements never move, so their claim is
+        // always the initial one.
+        if (e.claim_stamp.lamport == 0 || e.claim_stamp.actor == 0 ||
+            e.claim_stamp < e.id)
+            return make_error_code(errc::bad_data);
+        if (!claim_stamps.insert(e.claim_stamp))
+            return make_error_code(errc::bad_data);
+        if (n.kind == node::kind::text &&
+            (e.claim_stamp != e.id || e.claim_anchor != e.after))
             return make_error_code(errc::bad_data);
         n.elements.push_back(std::move(e));
     }
@@ -426,10 +460,18 @@ std::error_code decode_list_elements(reader& r, snapshot_node& n,
     // seen it): the chain is acyclic by construction, and a forged
     // cycle is rejected here, not during the rebuild.
     for (const snapshot_element& e : n.elements) {
-        if (e.after == k_root_id) continue;
-        if (e.after == e.id ||
-            e.after.lamport >= e.id.lamport ||
-            !element_ids.contains(e.after))
+        if (e.after != k_root_id &&
+            (e.after == e.id || e.after.lamport >= e.id.lamport ||
+             !element_ids.contains(e.after)))
+            return make_error_code(errc::bad_data);
+        // A claim anchor is the head or another element of the
+        // same list, created before the claim's stamp (the mover
+        // had seen it). Claims may form cycles — concurrent
+        // moves do — so unlike `after`, no acyclicity is
+        // required; the rebuild breaks cycles deterministically.
+        if (e.claim_anchor != k_root_id &&
+            (e.claim_anchor.lamport >= e.claim_stamp.lamport ||
+             !element_ids.contains(e.claim_anchor)))
             return make_error_code(errc::bad_data);
     }
     return std::error_code{};
@@ -636,7 +678,8 @@ std::error_code check_id_bounds(
                    n.kind == node::kind::text) {
             for (const snapshot_element& e : n.elements)
                 if (!within(e.id) || !within(e.after) ||
-                    !within(e.removed_by) || !within(e.child))
+                    !within(e.removed_by) || !within(e.child) ||
+                    !within(e.claim_stamp) || !within(e.claim_anchor))
                     return make_error_code(errc::bad_data);
         } else {  // counter
             for (const auto& [actor, slot] : n.slots) {
@@ -709,7 +752,7 @@ std::error_code decode_snapshot(const std::uint8_t* data, std::size_t size,
     if (!r.u16(version) || version == 0 ||
         version > k_snapshot_version)
         return make_error_code(errc::bad_data);
-    if (version >= k_snapshot_version) {
+    if (version >= k_snapshot_version_v6) {
         // The last 8 bytes are the integrity hash over every
         // preceding byte. Verify before parsing anything else,
         // then parse within the hashed range so the bounds and

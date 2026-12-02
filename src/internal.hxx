@@ -346,10 +346,23 @@ struct node {
         // analogue of map_entry.last_op). The creation op is the
         // baseline: only a later op can change the state.
         op_id removed_by{};
+        // Position claim: the winning list_move for this element,
+        // as (stamp, anchor). The element's effective parent is
+        // the anchor element (the head when the anchor is the root
+        // id), and siblings order by stamp descending. The claim
+        // starts at (the element's own id, its insert predecessor)
+        // — plain RGA order — and a list_move replaces it only
+        // when the move's id exceeds the stamp, the same
+        // last-writer-wins rule as removed_by. Text elements
+        // never move, so their claim stays initial.
+        op_id claim_stamp{};
+        op_id claim_anchor{};
         payload scalar;  // valid when child == nullptr
         node* child = nullptr;
         // RGA order maintenance (see doc.cxx): this element's children,
-        // sorted by id descending (the RGA sibling order), and the
+        // sorted by claim stamp descending (the RGA sibling order;
+        // the stamp is the element's id until a move replaces it),
+        // and the
         // number of visible elements in this element's subtree
         // (itself, if live, plus visible descendants). The count is
         // LAZY: `count_cache` is valid only when `count_version`
@@ -358,8 +371,9 @@ struct node {
         // points (a chain's single child is always the child on the
         // path, so its count is never summed), so lazy counts cost
         // nothing on append chains — the shape that eager counts made
-        // 26x slower to load. `parent` is the element this one was
-        // inserted after (nullptr for root children): the ancestor
+        // 26x slower to load. `parent` is the element's effective
+        // parent (the claim anchor, with cycles broken at the
+        // smallest stamp; nullptr for root children): the ancestor
         // walks chase pointers, never map lookups.
         list_element* parent = nullptr;
         std::vector<list_element*> children;
@@ -586,7 +600,8 @@ struct node {
     // incrementally by apply_op as an implicit treap (see
     // visible_seq). Pointers stay valid: elements live in a
     // node-based map and are never moved. The root's children, sorted
-    // by id descending, back the same order computation. `version` is
+    // by claim stamp descending, back the same order computation.
+    // `version` is
     // the list's mutation clock: it bumps on every insert/remove and
     // stamps the lazy subtree-count caches (see doc.cxx).
     visible_seq visible_;
@@ -665,6 +680,11 @@ struct snapshot_element {
     bool tombstoned = false;
     // The op that last set the tombstone state (see list_element).
     op_id removed_by{};
+    // The position claim (see list_element). Snapshots before
+    // version 7 carry no claim; the codec defaults it to the
+    // insert anchor (stamp = the element's id).
+    op_id claim_stamp{};
+    op_id claim_anchor{};
     payload scalar;
     op_id child = k_root_id;
     bool husk = false;

@@ -13,6 +13,7 @@
 #include <new>
 #include <random>
 #include <type_traits>
+#include <unordered_map>
 #include <unordered_set>
 
 namespace crdt {
@@ -655,8 +656,8 @@ struct doc::impl {
             detail::node* holder = cur->holder_node;
             if (holder->type == detail::node::kind::list) {
                 detail::node::list_element* el = cur->holder_element;
-                patch_indices_.push_back(
-                    visible_index(holder, el->parent, el->id));
+                patch_indices_.push_back(visible_index(
+                    holder, el->parent, el->claim_stamp, el->id));
             }
             cur = holder;
         }
@@ -703,8 +704,8 @@ struct doc::impl {
                            (el->child != cur || el->tombstoned)) {
                     visible = false;
                 } else {
-                    patch_indices_.push_back(
-                        visible_index(holder, el->parent, el->id));
+                    patch_indices_.push_back(visible_index(
+                        holder, el->parent, el->claim_stamp, el->id));
                 }
             } else {
                 visible = false;  // a counter or text node holds no node
@@ -913,35 +914,157 @@ struct doc::impl {
         return el->count_cache;
     }
 
+    // Sibling order key: descending by (claim stamp, element id).
+    // True when `s` sorts before an element carrying the given
+    // stamp/id pair. Stamps are op ids of the winning move (or
+    // the element's own id before any move), so they are unique
+    // per list and the order is total; the id tie-break only
+    // keeps the comparison strict.
+    static bool claim_key_before(const detail::node::list_element* s,
+                                 const detail::op_id& stamp,
+                                 const detail::op_id& id) noexcept {
+        return stamp < s->claim_stamp ||
+               (s->claim_stamp == stamp && id < s->id);
+    }
+
     // Visible index of a child under `parent`: the position in the
-    // list's visible sequence where an element with id `child`,
-    // inserted after `parent`, belongs (for a new element) or sits
-    // (for an existing one). RGA order is a pre-order traversal with
-    // siblings by id descending, so the index is the count of visible
-    // elements that precede it: at each level, the visible subtrees
-    // of higher-id siblings plus 1 for each visible ancestor. The
-    // walk chases parent pointers (O(depth), no map lookups) and
-    // reads a subtree count only at a branch point: a chain's single
+    // list's visible sequence where an element with the given
+    // claim stamp/id, placed under `parent`, belongs (for a new
+    // element) or sits (for an existing one). RGA order is a
+    // pre-order traversal with siblings by claim stamp descending,
+    // so the index is the count of visible elements that precede
+    // it: at each level, the visible subtrees of earlier-sorting
+    // siblings plus 1 for each visible ancestor. The walk chases
+    // parent pointers (O(depth), no map lookups) and reads a
+    // subtree count only at a branch point: a chain's single
     // child is always the child on the path, so the scan breaks
     // before summing anything.
     std::size_t visible_index(detail::node* list, detail::node::list_element* parent,
-                              const detail::op_id& child) {
+                              const detail::op_id& stamp,
+                              const detail::op_id& id) {
         std::size_t index = 0;
-        detail::op_id child_id = child;
+        detail::op_id cur_stamp = stamp;
+        detail::op_id cur_id = id;
         detail::node::list_element* cur = parent;
         while (true) {
             const std::vector<detail::node::list_element*>* siblings =
                 cur == nullptr ? &list->root_children : &cur->children;
             for (detail::node::list_element* s : *siblings) {
-                if (!(child_id < s->id)) break;  // siblings sorted id-desc
+                if (!claim_key_before(s, cur_stamp, cur_id)) break;
                 index += subtree_count(list, s);
             }
             if (cur == nullptr) break;
             if (!cur->tombstoned) index += 1;
-            child_id = cur->id;
+            cur_stamp = cur->claim_stamp;
+            cur_id = cur->id;
             cur = cur->parent;
         }
         return index;
+    }
+
+    // The element a claim names as parent (nullptr for the head).
+    // The anchor element always exists — validation requires it
+    // before a move applies, and elements are never erased from
+    // the table — so a miss is defensive only.
+    detail::node::list_element* claimed_parent(
+        detail::node* list, const detail::node::list_element* el) {
+        if (el->claim_anchor == detail::k_root_id) return nullptr;
+        auto* found = list->elements.find(el->claim_anchor);
+        return found == nullptr ? nullptr : *found;
+    }
+
+    // Rebuild one list's order from its claims, from scratch:
+    // effective parents (a cycle in the claimed parents breaks
+    // at its smallest-stamp member, which becomes a root child),
+    // children vectors sorted by claim stamp descending, and
+    // the visible sequence as their pre-order traversal. The
+    // result depends only on the claim set, never on iteration
+    // order, so every replica holding the same claims rebuilds
+    // the same order. Used by snapshot loads and by moves that
+    // form or break a cycle; plain inserts and acyclic moves
+    // maintain the order incrementally instead.
+    void rebuild_list_order(detail::node* list) {
+        using element = detail::node::list_element;
+        // Find the cycle victims: walk each element's claimed
+        // parent chain; a chain that revisits a member of its
+        // own walk is a cycle, and its smallest (stamp, id)
+        // member is the victim whose effective parent is the
+        // root. Every other member keeps its claimed parent, so
+        // the cycle becomes a chain hanging off the victim.
+        std::unordered_set<element*> victims;
+        std::unordered_map<element*, std::uint8_t> state;
+        std::vector<element*> path;
+        for (auto& [id, el] : list->elements) {
+            (void)id;
+            if (state.find(el) != state.end()) continue;
+            path.clear();
+            element* cur = el;
+            while (cur != nullptr && state.find(cur) == state.end()) {
+                state.emplace(cur, std::uint8_t{1});
+                path.push_back(cur);
+                cur = claimed_parent(list, cur);
+            }
+            if (cur != nullptr) {
+                const auto mark = state.find(cur);
+                if (mark != state.end() && mark->second == 1) {
+                    // `cur` is on this walk's path: the cycle is
+                    // the path segment starting at `cur`. The
+                    // victim is its smallest (stamp, id): every
+                    // other member sorts before it.
+                    element* victim = cur;
+                    bool in_cycle = false;
+                    for (element* p : path) {
+                        if (p == cur) in_cycle = true;
+                        if (in_cycle &&
+                            claim_key_before(victim, p->claim_stamp,
+                                             p->id))
+                            victim = p;
+                    }
+                    victims.insert(victim);
+                }
+            }
+            for (element* p : path) state[p] = 2;
+        }
+        list->root_children.clear();
+        for (auto& [id, el] : list->elements) {
+            (void)id;
+            el->children.clear();
+        }
+        for (auto& [id, el] : list->elements) {
+            (void)id;
+            el->parent = victims.find(el) != victims.end()
+                             ? nullptr
+                             : claimed_parent(list, el);
+            std::vector<element*>* siblings =
+                el->parent == nullptr ? &list->root_children
+                                      : &el->parent->children;
+            siblings->push_back(el);
+        }
+        const auto by_claim = [](const element* a, const element* b) {
+            return claim_key_before(a, b->claim_stamp, b->id);
+        };
+        std::sort(list->root_children.begin(), list->root_children.end(),
+                  by_claim);
+        for (auto& [id, el] : list->elements) {
+            (void)id;
+            std::sort(el->children.begin(), el->children.end(), by_claim);
+        }
+        // The visible sequence: pre-order traversal, tombstoned
+        // elements skipped but their children still traversed.
+        list->visible_.clear();
+        std::vector<element*> stack;
+        for (auto it = list->root_children.rbegin();
+             it != list->root_children.rend(); ++it)
+            stack.push_back(*it);
+        while (!stack.empty()) {
+            element* el = stack.back();
+            stack.pop_back();
+            if (!el->tombstoned) list->visible_.push_back(el);
+            for (auto it = el->children.rbegin();
+                 it != el->children.rend(); ++it)
+                stack.push_back(*it);
+        }
+        ++list->version;
     }
 
     // Link a freshly created element into the RGA order at a
@@ -958,9 +1081,10 @@ struct doc::impl {
         std::vector<detail::node::list_element*>* siblings =
             el->parent == nullptr ? &list->root_children : &el->parent->children;
         std::size_t lo = 0, hi = siblings->size();
-        while (lo < hi) {  // binary search, siblings sorted id-desc
+        while (lo < hi) {  // binary search, siblings by claim stamp desc
             const std::size_t mid = (lo + hi) / 2;
-            if (el->id < (*siblings)[mid]->id) {
+            if (claim_key_before((*siblings)[mid], el->claim_stamp,
+                                 el->id)) {
                 lo = mid + 1;
             } else {
                 hi = mid;
@@ -988,7 +1112,8 @@ struct doc::impl {
             el->parent == list->visible_.back()) {
             index = list->visible_.size();
         } else {
-            index = visible_index(list, el->parent, el->id);
+            index =
+                visible_index(list, el->parent, el->claim_stamp, el->id);
         }
         link_element(list, el, index);
         return index;
@@ -1016,7 +1141,8 @@ struct doc::impl {
     // Returns the element's visible index after restoration.
     std::size_t restore_visible(detail::node* list, detail::node::list_element* el) {
         el->tombstoned = false;
-        const std::size_t index = visible_index(list, el->parent, el->id);
+        const std::size_t index =
+            visible_index(list, el->parent, el->claim_stamp, el->id);
         list->visible_.insert(index, el);
         ++list->version;
         return index;
@@ -1865,6 +1991,8 @@ struct doc::impl {
                 el.id = o.id;
                 el.after = o.after;
                 el.removed_by = o.id;
+                el.claim_stamp = o.id;
+                el.claim_anchor = o.after;
                 el.scalar = o.data;
                 if (o.data.tag == detail::payload_tag::map) {
                     el.child = create_node(o.id, detail::node::kind::map);
@@ -2076,6 +2204,8 @@ struct doc::impl {
                     el.removed_by = el.id;
                     el.after = prev == nullptr ? detail::k_root_id
                                                : prev->id;
+                    el.claim_stamp = el.id;
+                    el.claim_anchor = el.after;
                     el.scalar.tag = detail::payload_tag::string;
                     el.scalar.scalar = run.substr(pos, len);
                     auto* stored = new (arena_.allocate(
@@ -3295,6 +3425,8 @@ struct doc::impl {
                         se.after = el->after;
                         se.tombstoned = el->tombstoned;
                         se.removed_by = el->removed_by;
+                        se.claim_stamp = el->claim_stamp;
+                        se.claim_anchor = el->claim_anchor;
                         if (el->child != nullptr) {
                             se.child = el->child->id;
                         } else {
@@ -3390,6 +3522,8 @@ struct doc::impl {
                         el.after = se.after;
                         el.tombstoned = se.tombstoned;
                         el.removed_by = se.removed_by;
+                        el.claim_stamp = se.claim_stamp;
+                        el.claim_anchor = se.claim_anchor;
                         if (se.child != detail::k_root_id) {
                             detail::node* child = find_node(se.child);
                             if (child == nullptr) {
@@ -3413,46 +3547,12 @@ struct doc::impl {
                         n->elements.insert(stored->id, stored);
                         element_ids_.insert(stored->id);
                     }
-                    for (auto& [id, el] : n->elements) {
-                        (void)id;
-                        el->parent =
-                            el->after == detail::k_root_id
-                                ? nullptr
-                                : *n->elements.find(el->after);
-                        std::vector<detail::node::list_element*>*
-                            siblings = el->parent == nullptr
-                                           ? &n->root_children
-                                           : &el->parent->children;
-                        std::size_t lo = 0, hi = siblings->size();
-                        while (lo < hi) {
-                            const std::size_t mid = (lo + hi) / 2;
-                            if (el->id < (*siblings)[mid]->id) {
-                                lo = mid + 1;
-                            } else {
-                                hi = mid;
-                            }
-                        }
-                        siblings->insert(
-                            siblings->begin() +
-                                static_cast<std::ptrdiff_t>(lo),
-                            el);
-                    }
-                    // The visible sequence, rebuilt by pre-order
-                    // traversal (siblings id-descending): live
-                    // elements in RGA order, tombstoned ones
-                    // skipped but their children still traversed.
-                    std::vector<detail::node::list_element*> stack;
-                    for (auto it = n->root_children.rbegin();
-                         it != n->root_children.rend(); ++it)
-                        stack.push_back(*it);
-                    while (!stack.empty()) {
-                        detail::node::list_element* el = stack.back();
-                        stack.pop_back();
-                        if (!el->tombstoned) n->visible_.push_back(el);
-                        for (auto it = el->children.rbegin();
-                             it != el->children.rend(); ++it)
-                            stack.push_back(*it);
-                    }
+                    // Link the elements by their position claims
+                    // and rebuild the visible sequence (the same
+                    // rebuild a cycle-forming move uses, so a
+                    // snapshot carrying moved elements restores
+                    // the exact order its doc had).
+                    rebuild_list_order(n);
                     break;
                 }
                 case detail::node::kind::counter: {
