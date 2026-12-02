@@ -101,151 +101,111 @@ inline op_kind kind_from_wire(std::uint8_t b) {
     return static_cast<op_kind>(b);
 }
 
-// One payload encoder per tag. The tag is a compile-time constant
-// inside each handler, so std::get reads a known variant index.
-template <payload_tag T>
-void encode_payload_typed(byte_writer& w, const payload& p);
-template <>
-void encode_payload_typed<payload_tag::null>(byte_writer& w, const payload&) {
-    w.u8(k_tag_null);
-}
-template <>
-void encode_payload_typed<payload_tag::boolean>(byte_writer& w, const payload& p) {
-    w.u8(k_tag_bool);
-    w.u8(std::get<bool>(p.scalar) ? 1 : 0);
-}
-template <>
-void encode_payload_typed<payload_tag::integer>(byte_writer& w, const payload& p) {
-    w.u8(k_tag_int);
-    w.i64(std::get<std::int64_t>(p.scalar));
-}
-template <>
-void encode_payload_typed<payload_tag::real>(byte_writer& w, const payload& p) {
-    w.u8(k_tag_double);
-    w.f64(std::get<double>(p.scalar));
-}
-template <>
-void encode_payload_typed<payload_tag::string>(byte_writer& w, const payload& p) {
-    w.u8(k_tag_string);
-    w.str(std::get<std::string>(p.scalar));
-}
-template <>
-void encode_payload_typed<payload_tag::map>(byte_writer& w, const payload&) {
-    w.u8(k_tag_map);
-}
-template <>
-void encode_payload_typed<payload_tag::list>(byte_writer& w, const payload&) {
-    w.u8(k_tag_list);
-}
-template <>
-void encode_payload_typed<payload_tag::counter>(byte_writer& w, const payload&) {
-    w.u8(k_tag_counter);
-}
-template <>
-void encode_payload_typed<payload_tag::text>(byte_writer& w, const payload&) {
-    w.u8(k_tag_text);
+// Write one payload: a tag byte, then the scalar for the
+// tags that carry one. Templated on the writer so the same
+// code encodes to bytes and folds into a hash.
+template <class W>
+void encode_payload(W& w, const payload& p) {
+    switch (p.tag) {
+    case payload_tag::null:
+        w.u8(k_tag_null);
+        break;
+    case payload_tag::boolean:
+        w.u8(k_tag_bool);
+        w.u8(std::get<bool>(p.scalar) ? 1 : 0);
+        break;
+    case payload_tag::integer:
+        w.u8(k_tag_int);
+        w.i64(std::get<std::int64_t>(p.scalar));
+        break;
+    case payload_tag::real:
+        w.u8(k_tag_double);
+        w.f64(std::get<double>(p.scalar));
+        break;
+    case payload_tag::string:
+        w.u8(k_tag_string);
+        w.str(std::get<std::string>(p.scalar));
+        break;
+    case payload_tag::map:
+        w.u8(k_tag_map);
+        break;
+    case payload_tag::list:
+        w.u8(k_tag_list);
+        break;
+    case payload_tag::counter:
+        w.u8(k_tag_counter);
+        break;
+    case payload_tag::text:
+        w.u8(k_tag_text);
+        break;
+    }
 }
 
-// Table order matches payload_tag (null..text = 0..8).
-inline constexpr void (*k_payload_encoders[])(byte_writer&, const payload&) = {
-    encode_payload_typed<payload_tag::null>,
-    encode_payload_typed<payload_tag::boolean>,
-    encode_payload_typed<payload_tag::integer>,
-    encode_payload_typed<payload_tag::real>,
-    encode_payload_typed<payload_tag::string>,
-    encode_payload_typed<payload_tag::map>,
-    encode_payload_typed<payload_tag::list>,
-    encode_payload_typed<payload_tag::counter>,
-    encode_payload_typed<payload_tag::text>,
-};
-
-inline void encode_payload(byte_writer& w, const payload& p) {
-    k_payload_encoders[static_cast<std::size_t>(p.tag)](w, p);
+// Write one op's kind byte and kind fields.
+template <class W>
+void encode_op_fields(W& w, const op& o) {
+    switch (o.kind) {
+    case op_kind::map_put:
+        w.u8(k_op_map_put);
+        w.id(o.parent);
+        w.str(o.key);
+        encode_payload(w, o.data);
+        break;
+    case op_kind::map_remove:
+        w.u8(k_op_map_remove);
+        w.id(o.parent);
+        w.str(o.key);
+        break;
+    case op_kind::list_insert:
+        w.u8(k_op_list_insert);
+        w.id(o.parent);
+        w.id(o.after);
+        encode_payload(w, o.data);
+        break;
+    case op_kind::list_remove:
+        w.u8(k_op_list_remove);
+        w.id(o.parent);
+        w.id(o.target);
+        break;
+    case op_kind::counter_inc:
+        w.u8(k_op_counter_inc);
+        w.id(o.target);
+        w.i64(o.delta);
+        w.i64(o.total);
+        break;
+    case op_kind::text_insert:
+        w.u8(k_op_text_insert);
+        w.id(o.parent);
+        w.id(o.after);
+        encode_payload(w, o.data);
+        break;
+    case op_kind::text_delete: {
+        w.u8(k_op_text_delete);
+        w.id(o.parent);
+        const std::uint32_t count =
+            o.targets == nullptr
+                ? 0
+                : static_cast<std::uint32_t>(o.targets->size());
+        w.u32(count);
+        if (o.targets != nullptr)
+            for (const op_id& id : *o.targets) w.id(id);
+        break;
+    }
+    case op_kind::list_restore:
+        w.u8(k_op_list_restore);
+        w.id(o.parent);
+        w.id(o.target);
+        encode_payload(w, o.data);
+        break;
+    case op_kind::map_restore:
+        w.u8(k_op_map_restore);
+        w.id(o.parent);
+        w.str(o.key);
+        w.id(o.target);
+        encode_payload(w, o.data);
+        break;
+    }
 }
-
-// One op encoder per kind, selected through a constexpr table.
-template <op_kind K>
-void encode_op_typed(byte_writer& w, const op& o);
-template <>
-void encode_op_typed<op_kind::map_put>(byte_writer& w, const op& o) {
-    w.u8(k_op_map_put);
-    w.id(o.parent);
-    w.str(o.key);
-    encode_payload(w, o.data);
-}
-template <>
-void encode_op_typed<op_kind::map_remove>(byte_writer& w, const op& o) {
-    w.u8(k_op_map_remove);
-    w.id(o.parent);
-    w.str(o.key);
-}
-template <>
-void encode_op_typed<op_kind::list_insert>(byte_writer& w, const op& o) {
-    w.u8(k_op_list_insert);
-    w.id(o.parent);
-    w.id(o.after);
-    encode_payload(w, o.data);
-}
-template <>
-void encode_op_typed<op_kind::list_remove>(byte_writer& w, const op& o) {
-    w.u8(k_op_list_remove);
-    w.id(o.parent);
-    w.id(o.target);
-}
-template <>
-void encode_op_typed<op_kind::counter_inc>(byte_writer& w, const op& o) {
-    w.u8(k_op_counter_inc);
-    w.id(o.target);
-    w.i64(o.delta);
-    w.i64(o.total);
-}
-template <>
-void encode_op_typed<op_kind::text_insert>(byte_writer& w, const op& o) {
-    w.u8(k_op_text_insert);
-    w.id(o.parent);
-    w.id(o.after);
-    encode_payload(w, o.data);
-}
-template <>
-void encode_op_typed<op_kind::text_delete>(byte_writer& w, const op& o) {
-    w.u8(k_op_text_delete);
-    w.id(o.parent);
-    const std::uint32_t count =
-        o.targets == nullptr
-            ? 0
-            : static_cast<std::uint32_t>(o.targets->size());
-    w.u32(count);
-    if (o.targets != nullptr)
-        for (const op_id& id : *o.targets) w.id(id);
-}
-template <>
-void encode_op_typed<op_kind::list_restore>(byte_writer& w, const op& o) {
-    w.u8(k_op_list_restore);
-    w.id(o.parent);
-    w.id(o.target);
-    encode_payload(w, o.data);
-}
-template <>
-void encode_op_typed<op_kind::map_restore>(byte_writer& w, const op& o) {
-    w.u8(k_op_map_restore);
-    w.id(o.parent);
-    w.str(o.key);
-    w.id(o.target);
-    encode_payload(w, o.data);
-}
-
-// Table order matches op_kind (map_put..map_restore = 0..8).
-inline constexpr void (*k_op_encoders[])(byte_writer&, const op&) = {
-    encode_op_typed<op_kind::map_put>,
-    encode_op_typed<op_kind::map_remove>,
-    encode_op_typed<op_kind::list_insert>,
-    encode_op_typed<op_kind::list_remove>,
-    encode_op_typed<op_kind::counter_inc>,
-    encode_op_typed<op_kind::text_insert>,
-    encode_op_typed<op_kind::text_delete>,
-    encode_op_typed<op_kind::list_restore>,
-    encode_op_typed<op_kind::map_restore>,
-};
 
 // Predecessor-Lamport sentinel for an unchained legacy op (one
 // decoded from a version 1 log, which carries no chain link).
@@ -261,7 +221,8 @@ inline constexpr std::uint64_t k_prev_unchained =
 
 // One op record without its trailing hash: id, chain link,
 // group marker when grouped, then the kind fields.
-inline void write_op_record(byte_writer& w, const op& o) {
+template <class W>
+void write_op_record(W& w, const op& o) {
     w.u64(o.id.lamport);
     w.u64(o.id.actor);
     w.u64(o.chained ? o.prev_lamport : k_prev_unchained);
@@ -273,7 +234,7 @@ inline void write_op_record(byte_writer& w, const op& o) {
         w.u64(o.group_lamport);
         w.u32(o.group_size);
     }
-    k_op_encoders[static_cast<std::size_t>(o.kind)](w, o);
+    encode_op_fields(w, o);
 }
 
 inline void encode_op(byte_writer& w, const op& o) {
@@ -431,16 +392,14 @@ inline constexpr bool (*k_op_decoders[])(reader&, op&) = {
 }  // namespace
 
 std::uint64_t compute_op_hash(const op& o) {
-    std::vector<std::uint8_t> buf;
-    buf.reserve(64);
-    byte_writer w(buf);
+    hash_writer w;
     write_op_record(w, o);
-    return w.hash_from(0);
+    return w.hash();
 }
 
 std::vector<std::uint8_t> encode_ops(const std::vector<op>& ops) {
     std::vector<std::uint8_t> out;
-    out.reserve(10 + ops.size() * 40);  // ~40 bytes per op, observed
+    out.reserve(10 + ops.size() * 80);  // ~76 bytes per op, observed
     byte_writer w(out);
     w.bytes(k_magic, 4);
     w.u16(k_format_version);
@@ -452,7 +411,7 @@ std::vector<std::uint8_t> encode_ops(const std::vector<op>& ops) {
 void stream_encoder::begin(std::uint32_t expected_ops) {
     out.clear();
     count = 0;
-    out.reserve(10 + static_cast<std::size_t>(expected_ops) * 40);
+    out.reserve(10 + static_cast<std::size_t>(expected_ops) * 80);
     byte_writer w(out);
     w.bytes(k_magic, 4);
     w.u16(k_format_version);
@@ -513,7 +472,11 @@ std::error_code decode_ops(const std::uint8_t* data, std::size_t size,
     detail::flat_set<op_id, op_id_hash> seen;
     seen.reserve(count);
     for (std::uint32_t i = 0; i < count; ++i) {
-        op o;
+        // Decode straight into the output slot: one move per
+        // op saved on the load path. A failed record leaves a
+        // partial op in out, which the caller discards with
+        // the error.
+        op& o = out.emplace_back();
         const std::uint8_t* record_start = r.p;
         if (!r.u64(o.id.lamport) || !r.u64(o.id.actor))
             return make_error_code(errc::bad_data);
@@ -590,7 +553,6 @@ std::error_code decode_ops(const std::uint8_t* data, std::size_t size,
         } else {
             o.hash = compute_op_hash(o);
         }
-        out.push_back(std::move(o));
     }
     if (r.n != 0) return make_error_code(errc::bad_data);  // trailing bytes
     return std::error_code{};

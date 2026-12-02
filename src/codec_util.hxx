@@ -90,6 +90,56 @@ private:
     std::vector<std::uint8_t>* out;
 };
 
+// A writer with byte_writer's interface that folds the bytes
+// into an FNV-1a hash instead of storing them: hashing an op
+// record needs no buffer and no second pass. Integers fold in
+// little-endian byte order, matching byte_writer's output on
+// any host.
+struct hash_writer {
+    std::uint64_t h = 14695981039346656037ULL;
+
+    void u8(std::uint8_t v) { fold(&v, 1); }
+    void u16(std::uint16_t v) { fold_le(v); }
+    void u32(std::uint32_t v) { fold_le(v); }
+    void u64(std::uint64_t v) { fold_le(v); }
+    void i64(std::int64_t v) {
+        std::uint64_t bits = 0;
+        std::memcpy(&bits, &v, sizeof(bits));
+        u64(bits);
+    }
+    void f64(double v) {
+        std::uint64_t bits = 0;
+        std::memcpy(&bits, &v, sizeof(bits));
+        u64(bits);
+    }
+    void id(const op_id& v) {
+        u64(v.lamport);
+        u64(v.actor);
+    }
+    void bytes(const void* p, std::size_t n) {
+        fold(static_cast<const std::uint8_t*>(p), n);
+    }
+    void str(const std::string& s) {
+        u32(static_cast<std::uint32_t>(s.size()));
+        bytes(s.data(), s.size());
+    }
+    std::uint64_t hash() const { return h; }
+
+private:
+    void fold(const std::uint8_t* p, std::size_t n) {
+        for (std::size_t i = 0; i < n; ++i) {
+            h ^= p[i];
+            h *= 1099511628211ULL;
+        }
+    }
+    template <class T>
+    void fold_le(T v) {
+        for (std::size_t i = 0; i < sizeof(T); ++i)
+            u8(static_cast<std::uint8_t>(v >> (8 * i)));
+    }
+};
+
+
 struct reader {
     const std::uint8_t* p = nullptr;
     std::size_t n = 0;
