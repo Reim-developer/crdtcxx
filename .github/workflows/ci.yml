@@ -60,6 +60,27 @@ jobs:
       - name: Test
         run: ctest --test-dir build --output-on-failure
 
+  # A toggled build excludes the text and counter subsystems:
+  # their APIs are absent and their serialized data must be
+  # rejected. The main suite cannot build under the toggles,
+  # so this job runs the toggle boundary tests instead.
+  toggles:
+    name: toggles NO_TEXT+NO_COUNTER (ubuntu, gcc)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure
+        run: |
+          export CXX=g++
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCRDTCXX_NO_TEXT=ON -DCRDTCXX_NO_COUNTER=ON
+
+      - name: Build
+        run: cmake --build build
+
+      - name: Test
+        run: ctest --test-dir build --output-on-failure
+
   # Live fuzzing is Linux-only by design: Apple Clang ships no libFuzzer
   # and MSVC has none. The corpora are replayed as ordinary tests
   # on every platform (see corpus_replay), so a crash found here is
