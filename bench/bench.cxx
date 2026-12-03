@@ -937,4 +937,86 @@ void BM_Transaction100(benchmark::State& state) {
 }
 BENCHMARK(BM_Transaction100)->Iterations(5)->Repetitions(3)->Unit(benchmark::kMicrosecond);
 
+// ---------------------------------------------------------------- path --
+
+// A six-deep map chain, for path-resolution costs. Built once.
+struct deep_tree {
+    crdt::doc d{1};
+    crdt::path leaf;
+    deep_tree() {
+        const char* names[] = {"alpha", "beta", "gamma",
+                               "delta", "epsilon", "zeta"};
+        crdt::path cur;
+        for (const char* n : names) {
+            (void)d.make_map(cur, n);
+            cur.push_back(path_segment::key_of(n));
+        }
+        (void)d.put(cur, "value", crdt::value{std::int64_t{42}});
+        cur.push_back(path_segment::key_of("value"));
+        leaf = cur;
+    }
+};
+
+const deep_tree& make_deep_tree() {
+    static const deep_tree tree;
+    return tree;
+}
+
+// get() at depth 7 through a prebuilt path: resolution only.
+void BM_PathGetDeep(benchmark::State& state) {
+    const deep_tree& tree = make_deep_tree();
+    std::int64_t done = 0;
+    for (auto _ : state) {
+        crdt::value out;
+        if (tree.d.get(tree.leaf, out)) {
+            state.SkipWithError("get failed");
+            break;
+        }
+        benchmark::DoNotOptimize(out);
+        ++done;
+    }
+    state.SetItemsProcessed(done);
+}
+BENCHMARK(BM_PathGetDeep)->Iterations(200'000)->Repetitions(3)->Unit(benchmark::kNanosecond);
+
+// get() at depth 7 with the path rebuilt from literals every
+// call, the way call sites usually write it: path construction
+// plus resolution.
+void BM_PathGetDeepLiteral(benchmark::State& state) {
+    const deep_tree& tree = make_deep_tree();
+    std::int64_t done = 0;
+    for (auto _ : state) {
+        crdt::value out;
+        if (tree.d.get({"alpha", "beta", "gamma", "delta", "epsilon",
+                        "zeta", "value"},
+                       out)) {
+            state.SkipWithError("get failed");
+            break;
+        }
+        benchmark::DoNotOptimize(out);
+        ++done;
+    }
+    state.SetItemsProcessed(done);
+}
+BENCHMARK(BM_PathGetDeepLiteral)->Iterations(200'000)->Repetitions(3)->Unit(benchmark::kNanosecond);
+
+// put() to an existing key at depth 6 (parent path rebuilt from
+// literals every call).
+void BM_PathPutDeep(benchmark::State& state) {
+    deep_tree tree;
+    std::int64_t done = 0;
+    for (auto _ : state) {
+        if (tree.d.put({"alpha", "beta", "gamma", "delta", "epsilon",
+                        "zeta"},
+                       "value",
+                       crdt::value{static_cast<std::int64_t>(done)})) {
+            state.SkipWithError("put failed");
+            break;
+        }
+        ++done;
+    }
+    state.SetItemsProcessed(done);
+}
+BENCHMARK(BM_PathPutDeep)->Iterations(50'000)->Repetitions(3)->Unit(benchmark::kNanosecond);
+
 BENCHMARK_MAIN();
