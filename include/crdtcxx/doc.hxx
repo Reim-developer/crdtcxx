@@ -12,6 +12,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <string>
 #include <string_view>
 #include <type_traits>
@@ -72,9 +73,9 @@ inline alloc_hooks default_alloc_hooks() noexcept {
     h.allocate = [](void*, std::size_t size, std::size_t align) {
         return ::operator new(size, std::align_val_t(align));
     };
-    h.deallocate = [](void*, void* ptr, std::size_t size,
+    h.deallocate = [](void*, void* ptr, std::size_t,
                       std::size_t align) noexcept {
-        ::operator delete(ptr, size, std::align_val_t(align));
+        ::operator delete(ptr, std::align_val_t(align));
     };
     return h;
 }
