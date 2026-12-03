@@ -244,6 +244,75 @@ void BM_ListRemoveHead(benchmark::State& state) {
 }
 BENCHMARK(BM_ListRemoveHead)->Iterations(3)->Repetitions(3)->Unit(benchmark::kMicrosecond);
 
+void BM_MoveMiddle(benchmark::State& state) {
+    std::int64_t done = 0;
+    std::unique_ptr<crdt::doc> prev;
+    for (auto _ : state) {
+        state.PauseTiming();
+        prev.reset();
+        auto d = std::make_unique<crdt::doc>(1);
+        build_list(*d, 10'000);
+        const crdt::path p = k("items");
+        state.ResumeTiming();
+        // Alternate directions so each move relocates a
+        // mid-list element across half the list.
+        for (int i = 0; i < 200; ++i) {
+            const std::size_t from = i % 2 == 0 ? 2'500 : 7'500;
+            const std::size_t to = i % 2 == 0 ? 7'500 : 2'500;
+            if (d->move(p, from, to)) {
+                state.SkipWithError("move failed");
+                break;
+            }
+        }
+        prev = std::move(d);
+        done += 200;
+    }
+    state.SetItemsProcessed(done);
+}
+BENCHMARK(BM_MoveMiddle)->Iterations(3)->Repetitions(3)->Unit(benchmark::kMicrosecond);
+
+void BM_MoveSyncConcurrent(benchmark::State& state) {
+    std::int64_t done = 0;
+    std::unique_ptr<crdt::doc> prev_a, prev_b;
+    for (auto _ : state) {
+        state.PauseTiming();
+        prev_a.reset();
+        prev_b.reset();
+        auto a = std::make_unique<crdt::doc>(1);
+        auto b = std::make_unique<crdt::doc>(2);
+        build_list(*a, 2'000);
+        std::vector<std::uint8_t> bytes;
+        (void)a->save(bytes);
+        (void)b->load(bytes);
+        const crdt::path p = k("items");
+        state.ResumeTiming();
+        // 100 rounds of concurrent same-region moves merged
+        // both ways.
+        for (int i = 0; i < 100; ++i) {
+            const std::size_t idx = static_cast<std::size_t>(i * 7 % 500);
+            if (a->move(p, idx, idx + 500) || b->move(p, idx, idx + 400)) {
+                state.SkipWithError("move failed");
+                break;
+            }
+            crdt::state_vector va, vb;
+            (void)a->state_vector(va);
+            (void)b->state_vector(vb);
+            std::vector<std::uint8_t> ab, ba;
+            (void)a->save_incremental(vb, ab);
+            (void)b->save_incremental(va, ba);
+            if (b->load(ab) || a->load(ba)) {
+                state.SkipWithError("merge failed");
+                break;
+            }
+        }
+        prev_a = std::move(a);
+        prev_b = std::move(b);
+        done += 200;
+    }
+    state.SetItemsProcessed(done);
+}
+BENCHMARK(BM_MoveSyncConcurrent)->Iterations(3)->Repetitions(3)->Unit(benchmark::kMicrosecond);
+
 // ------------------------------------------------------------- counter --
 
 void BM_CounterInc(benchmark::State& state) {

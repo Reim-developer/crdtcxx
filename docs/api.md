@@ -103,10 +103,25 @@ std::error_code make_list_at(const path& parent, std::size_t index);
 std::error_code make_text_at(const path& parent, std::size_t index);
 std::error_code remove(const path& target);  // not the root
 std::error_code increment(const path& target, std::int64_t delta);  // may be negative
+std::error_code move(const path& list, std::size_t from, std::size_t to);
 ```
 
 `insert` at `index == size` appends. Indices address the *visible*
 list (tombstoned elements excluded).
+
+`move` reorders a list: the visible element at `from` ends at
+visible index `to`, carrying its subtree (elements inserted after
+it, and any container it holds) with it. `from == to` succeeds
+without recording an op. Either index at or past the visible size
+is `invalid_argument`; a path that is not a list (text included)
+is `type_mismatch`. Concurrent moves of the same element resolve
+last-writer-wins by op id, and concurrent moves that form a
+position cycle (each element moved behind the other) resolve by a
+deterministic cycle break — see Convergence rules. A move never
+resurrects a removed element: moving a tombstone updates its
+position claim, and it stays invisible. `move` is mirrored in
+transactions, `checked_doc`, and `sync_doc` like every other
+mutation, and undo restores the element's previous anchor.
 
 ### Text (per-character collaborative text)
 
@@ -822,6 +837,7 @@ enum class patch_kind {
     make_text,     // a text node appeared; new_value is ""
     insert,        // a scalar was inserted into a list; new_value is it
     remove,        // a map key or list element disappeared
+    move,          // a list element changed position; from_index/to_index
     counter_inc,   // a counter changed; delta is the signed change
     text_insert,   // a run was inserted into a text node; new_value
                    // is only this run's slice of the inserted text
@@ -835,6 +851,8 @@ struct patch {
     value new_value;  // put/insert/make_*/text_insert: the new value
     std::int64_t delta = 0;  // counter_inc only: signed change in value
     std::size_t length = 0;  // text_delete only: code points removed
+    std::size_t from_index = 0;  // move only: visible index before
+    std::size_t to_index = 0;    // move only: visible index after
     bool operator==(const patch&) const = default;
 };
 
@@ -865,6 +883,17 @@ in the clamped counter value (`delta`), not the op's raw increment:
 an increment that saturates at `INT64_MAX` reports only the change
 that actually happened, and one that changes nothing reports no
 patch at all.
+
+A `move` patch's target is the list itself, and `from_index` /
+`to_index` are visible indices at apply time: removing the element
+at `from_index` and inserting it at `to_index` reproduces the new
+order. One move op can emit several move patches — when the moved
+element carries a subtree, or a cycle break reshuffles a ring,
+each relocated visible element gets its own patch — and applying
+them in order still reproduces the visible sequence exactly. A
+move that loses (a concurrent move with a higher op id already
+placed the element) or lands where the element already visibly
+sits emits no patch.
 
 Example (verified against the real binary — the output below is
 what this program prints):
@@ -1101,6 +1130,103 @@ drives one side to convergence: the app supplies `send` and
 error surfaces. Both peers run it (or pump their sessions
 themselves).
 
+## `crdt::presence` (ephemeral peer state)
+
+Cursors, selections, and "online" flags should not live in the
+document forever. `presence` is the ephemeral counterpart: each
+peer owns a small key/value table (scalar values only), broadcasts
+its whole table on every change, and receivers expire entries a
+TTL after delivery. Nothing is persisted or merged into the op
+log. The caller supplies the clock (`now_ms` on every call), so
+the library never reads a wall clock and expiry is receiver-local
+— peers need no synchronized clocks.
+
+```cpp
+#include <crdtcxx/crdtcxx.hxx>
+
+#include <cstdio>
+#include <vector>
+
+int main() {
+    crdt::presence ann(1), bob(2);
+    if (ann.set("cursor", crdt::value{120}, 0, 5000)) return 1;
+
+    // Ship ann's queued update to bob over any transport.
+    std::vector<std::uint8_t> msg;
+    if (!ann.take_outgoing(msg)) return 1;
+    if (bob.deliver(msg, 100)) return 1;
+
+    std::vector<crdt::presence_entry> seen;
+    if (bob.entries(200, seen)) return 1;
+    for (const crdt::presence_entry& e : seen)
+        std::printf("peer %llu %s\n",
+                    static_cast<unsigned long long>(e.peer),
+                    e.key.c_str());
+    // At t=5100 the entry has expired (delivered at 100 + 5000).
+    if (bob.entries(5100, seen)) return 1;
+    std::printf("entries at 5100: %zu\n", seen.size());
+    return seen.empty() ? 0 : 1;
+}
+```
+
+Like `sync_session`, presence is a pump over byte buffers:
+`set()` / `remove()` / `announce()` / `leave()` queue one
+outgoing message, `take_outgoing()` hands queued messages to the
+app, and `deliver()` applies one received message. One difference
+from the session pump: `take_outgoing()` *appends* one message to
+the output vector (clear it between calls to take one message at
+a time), because presence messages are small and often batched
+onto a shared transport buffer.
+
+```cpp
+struct presence_entry {
+    std::uint64_t peer;
+    std::string key;
+    value val;  // scalar
+};
+
+class presence {
+public:
+    presence();                             // random peer id
+    explicit presence(std::uint64_t self_id);
+    std::uint64_t self_id() const noexcept;
+
+    std::error_code set(const std::string& key, const value& v,
+                        std::int64_t now_ms, std::int64_t ttl_ms);
+    std::error_code remove(const std::string& key, std::int64_t now_ms);
+    std::error_code announce(std::int64_t now_ms);  // heartbeat
+    std::error_code leave(std::int64_t now_ms);
+    bool take_outgoing(std::vector<std::uint8_t>& out);  // appends
+    std::error_code deliver(const std::uint8_t* data, std::size_t size,
+                            std::int64_t now_ms);
+    std::error_code entries(std::int64_t now_ms,
+                            std::vector<presence_entry>& out) const;
+    std::error_code peers(std::int64_t now_ms,
+                          std::vector<std::uint64_t>& out) const;
+};
+```
+
+Merge rules: each message carries a per-peer sequence number;
+a receiver keeps, per peer, the highest-sequence table it has
+seen, so duplicated or reordered delivery is harmless and a lost
+message heals at the next `announce()`. Entries from an update
+expire at delivery time plus the update's TTL. `leave()` drops
+the peer immediately instead of waiting for expiry; a later
+`set()` revives it (the sequence keeps rising). `set()` with a
+container or counter value is `type_mismatch`; a malformed
+message is `bad_data` and changes nothing; a message naming the
+receiver's own peer id is ignored, so a transport that echoes a
+broadcast back cannot shadow the local table. `entries()` includes
+the caller's own unexpired entries, sorted by `(peer, key)`;
+`peers()` lists every peer holding at least one.
+
+Wire format: the first byte is the kind — 16 for an update
+(peer, sequence, TTL, then key/value entries), 17 for a leave.
+The kinds are disjoint from `sync_session`'s (1–4), so one
+transport can carry both and demux on the first byte. Presence
+is single-threaded, like `doc`; there is no `sync_presence`
+wrapper. See `examples/presence.cxx`.
+
 ## `crdt::value` and `crdt::path`
 
 ```cpp
@@ -1141,11 +1267,19 @@ The empty path is the root map.
   remove wins over an older put and loses to a newer one. A put that
   loses still creates its node in the document's history (later ops
   may reference it); only the visible entry follows the winner.
-- **List**: each element's parent is the element it was inserted after
-  (or the head). Siblings are ordered by element id, descending, so
-  concurrent inserts at the same position have a deterministic order.
-  A remove tombstones the element; a remove wins only if it observed
-  the element (an op that never saw the element cannot remove it).
+- **List**: each element holds a position claim — an anchor element
+  (or the head) plus the stamp of the op that set it. An insert
+  claims its insert predecessor with its own id as the stamp; a
+  move re-claims the element behind a new anchor, and the claim
+  with the higher op id wins. Siblings under one anchor are
+  ordered by claim stamp, descending, so concurrent inserts and
+  moves at the same position have a deterministic order. Claims
+  can form a cycle (A behind B, B behind A); within a cycle the
+  element with the smallest claim stamp is treated as anchored at
+  the head, which breaks the ring identically on every peer. A
+  remove tombstones the element; a remove wins only if it observed
+  the element (an op that never saw the element cannot remove it),
+  and a move never resurrects a tombstone.
 - **Counter**: each actor keeps its own slot (its running total).
   Merge takes the max per slot; the value is the exact sum of the
   slots, clamped once to the int64 range. Increments from different
@@ -1186,16 +1320,24 @@ save needs a v0.12.0+ reader: an older decoder rejects it with a
 clean `bad_data` error and leaves the doc unchanged — it never
 silently drops ops or corrupts state.
 
-A snapshot is a separate format: magic `CRDS`, version `u16 = 6`,
+A snapshot is a separate format: magic `CRDS`, version `u16 = 7`,
 then the frontier (actor, Lamport, and chain-head hash per
 entry), the pruned node id set, and the materialized graph
-(husk nodes carry their retained interiors and a husk flag),
-then a hash of every preceding byte, verified before parsing —
-a corrupted snapshot is a clean `bad_data` and changes nothing.
-Versions 1–5 still load. It requires a v0.12.0+ reader for the
-version 6 bytes; older readers reject them with a clean `bad_data`
-and leave the doc unchanged. A snapshot never cuts a transaction
-group.
+(husk nodes carry their retained interiors and a husk flag;
+list elements carry their position claims), then a hash of
+every preceding byte, verified before parsing — a corrupted
+snapshot is a clean `bad_data` and changes nothing. Versions
+1–6 still load; snapshots before version 7 carry no position
+claims, so their elements load claiming their insert positions.
+Version 7 bytes require a v0.14.0+ reader; older readers reject
+them with a clean `bad_data` and leave the doc unchanged. A
+snapshot never cuts a transaction group.
+
+The move op is a new record kind in the version 3 stream:
+readers before v0.14.0 reject a stream containing one with
+`bad_data`, so a document with moves does not sync to an older
+peer until it upgrades. See `docs/stability.md` for the full
+compatibility contract.
 
 ## Limits
 

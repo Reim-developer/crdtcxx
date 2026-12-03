@@ -160,7 +160,7 @@ if(CRDTCXX_BUILD_EXAMPLES)
     # One small example per feature (see examples/). Each is its own
     # executable and, when tests are on, its own ctest entry, so an
     # example that stops compiling or running fails the suite.
-    foreach(CRDTCXX_EXAMPLE basic counter list text transaction patches sync snapshot undo paths todo checked sync_doc sync_session)
+    foreach(CRDTCXX_EXAMPLE basic counter list text transaction patches sync snapshot undo paths todo checked sync_doc sync_session move presence)
         add_executable(crdtcxx_example_${CRDTCXX_EXAMPLE}
             examples/${CRDTCXX_EXAMPLE}.cxx)
         target_link_libraries(crdtcxx_example_${CRDTCXX_EXAMPLE}

@@ -43,6 +43,14 @@ fallback — over whatever transport moves the bytes. See
 syncing incrementally, and `examples/sync_session.cxx` for the
 session loop.
 
+Lists support a convergent `move` operation: elements carry
+position claims that resolve concurrent moves last-writer-wins,
+with a deterministic break for position cycles. Ephemeral
+per-peer state (cursors, online flags) lives outside the doc in
+`crdt::presence`: whole-table broadcasts with per-peer sequence
+numbers and receiver-local expiry, over the same byte-buffer
+transport.
+
 ## Examples
 
 One small example per feature, each self-contained with a header
@@ -62,6 +70,8 @@ comment saying what it shows:
 - `examples/sync_doc.cxx` — one doc shared by several threads through sync_doc
 - `examples/sync_session.cxx` — sessions drive two docs to convergence over an in-memory pipe
 - `examples/paths.cxx` — addressing nodes with string and integer path segments
+- `examples/move.cxx` — concurrent list moves, including a position cycle, converge
+- `examples/presence.cxx` — ephemeral cursors over a loopback, expiry and leave
 - `examples/demo.cxx` — two peers edit one shared note concurrently, then sync
 
 ## Use in your project
@@ -117,11 +127,12 @@ price of atomicity), and the non-transactional benchmarks are
 within noise of v0.5.0. See [docs/performance.md](docs/performance.md)
 for the full table.
 
-Wire compatibility: the format version stays 1, and a v0.6.0 save
-with no transaction is byte-identical to the save v0.5.0 would have
-written. A save containing a transaction is NOT readable by v0.5.0
-or earlier: the old decoder rejects it with a clean `bad_data`
-error.
+Wire compatibility: every release reads op streams and snapshots
+written by all earlier 0.x releases; a stream carrying an op kind
+an older reader does not know (such as a list move before v0.14.0)
+is rejected whole with a clean `bad_data` error, never silently
+dropped. See [docs/stability.md](docs/stability.md) for the full
+compatibility contract.
 
 ## License
 
