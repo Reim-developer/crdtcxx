@@ -54,6 +54,14 @@ if(CRDTCXX_BUILD_TESTS)
 
     enable_testing()
 
+    # Wall-clock regression tests scale their bounds under
+    # sanitizers (an ASan/UBSan build is an order of
+    # magnitude slower; the bounds exist to catch quadratic
+    # regressions, which stay far above the scaled bound).
+    if(CMAKE_CXX_FLAGS MATCHES "sanitize")
+        add_compile_definitions(CRDTCXX_UNDER_SANITIZERS=1)
+    endif()
+
     add_executable(crdtcxx_tests
         tests/test_smoke.cxx
         tests/test_doc.cxx

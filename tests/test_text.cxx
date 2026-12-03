@@ -420,7 +420,15 @@ TEST(Text, RangeDeleteIsNotQuadratic) {
     }
     const auto elapsed = std::chrono::steady_clock::now() - start;
     EXPECT_EQ(get_str(d, k("t")), "");
-    EXPECT_LT(elapsed, std::chrono::milliseconds(100))
+#ifdef CRDTCXX_UNDER_SANITIZERS
+    // Sanitizer builds run an order of magnitude slower;
+    // the scaled bound still sits far below the quadratic
+    // time under the same build.
+    constexpr auto kBound = std::chrono::milliseconds(2000);
+#else
+    constexpr auto kBound = std::chrono::milliseconds(100);
+#endif
+    EXPECT_LT(elapsed, kBound)
         << "range delete regressed to quadratic";
 }
 

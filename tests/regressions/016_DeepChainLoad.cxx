@@ -130,8 +130,13 @@ TEST(Regression016, DeepChainLoadIsLinear) {
     // Unfixed: ~41 s (quadratic). Fixed: ~94 ms (linear). The
     // 2500 ms bound separates them by ~16x and ~27x respectively
     // (and still clears a Debug+ASan build, which loads in
-    // ~1.2 s).
+    // ~1.2 s). Under sanitizers the bound scales up; the
+    // quadratic time scales with it and stays far above.
+#ifdef CRDTCXX_UNDER_SANITIZERS
+    EXPECT_LT(ms, 20000.0);
+#else
     EXPECT_LT(ms, 2500.0);
+#endif
 
     // The loaded state is exactly the log's state.
     crdt::state_vector sv;
