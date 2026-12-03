@@ -1009,15 +1009,15 @@ struct doc::impl {
         // the cycle becomes a chain hanging off the victim.
         std::unordered_set<element*> victims;
         std::unordered_map<element*, std::uint8_t> state;
-        std::vector<element*> path;
+        std::vector<element*> walk;
         for (auto& [id, el] : list->elements) {
             (void)id;
             if (state.find(el) != state.end()) continue;
-            path.clear();
+            walk.clear();
             element* cur = el;
             while (cur != nullptr && state.find(cur) == state.end()) {
                 state.emplace(cur, std::uint8_t{1});
-                path.push_back(cur);
+                walk.push_back(cur);
                 cur = claimed_parent(list, cur);
             }
             if (cur != nullptr) {
@@ -1029,7 +1029,7 @@ struct doc::impl {
                     // other member sorts before it.
                     element* victim = cur;
                     bool in_cycle = false;
-                    for (element* p : path) {
+                    for (element* p : walk) {
                         if (p == cur) in_cycle = true;
                         if (in_cycle &&
                             claim_key_before(victim, p->claim_stamp,
@@ -1039,7 +1039,7 @@ struct doc::impl {
                     victims.insert(victim);
                 }
             }
-            for (element* p : path) state[p] = 2;
+            for (element* p : walk) state[p] = 2;
         }
         list->root_children.clear();
         for (auto& [id, el] : list->elements) {
@@ -1101,11 +1101,11 @@ struct doc::impl {
     // close a cycle).
     bool claimed_chain_reaches(detail::node* list,
                                detail::node::list_element* from,
-                               const detail::node::list_element* target) {
+                               const detail::node::list_element* sought) {
         std::unordered_set<detail::node::list_element*> seen;
         detail::node::list_element* cur = from;
         while (cur != nullptr) {
-            if (cur == target) return true;
+            if (cur == sought) return true;
             if (!seen.insert(cur).second) return false;
             cur = claimed_parent(list, cur);
         }
