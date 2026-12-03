@@ -1323,12 +1323,22 @@ struct doc::impl {
 
     // Resolve a path to a container node. Empty path = root.
     std::error_code resolve_node(const path& p, detail::node*& out) {
+        return resolve_node(p.data(), p.data() + p.size(), out);
+    }
+
+    // Walk a segment range without materializing a path:
+    // resolve_target resolves the parent prefix in place
+    // instead of copying it.
+    std::error_code resolve_node(const path_segment* first,
+                                 const path_segment* last,
+                                 detail::node*& out) {
         detail::node* cur = root();
-        for (const path_segment& seg : p) {
+        for (const path_segment* it = first; it != last; ++it) {
+            const path_segment& seg = *it;
             if (!seg.is_index) {
                 if (cur->type != detail::node::kind::map)
                     return make_error_code(errc::type_mismatch);
-                const auto* entry = cur->entries.find(seg.key);
+                const auto* entry = cur->entries.find_hashed(seg.key, seg.key_hash);
                 if (entry == nullptr || entry->removed)
                     return make_error_code(errc::not_found);
                 if (entry->child == nullptr)
@@ -1358,15 +1368,17 @@ struct doc::impl {
     // Resolve a non-empty path to its target location.
     std::error_code resolve_target(const path& p, target& out) {
         if (p.empty()) return make_error_code(errc::invalid_argument);
-        const path parent_path(p.begin(), p.end() - 1);
         detail::node* parent = nullptr;
-        if (const std::error_code ec = resolve_node(parent_path, parent); ec) return ec;
+        if (const std::error_code ec =
+                resolve_node(p.data(), p.data() + p.size() - 1, parent);
+            ec)
+            return ec;
         const path_segment& last = p.back();
         out.parent = parent;
         if (!last.is_index) {
             if (parent->type != detail::node::kind::map)
                 return make_error_code(errc::type_mismatch);
-            auto* entry = parent->entries.find(last.key);
+            auto* entry = parent->entries.find_hashed(last.key, last.key_hash);
             if (entry == nullptr || entry->removed)
                 return make_error_code(errc::not_found);
             out.is_key = true;

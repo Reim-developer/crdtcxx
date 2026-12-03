@@ -1000,6 +1000,33 @@ void BM_PathGetDeepLiteral(benchmark::State& state) {
 }
 BENCHMARK(BM_PathGetDeepLiteral)->Iterations(200'000)->Repetitions(3)->Unit(benchmark::kNanosecond);
 
+// Path construction alone: a 7-segment literal path, built
+// and destroyed per iteration.
+void BM_PathConstructLiteral(benchmark::State& state) {
+    std::int64_t done = 0;
+    for (auto _ : state) {
+        crdt::path p{"alpha", "beta", "gamma", "delta", "epsilon",
+                     "zeta", "value"};
+        benchmark::DoNotOptimize(p);
+        ++done;
+    }
+    state.SetItemsProcessed(done);
+}
+BENCHMARK(BM_PathConstructLiteral)->Iterations(200'000)->Repetitions(3)->Unit(benchmark::kNanosecond);
+
+// Path construction alone: a 2-segment literal path (the
+// common call-site shape).
+void BM_PathConstructShort(benchmark::State& state) {
+    std::int64_t done = 0;
+    for (auto _ : state) {
+        crdt::path p{"users", "name"};
+        benchmark::DoNotOptimize(p);
+        ++done;
+    }
+    state.SetItemsProcessed(done);
+}
+BENCHMARK(BM_PathConstructShort)->Iterations(200'000)->Repetitions(3)->Unit(benchmark::kNanosecond);
+
 // put() to an existing key at depth 6 (parent path rebuilt from
 // literals every call).
 void BM_PathPutDeep(benchmark::State& state) {

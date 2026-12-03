@@ -347,7 +347,15 @@ struct node {
         node* child = nullptr;  // container/counter, owned by the node table
         op_id husk_id{};
     };
-    flat_map<std::string, map_entry> entries;  // map
+    // Keyed by the same hash path segments precompute, so
+    // resolution probes with the segment's stored hash
+    // instead of hashing the key again.
+    struct entry_key_hash {
+        std::size_t operator()(const std::string& k) const noexcept {
+            return path_key_hash(k);
+        }
+    };
+    flat_map<std::string, map_entry, entry_key_hash> entries;  // map
 
     struct list_element {
         op_id id{};

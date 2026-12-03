@@ -4,9 +4,11 @@
 #include "crdtcxx/value.hxx"
 #include "crdtcxx/version.hxx"
 
+#include <array>
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <map>
 #include <memory>
 #include <string>
@@ -15,6 +17,39 @@
 #include <vector>
 
 namespace crdt {
+
+namespace detail {
+
+// The hash path resolution probes map entries with, computed
+// once per segment at construction. FNV-1a over the key with
+// a murmur-style finalizer: cheap enough that precomputing
+// it for a single-use literal path costs less than the
+// lookup it replaces, and small enough to inline into the
+// segment constructors (an out-of-line segment constructor
+// would also lose the literal-length optimization on the
+// string construction inside it).
+#if defined(_MSC_VER)
+#define CRDTCXX_ALWAYS_INLINE __forceinline
+#elif defined(__GNUC__) || defined(__clang__)
+#define CRDTCXX_ALWAYS_INLINE __attribute__((always_inline)) inline
+#else
+#define CRDTCXX_ALWAYS_INLINE inline
+#endif
+
+CRDTCXX_ALWAYS_INLINE std::size_t
+path_key_hash(std::string_view s) noexcept {
+    std::uint64_t h = 14695981039346656037ULL;
+    for (const char c : s) {
+        h ^= static_cast<unsigned char>(c);
+        h *= 1099511628211ULL;
+    }
+    h ^= h >> 33;
+    h *= 0xff51afd7ed558ccdULL;
+    h ^= h >> 33;
+    return static_cast<std::size_t>(h);
+}
+
+}  // namespace detail
 
 // One actor's position in a state vector: the lamport of its
 // latest applied op, and that op's integrity hash. The hash
@@ -45,11 +80,19 @@ struct path_segment {
     std::string key;
     std::size_t index = 0;
     bool is_index = false;
+    // The resolution hash of `key`, computed when the
+    // segment is built so path resolution never re-hashes a
+    // key it has seen before. Derived state: assigning `key`
+    // directly invalidates it — build a fresh segment or call
+    // rehash() after mutating `key` by hand.
+    std::size_t key_hash = detail::path_key_hash(key);
 
     path_segment() = default;
     path_segment(std::string k) : key(std::move(k)) {}
     path_segment(const char* k) : key(k != nullptr ? k : "") {}
     path_segment(std::nullptr_t) = delete;
+
+    void rehash() noexcept { key_hash = detail::path_key_hash(key); }
 
     template <typename T>
         requires std::integral<T> && (!std::same_as<T, bool>) &&
@@ -70,6 +113,7 @@ struct path_segment {
         path_segment s;
         s.key = std::move(k);
         s.is_index = false;
+        s.rehash();
         return s;
     }
     static path_segment index_of(std::size_t i) {
@@ -84,7 +128,211 @@ struct path_segment {
 
 // An address in the visible tree. The empty path is the root map.
 // Indices address the *visible* list (tombstoned elements excluded).
-using path = std::vector<path_segment>;
+//
+// A small-buffer sequence of segments: up to four live inline (no
+// allocation — the shape of nearly every call-site path), longer
+// paths spill to the heap. The interface mirrors the vector
+// operations call sites use: initializer lists, range
+// construction, iteration, indexing, push_back/pop_back.
+class path {
+public:
+    using value_type = path_segment;
+    using iterator = path_segment*;
+    using const_iterator = const path_segment*;
+
+    static constexpr std::size_t kInlineCapacity = 4;
+
+    path() = default;
+    path(std::initializer_list<path_segment> init) {
+        if (init.size() > kInlineCapacity) {
+            heap_.assign(init.begin(), init.end());
+            size_ = heap_.size();
+            spilled_ = true;
+            return;
+        }
+        for (const path_segment& s : init) push_back(s);
+    }
+    template <typename It>
+    path(It first, It last) {
+        if constexpr (std::random_access_iterator<It>) {
+            if (static_cast<std::size_t>(last - first) >
+                kInlineCapacity) {
+                heap_.assign(first, last);
+                size_ = heap_.size();
+                spilled_ = true;
+                return;
+            }
+        }
+        for (; first != last; ++first) push_back(*first);
+    }
+    path(const path& o) { assign(o); }
+    path(path&& o) noexcept { move_from(o); }
+    path& operator=(const path& o) {
+        if (this != &o) {
+            clear();
+            assign(o);
+        }
+        return *this;
+    }
+    path& operator=(path&& o) noexcept {
+        if (this != &o) {
+            clear();
+            move_from(o);
+        }
+        return *this;
+    }
+    ~path() { destroy_inline(); }
+
+    std::size_t size() const noexcept { return size_; }
+    bool empty() const noexcept { return size_ == 0; }
+
+    path_segment* data() noexcept {
+        return spilled_ ? heap_.data() : inline_ptr();
+    }
+    const path_segment* data() const noexcept {
+        return spilled_ ? heap_.data() : inline_ptr();
+    }
+    iterator begin() noexcept { return data(); }
+    iterator end() noexcept { return data() + size_; }
+    const_iterator begin() const noexcept { return data(); }
+    const_iterator end() const noexcept { return data() + size_; }
+    const_iterator cbegin() const noexcept { return data(); }
+    const_iterator cend() const noexcept { return data() + size_; }
+    using reverse_iterator = std::reverse_iterator<iterator>;
+    using const_reverse_iterator = std::reverse_iterator<const_iterator>;
+    reverse_iterator rbegin() noexcept { return reverse_iterator(end()); }
+    reverse_iterator rend() noexcept { return reverse_iterator(begin()); }
+    const_reverse_iterator rbegin() const noexcept {
+        return const_reverse_iterator(end());
+    }
+    const_reverse_iterator rend() const noexcept {
+        return const_reverse_iterator(begin());
+    }
+
+    path_segment& operator[](std::size_t i) noexcept { return data()[i]; }
+    const path_segment& operator[](std::size_t i) const noexcept {
+        return data()[i];
+    }
+    path_segment& front() noexcept { return data()[0]; }
+    const path_segment& front() const noexcept { return data()[0]; }
+    path_segment& back() noexcept { return data()[size_ - 1]; }
+    const path_segment& back() const noexcept { return data()[size_ - 1]; }
+
+    void push_back(const path_segment& s) {
+        if (!spilled_ && size_ < kInlineCapacity) {
+            new (inline_ptr() + size_) path_segment(s);
+            ++size_;
+            return;
+        }
+        spill();
+        heap_.push_back(s);
+        size_ = heap_.size();
+    }
+    void push_back(path_segment&& s) {
+        if (!spilled_ && size_ < kInlineCapacity) {
+            new (inline_ptr() + size_) path_segment(std::move(s));
+            ++size_;
+            return;
+        }
+        spill();
+        heap_.push_back(std::move(s));
+        size_ = heap_.size();
+    }
+    void pop_back() noexcept {
+        if (spilled_) {
+            heap_.pop_back();
+            size_ = heap_.size();
+        } else if (size_ > 0) {
+            --size_;
+            inline_ptr()[size_].~path_segment();
+        }
+    }
+    void clear() noexcept {
+        destroy_inline();
+        heap_.clear();
+        size_ = 0;
+        spilled_ = false;
+    }
+    template <typename It>
+    void assign(It first, It last) {
+        clear();
+        for (; first != last; ++first) push_back(*first);
+    }
+    void assign(std::initializer_list<path_segment> init) {
+        clear();
+        for (const path_segment& s : init) push_back(s);
+    }
+    void reserve(std::size_t n) {
+        if (n > kInlineCapacity) {
+            spill();
+            heap_.reserve(n);
+        }
+    }
+
+    bool operator==(const path& o) const {
+        if (size_ != o.size_) return false;
+        const path_segment* a = data();
+        const path_segment* b = o.data();
+        for (std::size_t i = 0; i < size_; ++i)
+            if (!(a[i] == b[i])) return false;
+        return true;
+    }
+    bool operator!=(const path& o) const { return !(*this == o); }
+
+private:
+    // Inline segments live in raw storage and are constructed
+    // only while in use: a default or short path pays no
+    // per-slot string construction, and copying a path copies
+    // exactly its segments.
+    path_segment* inline_ptr() noexcept {
+        return reinterpret_cast<path_segment*>(inline_buf_);
+    }
+    const path_segment* inline_ptr() const noexcept {
+        return reinterpret_cast<const path_segment*>(inline_buf_);
+    }
+    void destroy_inline() noexcept {
+        if (spilled_) return;
+        for (std::size_t i = 0; i < size_; ++i)
+            inline_ptr()[i].~path_segment();
+    }
+    void spill() {
+        if (spilled_) return;
+        heap_.reserve(size_ + 1);
+        for (std::size_t i = 0; i < size_; ++i)
+            heap_.push_back(std::move(inline_ptr()[i]));
+        destroy_inline();
+        spilled_ = true;
+    }
+    void assign(const path& o) {
+        if (o.spilled_) {
+            heap_ = o.heap_;
+            size_ = heap_.size();
+            spilled_ = true;
+            return;
+        }
+        for (const path_segment& s : o) push_back(s);
+    }
+    void move_from(path& o) noexcept {
+        if (o.spilled_) {
+            heap_ = std::move(o.heap_);
+            size_ = heap_.size();
+            spilled_ = true;
+        } else {
+            for (std::size_t i = 0; i < o.size_; ++i)
+                new (inline_ptr() + i)
+                    path_segment(std::move(o.inline_ptr()[i]));
+            size_ = o.size_;
+            spilled_ = false;
+        }
+        o.clear();
+    }
+
+    alignas(path_segment) std::byte
+        inline_buf_[sizeof(path_segment) * kInlineCapacity];
+    std::vector<path_segment> heap_;
+    std::size_t size_ = 0;
+    bool spilled_ = false;
+};
 
 // One visible change to the tree, as reported by doc::take_patches().
 // A patch describes what the VISIBLE tree actually changed: a losing

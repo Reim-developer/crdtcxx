@@ -93,6 +93,21 @@ public:
         return ctrl_[i] != 0 ? &slots_[i].second : nullptr;
     }
 
+    // find() with the key's hash supplied by the caller (it must
+    // equal Hash{}(key)): path resolution carries precomputed
+    // segment hashes, so the string is hashed once when the path
+    // is built, not once per lookup.
+    const Value* find_hashed(const Key& key, std::size_t hash) const noexcept {
+        if (cap_ == 0) return nullptr;
+        const std::size_t i = probe_hashed(key, hash);
+        return ctrl_[i] != 0 ? &slots_[i].second : nullptr;
+    }
+    Value* find_hashed(const Key& key, std::size_t hash) noexcept {
+        if (cap_ == 0) return nullptr;
+        const std::size_t i = probe_hashed(key, hash);
+        return ctrl_[i] != 0 ? &slots_[i].second : nullptr;
+    }
+
     // Insert-or-assign (upsert): returns a pointer to the stored value.
     Value* insert(Key key, Value value) {
         maybe_grow();
@@ -236,7 +251,11 @@ private:
     // Index of the key, or of the first empty slot when absent.
     // Precondition: the table is non-empty.
     std::size_t probe(const Key& key) const noexcept {
-        std::size_t i = static_cast<std::size_t>(Hash{}(key)) & (cap_ - 1);
+        return probe_hashed(key, static_cast<std::size_t>(Hash{}(key)));
+    }
+
+    std::size_t probe_hashed(const Key& key, std::size_t hash) const noexcept {
+        std::size_t i = hash & (cap_ - 1);
         while (true) {
             if (ctrl_[i] == 0) return i;
             if (slots_[i].first == key) return i;
