@@ -79,21 +79,28 @@ inline bool crdt_check_presence(const std::uint8_t* data,
         if (!consistent(dst, now)) return false;
         pos += len;
     }
-    // Loopback: whatever A announces, B must report.
+    // Loopback: whatever A announces, a peer with no history
+    // for A's id must report. (B itself may legitimately
+    // hold a higher-sequence table for A's id from the fuzz
+    // stream — a forged update naming A's id shadows the
+    // real one under the sequence rule, which is the
+    // documented trusted-peer boundary, not a codec bug.)
     if (a.announce(now)) return false;
+    crdt::presence c(1003);
     std::vector<std::uint8_t> msg;
     while (true) {
         msg.clear();
         if (!a.take_outgoing(msg)) break;
-        if (b.deliver(msg, now)) return false;
+        if (c.deliver(msg, now)) return false;
     }
-    std::vector<crdt::presence_entry> b_entries;
-    if (b.entries(now, b_entries)) return false;
+    std::vector<crdt::presence_entry> c_entries;
+    if (c.entries(now, c_entries)) return false;
     bool saw_a = false;
-    for (const crdt::presence_entry& e : b_entries)
+    for (const crdt::presence_entry& e : c_entries)
         if (e.peer == a.self_id() && e.key == "cursor" &&
             e.val == crdt::value{1})
             saw_a = true;
     if (!saw_a) return false;
-    return consistent(a, now) && consistent(b, now);
+    return consistent(a, now) && consistent(b, now) &&
+           consistent(c, now);
 }

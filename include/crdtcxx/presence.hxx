@@ -55,7 +55,12 @@ public:
     // live presence instance, like doc actor ids.
     presence();
     // Deterministic peer id, for tests. The caller owns
-    // uniqueness.
+    // uniqueness, including across restarts: receivers keep
+    // the highest sequence seen per peer, so a new instance
+    // reusing an id with a reset sequence is shadowed by
+    // its predecessor's updates until its sequence climbs
+    // past them. The random-id constructor avoids this by
+    // construction.
     explicit presence(std::uint64_t self_id);
 
     presence(const presence&) = delete;

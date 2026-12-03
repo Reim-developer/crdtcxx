@@ -126,6 +126,25 @@ TEST(Presence, StaleLeaveDoesNotKillRevivedPeer) {
     EXPECT_EQ(got[0].val, crdt::value{2});
 }
 
+TEST(Presence, SequenceGuardSurvivesExpiry) {
+    // The sequence guard outlives entry expiry: a delayed
+    // stale update arriving after the peer's entries expired
+    // must not revive the old table. (A restarted peer
+    // therefore needs a fresh id or a sequence past its
+    // predecessor's — see the constructor contract.)
+    crdt::presence a(1), b(2);
+    ASSERT_FALSE(a.set("k", crdt::value{1}, 0, 100));
+    std::vector<std::uint8_t> first;
+    ASSERT_TRUE(a.take_outgoing(first));
+    ASSERT_FALSE(a.set("k", crdt::value{2}, 0, 100));
+    pump(a, b, 0);
+    EXPECT_EQ(entries_of(b, 0).size(), 1u);
+    // Entries expire at 100; the stale first update (seq 1)
+    // delivered at 200 is still ignored.
+    ASSERT_FALSE(b.deliver(first, 200));
+    EXPECT_EQ(entries_of(b, 200).size(), 0u);
+}
+
 TEST(Presence, NonScalarRejected) {
     crdt::presence a(1);
     EXPECT_EQ(a.set("k", crdt::value{crdt::value::map{}}, 0, 100),
