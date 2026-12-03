@@ -49,6 +49,73 @@ path_key_hash(std::string_view s) noexcept {
     return static_cast<std::size_t>(h);
 }
 
+// Type-erased allocation hooks: the channel through which a
+// basic_doc<Alloc>'s allocator reaches the doc's bulk
+// storage (arena blocks holding nodes and list elements,
+// op-log blocks). Container internals inside those objects
+// (map buckets, strings, vectors) stay on the global
+// allocator; the hooks cover the two bulk allocators, which
+// are the doc's large, long-lived allocations.
+struct alloc_hooks {
+    void* state = nullptr;
+    // Allocate `size` bytes aligned to `align` (a power of
+    // two). Never returns nullptr: throws std::bad_alloc.
+    void* (*allocate)(void* state, std::size_t size,
+                      std::size_t align) = nullptr;
+    void (*deallocate)(void* state, void* ptr, std::size_t size,
+                       std::size_t align) noexcept = nullptr;
+};
+
+inline alloc_hooks default_alloc_hooks() noexcept {
+    alloc_hooks h;
+    h.allocate = [](void*, std::size_t size, std::size_t align) {
+        return ::operator new(size, std::align_val_t(align));
+    };
+    h.deallocate = [](void*, void* ptr, std::size_t size,
+                      std::size_t align) noexcept {
+        ::operator delete(ptr, size, std::align_val_t(align));
+    };
+    return h;
+}
+
+// Build hooks over a byte allocator. The allocator is
+// rebound to std::byte by the caller and must outlive the
+// hooks (basic_doc stores it beside the core). Alignment is
+// provided by over-allocation with the raw pointer and size
+// stored in a header word before the aligned result.
+template <class ByteAlloc>
+alloc_hooks make_alloc_hooks(ByteAlloc& alloc) noexcept {
+    alloc_hooks h;
+    h.state = &alloc;
+    h.allocate = [](void* state, std::size_t size,
+                    std::size_t align) -> void* {
+        auto& a = *static_cast<ByteAlloc*>(state);
+        const std::size_t header = 2 * sizeof(void*);
+        const std::size_t total = size + align + header;
+        std::byte* raw =
+            std::allocator_traits<ByteAlloc>::allocate(a, total);
+        const auto base = reinterpret_cast<std::uintptr_t>(raw);
+        const auto aligned =
+            (base + header + align - 1) & ~(align - 1);
+        auto* slots = reinterpret_cast<void**>(aligned - header);
+        slots[0] = raw;
+        slots[1] = reinterpret_cast<void*>(total);
+        return reinterpret_cast<void*>(aligned);
+    };
+    h.deallocate = [](void* state, void* ptr, std::size_t,
+                      std::size_t) noexcept {
+        auto& a = *static_cast<ByteAlloc*>(state);
+        auto* slots = static_cast<void**>(ptr) - 2;
+        std::allocator_traits<ByteAlloc>::deallocate(
+            a, static_cast<std::byte*>(slots[0]),
+            static_cast<std::size_t>(
+                reinterpret_cast<std::uintptr_t>(slots[1])));
+    };
+    return h;
+}
+
+class doc_core;
+
 }  // namespace detail
 
 // One actor's position in a state vector: the lamport of its
@@ -437,7 +504,7 @@ private:
     struct impl;
     std::unique_ptr<impl> impl_;
     transaction();
-    friend class doc;
+    friend class detail::doc_core;
 };
 
 // A CRDT document: a JSON-like tree (maps, ordered lists, scalars,
@@ -452,20 +519,36 @@ private:
 // No crdt::doc method throws. Fallible methods return std::error_code
 // (default-constructed means success). `value` and `path` are plain
 // value types with standard allocation behavior.
-class doc {
+namespace detail {
+
+// The doc implementation behind basic_doc<Alloc>: every doc
+// method lives here, allocator-free except for the bulk
+// storage routed through alloc_hooks. Users use basic_doc
+// (or its alias doc); doc_core is named in detail because
+// its allocator arrives type-erased.
+class doc_core {
 public:
     // Random actor id (never 0). Actor ids must be unique per doc
     // instance; two live docs sharing an actor id will corrupt each
     // other's counter state.
-    doc();
+    doc_core();
     // Deterministic actor id, for tests. The caller owns uniqueness.
-    explicit doc(std::uint64_t actor_id);
+    explicit doc_core(std::uint64_t actor_id);
+    explicit doc_core(alloc_hooks hooks);
+    doc_core(std::uint64_t actor_id, alloc_hooks hooks);
 
-    doc(const doc&) = delete;
-    doc& operator=(const doc&) = delete;
-    doc(doc&&) noexcept;
-    doc& operator=(doc&&) noexcept;
-    ~doc();
+    doc_core(const doc_core&) = delete;
+    doc_core& operator=(const doc_core&) = delete;
+    doc_core(doc_core&&) noexcept;
+    doc_core& operator=(doc_core&&) noexcept;
+    ~doc_core();
+
+    // Re-point the bulk allocators at new hooks. Blocks
+    // allocated under the old hooks are freed through the
+    // new ones, so the new allocator must be able to release
+    // them (basic_doc's move relies on this).
+    void set_hooks(alloc_hooks hooks) noexcept;
+    alloc_hooks hooks() const noexcept;
 
     std::uint64_t actor_id() const noexcept;
     // Current Lamport clock: >= every lamport in the op log.
@@ -674,7 +757,209 @@ public:
 private:
     struct impl;
     std::unique_ptr<impl> impl_;
-    friend class transaction;
+    friend class ::crdt::transaction;
 };
+
+}  // namespace detail
+
+class sync_session;
+
+// A doc whose bulk storage (arena blocks, op-log blocks)
+// is allocated through Alloc instead of the global
+// allocator. The API is doc_core's, forwarded unchanged;
+// `doc` below is the default-allocator form every existing
+// program already names.
+//
+// The allocator is rebound to std::byte and wrapped for
+// alignment, so any allocator works, including
+// std::pmr::polymorphic_allocator. What it covers: the
+// arena blocks holding nodes and list elements, and the
+// op-log blocks — the doc's large, long-lived allocations.
+// What it does not cover: container internals inside those
+// objects (map buckets, strings, vectors), patch records,
+// and values returned to the caller, which stay on the
+// global allocator.
+//
+// Moving a basic_doc moves its allocator with it; blocks
+// allocated before the move are freed through the
+// moved-to allocator, which must therefore be able to
+// release them (true for stateless allocators, for
+// allocators that compare equal after a move, and for
+// resource-backed allocators sharing one resource).
+template <class Alloc = std::allocator<std::byte>>
+class basic_doc {
+public:
+    using allocator_type = Alloc;
+
+    basic_doc() : core_(detail::make_alloc_hooks(byte_alloc_)) {}
+    explicit basic_doc(std::uint64_t actor_id)
+        : core_(actor_id, detail::make_alloc_hooks(byte_alloc_)) {}
+    explicit basic_doc(const Alloc& alloc)
+        : alloc_(alloc), byte_alloc_(alloc),
+          core_(detail::make_alloc_hooks(byte_alloc_)) {}
+    basic_doc(std::uint64_t actor_id, const Alloc& alloc)
+        : alloc_(alloc), byte_alloc_(alloc),
+          core_(actor_id, detail::make_alloc_hooks(byte_alloc_)) {}
+
+    basic_doc(const basic_doc&) = delete;
+    basic_doc& operator=(const basic_doc&) = delete;
+    basic_doc(basic_doc&& o) noexcept
+        : alloc_(std::move(o.alloc_)),
+          byte_alloc_(std::move(o.byte_alloc_)),
+          core_(std::move(o.core_)) {
+        core_.set_hooks(detail::make_alloc_hooks(byte_alloc_));
+    }
+    basic_doc& operator=(basic_doc&& o) noexcept {
+        if (this != &o) {
+            alloc_ = std::move(o.alloc_);
+            byte_alloc_ = std::move(o.byte_alloc_);
+            core_ = std::move(o.core_);
+            core_.set_hooks(detail::make_alloc_hooks(byte_alloc_));
+        }
+        return *this;
+    }
+    ~basic_doc() = default;
+
+    allocator_type get_allocator() const { return alloc_; }
+
+    std::uint64_t actor_id() const noexcept { return core_.actor_id(); }
+    std::uint64_t clock() const noexcept { return core_.clock(); }
+    std::size_t op_count() const noexcept { return core_.op_count(); }
+    std::size_t pending_count() const noexcept {
+        return core_.pending_count();
+    }
+
+    [[nodiscard]] std::error_code put(const path& parent,
+                                      const std::string& key,
+                                      const value& scalar) {
+        return core_.put(parent, key, scalar);
+    }
+    [[nodiscard]] std::error_code put_counter(const path& parent,
+                                              const std::string& key) {
+        return core_.put_counter(parent, key);
+    }
+    [[nodiscard]] std::error_code make_map(const path& parent,
+                                           const std::string& key) {
+        return core_.make_map(parent, key);
+    }
+    [[nodiscard]] std::error_code make_list(const path& parent,
+                                            const std::string& key) {
+        return core_.make_list(parent, key);
+    }
+    [[nodiscard]] std::error_code insert(const path& parent,
+                                         std::size_t index,
+                                         const value& scalar) {
+        return core_.insert(parent, index, scalar);
+    }
+    [[nodiscard]] std::error_code insert_counter(const path& parent,
+                                                 std::size_t index) {
+        return core_.insert_counter(parent, index);
+    }
+    [[nodiscard]] std::error_code make_map_at(const path& parent,
+                                              std::size_t index) {
+        return core_.make_map_at(parent, index);
+    }
+    [[nodiscard]] std::error_code make_list_at(const path& parent,
+                                               std::size_t index) {
+        return core_.make_list_at(parent, index);
+    }
+    [[nodiscard]] std::error_code move(const path& list, std::size_t from,
+                                       std::size_t to) {
+        return core_.move(list, from, to);
+    }
+    [[nodiscard]] std::error_code remove(const path& target) {
+        return core_.remove(target);
+    }
+    [[nodiscard]] std::error_code increment(const path& target,
+                                            std::int64_t delta) {
+        return core_.increment(target, delta);
+    }
+    [[nodiscard]] std::error_code make_text(const path& parent,
+                                            const std::string& key) {
+        return core_.make_text(parent, key);
+    }
+    [[nodiscard]] std::error_code make_text_at(const path& parent,
+                                               std::size_t index) {
+        return core_.make_text_at(parent, index);
+    }
+    [[nodiscard]] std::error_code insert_text(const path& target,
+                                              std::size_t index,
+                                              std::string_view text) {
+        return core_.insert_text(target, index, text);
+    }
+    [[nodiscard]] std::error_code delete_text(const path& target,
+                                              std::size_t index,
+                                              std::size_t length) {
+        return core_.delete_text(target, index, length);
+    }
+
+    [[nodiscard]] std::error_code get(const path& target,
+                                      value& out) const {
+        return core_.get(target, out);
+    }
+    [[nodiscard]] std::error_code dump(std::string& out) const {
+        return core_.dump(out);
+    }
+
+    transaction begin_transaction() { return core_.begin_transaction(); }
+
+    [[nodiscard]] std::error_code undo() { return core_.undo(); }
+    [[nodiscard]] std::error_code redo() { return core_.redo(); }
+    bool can_undo() const noexcept { return core_.can_undo(); }
+    bool can_redo() const noexcept { return core_.can_redo(); }
+
+    [[nodiscard]] std::error_code state_vector(
+        crdt::state_vector& out) const {
+        return core_.state_vector(out);
+    }
+    [[nodiscard]] std::error_code save(
+        std::vector<std::uint8_t>& out) const {
+        return core_.save(out);
+    }
+    [[nodiscard]] std::error_code save_incremental(
+        const crdt::state_vector& since,
+        std::vector<std::uint8_t>& out) const {
+        return core_.save_incremental(since, out);
+    }
+    [[nodiscard]] std::error_code load(const std::uint8_t* data,
+                                       std::size_t size) {
+        return core_.load(data, size);
+    }
+    [[nodiscard]] std::error_code load(
+        const std::vector<std::uint8_t>& bytes) {
+        return core_.load(bytes);
+    }
+    [[nodiscard]] std::error_code snapshot(
+        std::vector<std::uint8_t>& out) const {
+        return core_.snapshot(out);
+    }
+    [[nodiscard]] std::error_code load_snapshot(const std::uint8_t* data,
+                                                std::size_t size) {
+        return core_.load_snapshot(data, size);
+    }
+    [[nodiscard]] std::error_code load_snapshot(
+        const std::vector<std::uint8_t>& bytes) {
+        return core_.load_snapshot(bytes);
+    }
+    [[nodiscard]] std::error_code compact(
+        const crdt::state_vector& stable_frontier) {
+        return core_.compact(stable_frontier);
+    }
+    [[nodiscard]] std::error_code take_patches(std::vector<patch>& out) {
+        return core_.take_patches(out);
+    }
+
+private:
+    using byte_allocator = typename std::allocator_traits<
+        Alloc>::template rebind_alloc<std::byte>;
+    Alloc alloc_{};
+    byte_allocator byte_alloc_{};
+    detail::doc_core core_;
+
+    friend class sync_session;
+};
+
+// The default-allocator doc.
+using doc = basic_doc<>;
 
 }  // namespace crdt

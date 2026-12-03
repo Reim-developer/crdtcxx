@@ -50,8 +50,15 @@ namespace crdt {
 // than the app's edits.
 class sync_session {
 public:
-    explicit sync_session(doc& d) noexcept : doc_(&d) {}
-    explicit sync_session(sync_doc& d) noexcept : sync_doc_(&d) {}
+    // The session is allocator-agnostic: it works on the
+    // doc core behind any basic_doc<Alloc>, locking the
+    // sync_doc's mutex when built on one.
+    template <class Alloc>
+    explicit sync_session(basic_doc<Alloc>& d) noexcept
+        : core_(&d.core_) {}
+    template <class Alloc>
+    explicit sync_session(basic_sync_doc<Alloc>& d) noexcept
+        : core_(&d.doc_.core_), mutex_(&d.mutex_) {}
 
     sync_session(const sync_session&) = delete;
     sync_session& operator=(const sync_session&) = delete;
@@ -82,19 +89,21 @@ public:
 private:
     using vec = state_vector;
 
-    std::error_code start_impl(doc& d);
-    std::error_code deliver_impl(doc& d, const std::uint8_t* data,
+    std::error_code start_impl(detail::doc_core& d);
+    std::error_code deliver_impl(detail::doc_core& d,
+                                 const std::uint8_t* data,
                                  std::size_t size);
-    bool take_outgoing_impl(doc& d, std::vector<std::uint8_t>& out);
-    bool converged_impl(doc& d) const;
+    bool take_outgoing_impl(detail::doc_core& d,
+                            std::vector<std::uint8_t>& out);
+    bool converged_impl(detail::doc_core& d) const;
 
     // Queue whatever the peer currently needs from us.
-    std::error_code recompute(doc& d) const;
+    std::error_code recompute(detail::doc_core& d) const;
     void queue_hello(const vec& v) const;
     void queue_done(const vec& v) const;
 
-    doc* doc_ = nullptr;
-    sync_doc* sync_doc_ = nullptr;
+    detail::doc_core* core_ = nullptr;
+    std::mutex* mutex_ = nullptr;  // the sync_doc's, when built on one
 
     // Session state, mutated under the doc's lock (or the
     // single thread's discipline) and from const converged(),

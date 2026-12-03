@@ -123,16 +123,27 @@ private:
 // redo() throw errc::nothing_to_undo / nothing_to_redo on an
 // empty stack — check can_undo() / can_redo() first when an
 // empty stack is expected rather than a bug.
-class checked_doc {
+template <class Alloc = std::allocator<std::byte>>
+class basic_checked_doc {
 public:
-    checked_doc() = default;
-    explicit checked_doc(std::uint64_t actor_id) : doc_(actor_id) {}
-    explicit checked_doc(doc&& d) : doc_(std::move(d)) {}
+    using allocator_type = Alloc;
 
-    checked_doc(const checked_doc&) = delete;
-    checked_doc& operator=(const checked_doc&) = delete;
-    checked_doc(checked_doc&&) = default;
-    checked_doc& operator=(checked_doc&&) = default;
+    basic_checked_doc() = default;
+    explicit basic_checked_doc(std::uint64_t actor_id) : doc_(actor_id) {}
+    explicit basic_checked_doc(const Alloc& alloc) : doc_(alloc) {}
+    basic_checked_doc(std::uint64_t actor_id, const Alloc& alloc)
+        : doc_(actor_id, alloc) {}
+    explicit basic_checked_doc(basic_doc<Alloc>&& d)
+        : doc_(std::move(d)) {}
+
+    basic_checked_doc(const basic_checked_doc&) = delete;
+    basic_checked_doc& operator=(const basic_checked_doc&) = delete;
+    basic_checked_doc(basic_checked_doc&&) = default;
+    basic_checked_doc& operator=(basic_checked_doc&&) = default;
+
+    allocator_type get_allocator() const {
+        return doc_.get_allocator();
+    }
 
     std::uint64_t actor_id() const noexcept { return doc_.actor_id(); }
     std::uint64_t clock() const noexcept { return doc_.clock(); }
@@ -256,11 +267,14 @@ public:
 
     // The wrapped doc, for calls that need the error_code
     // itself — feeding it untrusted bytes, for instance.
-    doc& raw() noexcept { return doc_; }
-    const doc& raw() const noexcept { return doc_; }
+    basic_doc<Alloc>& raw() noexcept { return doc_; }
+    const basic_doc<Alloc>& raw() const noexcept { return doc_; }
 
 private:
-    doc doc_;
+    basic_doc<Alloc> doc_;
 };
+
+// The default-allocator checked doc.
+using checked_doc = basic_checked_doc<>;
 
 }  // namespace crdt

@@ -14,6 +14,8 @@
 // design) and NOT exception-safe beyond the doc's guard(): allocate()
 // may throw std::bad_alloc, which guard() turns into no_memory.
 
+#include <crdtcxx/doc.hxx>
+
 #include <cstddef>
 #include <cstdint>
 #include <utility>
@@ -24,18 +26,25 @@ namespace crdt::detail {
 class arena {
 public:
     static constexpr std::size_t k_block_size = 64 * 1024;
+    // Blocks are requested at this alignment; objects are
+    // aligned within the block by offset, so the block base
+    // only needs the widest alignment carved from it.
+    static constexpr std::size_t k_block_align = 16;
 
-    arena() = default;
+    arena() : arena(default_alloc_hooks()) {}
+    explicit arena(alloc_hooks hooks) : hooks_(hooks) {}
     arena(const arena&) = delete;
     arena& operator=(const arena&) = delete;
     arena(arena&& o) noexcept
-        : blocks_(std::move(o.blocks_)), cur_(o.cur_), used_(o.used_) {
+        : hooks_(o.hooks_), blocks_(std::move(o.blocks_)),
+          cur_(o.cur_), used_(o.used_) {
         o.cur_ = nullptr;
         o.used_ = 0;
     }
     arena& operator=(arena&& o) noexcept {
         if (this != &o) {
             clear();
+            hooks_ = o.hooks_;
             blocks_ = std::move(o.blocks_);
             cur_ = o.cur_;
             used_ = o.used_;
@@ -45,6 +54,8 @@ public:
         return *this;
     }
     ~arena() { clear(); }
+
+    void set_hooks(alloc_hooks hooks) noexcept { hooks_ = hooks; }
 
     // Carve `size` bytes at `align` (a power of two, e.g. alignof(T)).
     // The returned memory is uninitialized; the caller placement-news
@@ -65,8 +76,9 @@ public:
         // enough for the object plus its alignment slack.
         const std::size_t need = size + align;
         const std::size_t block = need > k_block_size ? need : k_block_size;
-        auto* fresh = new std::uint8_t[block];
-        blocks_.push_back(fresh);
+        auto* fresh = static_cast<std::uint8_t*>(
+            hooks_.allocate(hooks_.state, block, k_block_align));
+        blocks_.push_back({fresh, block});
         cur_ = fresh;
         const std::uintptr_t first =
             (reinterpret_cast<std::uintptr_t>(cur_) + align - 1) &
@@ -80,7 +92,9 @@ public:
     // Release every block. Objects in the arena must already have
     // had their destructors run (see the header comment).
     void clear() noexcept {
-        for (std::uint8_t* block : blocks_) delete[] block;
+        for (const block_rec& block : blocks_)
+            hooks_.deallocate(hooks_.state, block.ptr, block.size,
+                              k_block_align);
         blocks_.clear();
         cur_ = nullptr;
         used_ = 0;
@@ -89,7 +103,12 @@ public:
     std::size_t blocks() const noexcept { return blocks_.size(); }
 
 private:
-    std::vector<std::uint8_t*> blocks_;
+    struct block_rec {
+        std::uint8_t* ptr;
+        std::size_t size;
+    };
+    alloc_hooks hooks_;
+    std::vector<block_rec> blocks_;
     std::uint8_t* cur_ = nullptr;  // current block (last in blocks_)
     std::size_t used_ = 0;         // bytes carved from cur_ so far
 };

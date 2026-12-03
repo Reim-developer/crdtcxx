@@ -44,7 +44,11 @@ class op_log {
     };
 
     struct chain {
-        std::vector<std::unique_ptr<block>> blocks;
+        std::vector<block*> blocks;
+        // The owning log's hooks, for block allocation and
+        // release. Set when the chain is created; the log
+        // outlives its chains.
+        const alloc_hooks* hooks_ = nullptr;
         std::size_t count = 0;  // constructed slots: [0, count)
         // Last lookup position: ingest looks ops up in roughly
         // ascending order (a batch walks each actor's chain
@@ -56,7 +60,14 @@ class op_log {
         const op& at(std::size_t i) const {
             return *blocks[i >> kBlockShift]->at(i & kBlockMask);
         }
-        ~chain() { destroy_from(0); }
+        ~chain() {
+            destroy_from(0);
+            for (block* b : blocks) {
+                b->~block();
+                hooks_->deallocate(hooks_->state, b, sizeof(block),
+                                   alignof(block));
+            }
+        }
         chain() = default;
         chain(const chain&) = delete;
         chain& operator=(const chain&) = delete;
@@ -69,6 +80,9 @@ class op_log {
         }
     };
 
+    // Declared before chains_ so it is destroyed after
+    // them: chain destructors release blocks through it.
+    alloc_hooks hooks_;
     std::map<std::uint64_t, chain> chains_;
     std::size_t size_ = 0;
     // The chain the last insert or lookup touched: recording
@@ -132,13 +146,21 @@ class op_log {
     // Open the next slot (allocating a block when needed) and
     // move-construct into it.
     void append(chain& c, op&& o) {
-        if (c.count == c.blocks.size() * kBlockOps)
-            c.blocks.emplace_back(new block);
+        if (c.count == c.blocks.size() * kBlockOps) {
+            auto* b = static_cast<block*>(hooks_.allocate(
+                hooks_.state, sizeof(block), alignof(block)));
+            c.blocks.push_back(new (b) block);
+        }
         new (&c.at(c.count)) op(std::move(o));
         ++c.count;
     }
 
 public:
+    op_log() : op_log(default_alloc_hooks()) {}
+    explicit op_log(alloc_hooks hooks) : hooks_(hooks) {}
+
+    void set_hooks(alloc_hooks hooks) noexcept { hooks_ = hooks; }
+
     std::size_t size() const noexcept { return size_; }
     bool empty() const noexcept { return size_ == 0; }
 
@@ -163,6 +185,7 @@ public:
         chain* c = chain_for(o.id.actor);
         if (c == nullptr) {
             c = &chains_[o.id.actor];
+            c->hooks_ = &hooks_;
             last_actor_ = o.id.actor;
             last_chain_ = c;
         }

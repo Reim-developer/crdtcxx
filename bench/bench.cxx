@@ -552,6 +552,167 @@ void BM_SessionSyncLarge(benchmark::State& state) {
 }
 BENCHMARK(BM_SessionSyncLarge)->Iterations(5)->Repetitions(3)->Unit(benchmark::kMicrosecond);
 
+// ---------------------------------------------------------------- allocator --
+
+// A monotonic block pool: allocations bump through large
+// blocks, deallocation is a no-op, and the whole pool is
+// released at once. This is the shape basic_doc<Alloc> is
+// built for — a doc's bulk storage is long-lived and freed
+// together at destruction.
+struct pool_state {
+    std::vector<void*> blocks;
+    std::byte* cur = nullptr;
+    std::size_t used = 0;
+    std::size_t cap = 0;
+
+    ~pool_state() {
+        for (void* p : blocks) ::operator delete(p);
+    }
+    void* bump(std::size_t bytes, std::size_t align) {
+        const auto base = reinterpret_cast<std::uintptr_t>(cur);
+        const auto aligned =
+            (base + used + align - 1) & ~(align - 1);
+        const std::size_t offset =
+            static_cast<std::size_t>(aligned - base);
+        if (cur == nullptr || offset + bytes > cap) {
+            const std::size_t block = bytes + align > (256u << 10)
+                                          ? bytes + align
+                                          : (256u << 10);
+            cur = static_cast<std::byte*>(::operator new(block));
+            blocks.push_back(cur);
+            cap = block;
+            used = 0;
+            return bump(bytes, align);
+        }
+        used = offset + bytes;
+        return reinterpret_cast<void*>(aligned);
+    }
+};
+
+template <class T>
+struct pool_allocator {
+    using value_type = T;
+    pool_state* st = nullptr;
+
+    pool_allocator() = default;
+    explicit pool_allocator(pool_state* s) noexcept : st(s) {}
+    template <class U>
+    pool_allocator(const pool_allocator<U>& o) noexcept : st(o.st) {}
+
+    T* allocate(std::size_t n) {
+        return static_cast<T*>(st->bump(n * sizeof(T), alignof(T)));
+    }
+    void deallocate(T*, std::size_t) noexcept {}
+    bool operator==(const pool_allocator&) const noexcept = default;
+};
+
+using pool_doc = crdt::basic_doc<pool_allocator<std::byte>>;
+
+void BM_SavePool(benchmark::State& state) {
+    const big_log& log = make_big_log();
+    pool_state pool;
+    pool_doc d(1, pool_allocator<std::byte>(&pool));
+    (void)d.load(log.bytes);
+    std::vector<std::uint8_t> out;
+    std::int64_t done = 0;
+    std::int64_t bytes = 0;
+    for (auto _ : state) {
+        if (d.save(out)) state.SkipWithError("save failed");
+        done += static_cast<std::int64_t>(log.op_count);
+        bytes += static_cast<std::int64_t>(out.size());
+    }
+    state.SetItemsProcessed(done);
+    state.SetBytesProcessed(bytes);
+}
+BENCHMARK(BM_SavePool)->Iterations(10)->Repetitions(3)->Unit(benchmark::kMicrosecond);
+
+void BM_LoadFreshPool(benchmark::State& state) {
+    const big_log& log = make_big_log();
+    std::int64_t done = 0;
+    std::int64_t bytes = 0;
+    std::unique_ptr<pool_doc> prev;
+    std::unique_ptr<pool_state> prev_pool;
+    for (auto _ : state) {
+        state.PauseTiming();
+        prev.reset();
+        prev_pool.reset();
+        auto pool = std::make_unique<pool_state>();
+        auto d = std::make_unique<pool_doc>(
+            1, pool_allocator<std::byte>(pool.get()));
+        state.ResumeTiming();
+        if (d->load(log.bytes)) state.SkipWithError("load failed");
+        prev = std::move(d);
+        prev_pool = std::move(pool);
+        done += static_cast<std::int64_t>(log.op_count);
+        bytes += static_cast<std::int64_t>(log.bytes.size());
+    }
+    state.SetItemsProcessed(done);
+    state.SetBytesProcessed(bytes);
+}
+BENCHMARK(BM_LoadFreshPool)->Iterations(10)->Repetitions(3)->Unit(benchmark::kMicrosecond);
+
+void BM_SessionSyncLargePool(benchmark::State& state) {
+    const big_log& log = make_big_log();
+    std::int64_t done = 0;
+    std::unique_ptr<pool_doc> prev_a, prev_b;
+    std::unique_ptr<pool_state> prev_pa, prev_pb;
+    for (auto _ : state) {
+        state.PauseTiming();
+        prev_a.reset();
+        prev_b.reset();
+        prev_pa.reset();
+        prev_pb.reset();
+        auto pa = std::make_unique<pool_state>();
+        auto pb = std::make_unique<pool_state>();
+        auto a = std::make_unique<pool_doc>(
+            1, pool_allocator<std::byte>(pa.get()));
+        auto b = std::make_unique<pool_doc>(
+            2, pool_allocator<std::byte>(pb.get()));
+        (void)a->load(log.bytes);
+        crdt::sync_session sa(*a), sb(*b);
+        (void)sa.start();
+        (void)sb.start();
+        state.ResumeTiming();
+        if (!pump_sessions(sa, sb))
+            state.SkipWithError("session sync failed");
+        prev_a = std::move(a);
+        prev_b = std::move(b);
+        prev_pa = std::move(pa);
+        prev_pb = std::move(pb);
+        done += static_cast<std::int64_t>(log.op_count);
+    }
+    state.SetItemsProcessed(done);
+}
+BENCHMARK(BM_SessionSyncLargePool)->Iterations(5)->Repetitions(3)->Unit(benchmark::kMicrosecond);
+
+void BM_MapPutNewPool(benchmark::State& state) {
+    const std::vector<std::string> keys = make_keys(50'000);
+    std::int64_t done = 0;
+    std::unique_ptr<pool_doc> prev;
+    std::unique_ptr<pool_state> prev_pool;
+    for (auto _ : state) {
+        state.PauseTiming();
+        prev.reset();
+        prev_pool.reset();
+        auto pool = std::make_unique<pool_state>();
+        auto d = std::make_unique<pool_doc>(
+            1, pool_allocator<std::byte>(pool.get()));
+        state.ResumeTiming();
+        for (int i = 0; i < 20'000; ++i) {
+            if (d->put({}, keys[static_cast<std::size_t>(i)],
+                       crdt::value{static_cast<std::int64_t>(i)})) {
+                state.SkipWithError("put failed");
+                break;
+            }
+        }
+        prev = std::move(d);
+        prev_pool = std::move(pool);
+        done += 20'000;
+    }
+    state.SetItemsProcessed(done);
+}
+BENCHMARK(BM_MapPutNewPool)->Iterations(5)->Repetitions(3)->Unit(benchmark::kMicrosecond);
+
 // Session sync with a small delta: both sides hold the 100k-op
 // log, one adds 100 ops, sessions converge.
 void BM_SessionSyncDelta(benchmark::State& state) {

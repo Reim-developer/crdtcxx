@@ -102,22 +102,29 @@ private:
     std::unique_lock<std::mutex> lock_;
 };
 
-class sync_doc {
+template <class Alloc = std::allocator<std::byte>>
+class basic_sync_doc {
 public:
-    sync_doc() = default;
-    explicit sync_doc(std::uint64_t actor_id) : doc_(actor_id) {}
-    explicit sync_doc(doc&& d) : doc_(std::move(d)) {}
+    using allocator_type = Alloc;
 
-    sync_doc(const sync_doc&) = delete;
-    sync_doc& operator=(const sync_doc&) = delete;
-    sync_doc(sync_doc&& other) {
+    basic_sync_doc() = default;
+    explicit basic_sync_doc(std::uint64_t actor_id) : doc_(actor_id) {}
+    explicit basic_sync_doc(const Alloc& alloc) : doc_(alloc) {}
+    basic_sync_doc(std::uint64_t actor_id, const Alloc& alloc)
+        : doc_(actor_id, alloc) {}
+    explicit basic_sync_doc(basic_doc<Alloc>&& d)
+        : doc_(std::move(d)) {}
+
+    basic_sync_doc(const basic_sync_doc&) = delete;
+    basic_sync_doc& operator=(const basic_sync_doc&) = delete;
+    basic_sync_doc(basic_sync_doc&& other) {
         // The source must not be in use concurrently with a
         // move; locking it here only orders against calls that
         // already hold its lock.
         std::lock_guard<std::mutex> guard(other.mutex_);
         doc_ = std::move(other.doc_);
     }
-    sync_doc& operator=(sync_doc&& other) {
+    basic_sync_doc& operator=(basic_sync_doc&& other) {
         if (this != &other) {
             std::scoped_lock guard(mutex_, other.mutex_);
             doc_ = std::move(other.doc_);
@@ -304,9 +311,18 @@ public:
         return f(doc_);
     }
 
+    allocator_type get_allocator() const {
+        return doc_.get_allocator();
+    }
+
 private:
-    doc doc_;
+    basic_doc<Alloc> doc_;
     mutable std::mutex mutex_;
+
+    friend class sync_session;
 };
+
+// The default-allocator sync doc.
+using sync_doc = basic_sync_doc<>;
 
 }  // namespace crdt

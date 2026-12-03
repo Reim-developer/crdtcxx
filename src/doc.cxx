@@ -118,7 +118,7 @@ patch_kind insert_kind(detail::payload_tag tag) {
 
 // The node kind a payload tag creates, for container/counter/text
 // payloads; false for scalars (no node). Used by the group overlay
-// (see doc::impl::overlay_add).
+// (see doc_core::impl::overlay_add).
 bool node_kind_for_tag(detail::payload_tag tag, detail::node::kind& kind) {
     switch (tag) {
         case detail::payload_tag::map: kind = detail::node::kind::map; return true;
@@ -296,7 +296,7 @@ std::int64_t node::counter_value() const {
 
 }  // namespace detail
 
-struct doc::impl {
+struct detail::doc_core::impl {
     std::uint64_t actor_id = 0;
     std::uint64_t clock = 0;
     // Lamport of this actor's most recent op reflected in this
@@ -313,6 +313,10 @@ struct doc::impl {
     // incrementally because the chain check consults the head
     // for every op it validates.
     std::map<std::uint64_t, detail::chain_head> heads_;
+    // Bulk-allocation hooks (arena + op log). Declared
+    // before log_/arena_ so it is initialized first and
+    // destroyed last.
+    detail::alloc_hooks hooks_;
     // Applied ops, one chain per actor (see op_log.hxx). The
     // merged op-id order save() writes is what makes two
     // replicas' saved bytes identical (the convergence test
@@ -341,12 +345,12 @@ struct doc::impl {
     // members currently in pending_; `satisfied` lists members
     // counted without buffering because their effect is already
     // in the state (a below-frontier member a snapshot or compact
-    // already reflected — see doc::load): they complete the group
+    // already reflected — see doc_core::load): they complete the group
     // without applying again, and are never recorded. Members
     // enter the log only atomically with the whole group, so an
     // incomplete group has no log members. A member whose group
     // size disagrees with the size already held is malformed and
-    // dropped on arrival (see doc::load).
+    // dropped on arrival (see doc_core::load).
     struct group_state {
         std::uint32_t size = 0;
         std::uint32_t held = 0;
@@ -357,7 +361,7 @@ struct doc::impl {
     // The pruned frontier: actor -> chain head whose effects are
     // already reflected in the materialized state (from
     // compact() or a loaded snapshot). Ops at or below it are
-    // duplicates when they arrive (see doc::load). Empty — all
+    // duplicates when they arrive (see doc_core::load). Empty — all
     // zeros — until the doc is compacted or loaded from a snapshot.
     std::map<std::uint64_t, detail::chain_head> pruned_frontier_;
     // Generation: bumped by compact() and load_snapshot(). The
@@ -414,7 +418,7 @@ struct doc::impl {
         husk_holders_;
 
     // True while a transaction is open on this doc (see
-    // doc::begin_transaction). The transaction clears it on commit
+    // doc_core::begin_transaction). The transaction clears it on commit
     // or discard; a second begin while it is set fails.
     bool tx_open_ = false;
 
@@ -732,13 +736,20 @@ struct doc::impl {
                                 count32});
     }
 
-    impl() {
+    explicit impl(detail::alloc_hooks hooks)
+        : hooks_(hooks), log_(hooks), arena_(hooks) {
         auto* root = new (arena_.allocate(sizeof(detail::node),
                                          alignof(detail::node)))
             detail::node();
         root->type = detail::node::kind::map;
         root->id = detail::k_root_id;
         nodes_.insert(detail::k_root_id, root);
+    }
+
+    void set_hooks(detail::alloc_hooks hooks) noexcept {
+        hooks_ = hooks;
+        log_.set_hooks(hooks);
+        arena_.set_hooks(hooks);
     }
 
     ~impl() {
@@ -890,7 +901,7 @@ struct doc::impl {
         return it == heads_.end() ? detail::chain_head{} : it->second;
     }
 
-    // Encode the whole op log (see doc::save). The transaction's
+    // Encode the whole op log (see doc_core::save). The transaction's
     // scratch docs are built from this.
     std::error_code save_to(std::vector<std::uint8_t>& out) const {
         detail::stream_encoder enc;
@@ -2787,7 +2798,7 @@ struct doc::impl {
 
     // True when the op id is at or below the pruned frontier: its
     // effect is supposed to be reflected in the materialized
-    // state already (see doc::load).
+    // state already (see doc_core::load).
     bool below_frontier(const detail::op_id& id) const {
         const auto fit = pruned_frontier_.find(id.actor);
         const std::uint64_t f = fit == pruned_frontier_.end() ? 0 : fit->second.lamport;
@@ -2977,7 +2988,7 @@ struct doc::impl {
     // applying), buffer grouped ops for atomic application,
     // apply and record the rest, buffer ops whose dependencies
     // are missing, then retry everything pending. Used by
-    // doc::load and by load_snapshot's replay of the ops the
+    // doc_core::load and by load_snapshot's replay of the ops the
     // snapshot does not cover. Returns bad_data when the batch
     // carries a different op under an id this doc already holds
     // (nothing is ingested then), or when an op or group had to
@@ -3919,8 +3930,9 @@ struct doc::impl {
     // validation. After compaction the op log no longer rebuilds
     // the state, so the copy comes from a snapshot instead.
     std::error_code clone_for_validation(
-        std::unique_ptr<doc>& out) const {
-        auto copy = std::make_unique<doc>(actor_id);
+        std::unique_ptr<detail::doc_core>& out) const {
+        auto copy =
+            std::make_unique<detail::doc_core>(actor_id, hooks_);
         if (!pruned_frontier_.empty()) {
             std::vector<std::uint8_t> bytes;
             if (const std::error_code ec = snapshot_to(bytes); ec)
@@ -5228,27 +5240,51 @@ struct doc::impl {
     }
 };
 
-doc::doc() : impl_(new impl()) { impl_->actor_id = random_actor_id(); }
+detail::doc_core::doc_core()
+    : impl_(new impl(detail::default_alloc_hooks())) {
+    impl_->actor_id = random_actor_id();
+}
 
-doc::doc(std::uint64_t actor_id) : impl_(new impl()) {
+detail::doc_core::doc_core(std::uint64_t actor_id)
+    : impl_(new impl(detail::default_alloc_hooks())) {
     // Actor id 0 is reserved (it is the root node's id component).
     impl_->actor_id = actor_id == 0 ? 1 : actor_id;
 }
 
-doc::doc(doc&&) noexcept = default;
-doc& doc::operator=(doc&&) noexcept = default;
-doc::~doc() = default;
+detail::doc_core::doc_core(detail::alloc_hooks hooks)
+    : impl_(new impl(hooks)) {
+    impl_->actor_id = random_actor_id();
+}
 
-std::uint64_t doc::actor_id() const noexcept {
+detail::doc_core::doc_core(std::uint64_t actor_id,
+                           detail::alloc_hooks hooks)
+    : impl_(new impl(hooks)) {
+    impl_->actor_id = actor_id == 0 ? 1 : actor_id;
+}
+
+detail::doc_core::doc_core(doc_core&&) noexcept = default;
+detail::doc_core& detail::doc_core::operator=(doc_core&&) noexcept =
+    default;
+detail::doc_core::~doc_core() = default;
+
+void detail::doc_core::set_hooks(detail::alloc_hooks hooks) noexcept {
+    if (impl_) impl_->set_hooks(hooks);
+}
+
+detail::alloc_hooks detail::doc_core::hooks() const noexcept {
+    return impl_ ? impl_->hooks_ : detail::default_alloc_hooks();
+}
+
+std::uint64_t detail::doc_core::actor_id() const noexcept {
     return impl_ ? impl_->actor_id : 0;
 }
-std::uint64_t doc::clock() const noexcept { return impl_ ? impl_->clock : 0; }
-std::size_t doc::op_count() const noexcept { return impl_ ? impl_->log_.size() : 0; }
-std::size_t doc::pending_count() const noexcept {
+std::uint64_t detail::doc_core::clock() const noexcept { return impl_ ? impl_->clock : 0; }
+std::size_t detail::doc_core::op_count() const noexcept { return impl_ ? impl_->log_.size() : 0; }
+std::size_t detail::doc_core::pending_count() const noexcept {
     return impl_ ? impl_->pending_.size() : 0;
 }
 
-std::error_code doc::put(const path& parent, const std::string& key,
+std::error_code detail::doc_core::put(const path& parent, const std::string& key,
                          const value& scalar) {
     return guard([&] {
         if (!impl_) return make_error_code(errc::internal_error);
@@ -5260,7 +5296,7 @@ std::error_code doc::put(const path& parent, const std::string& key,
     });
 }
 
-std::error_code doc::put_counter(const path& parent, const std::string& key) {
+std::error_code detail::doc_core::put_counter(const path& parent, const std::string& key) {
     return guard([&] {
         if (!impl_) return make_error_code(errc::internal_error);
         detail::payload data;
@@ -5272,7 +5308,7 @@ std::error_code doc::put_counter(const path& parent, const std::string& key) {
     });
 }
 
-std::error_code doc::make_map(const path& parent, const std::string& key) {
+std::error_code detail::doc_core::make_map(const path& parent, const std::string& key) {
     return guard([&] {
         if (!impl_) return make_error_code(errc::internal_error);
         detail::payload data;
@@ -5284,7 +5320,7 @@ std::error_code doc::make_map(const path& parent, const std::string& key) {
     });
 }
 
-std::error_code doc::make_list(const path& parent, const std::string& key) {
+std::error_code detail::doc_core::make_list(const path& parent, const std::string& key) {
     return guard([&] {
         if (!impl_) return make_error_code(errc::internal_error);
         detail::payload data;
@@ -5296,7 +5332,7 @@ std::error_code doc::make_list(const path& parent, const std::string& key) {
     });
 }
 
-std::error_code doc::insert(const path& parent, std::size_t index,
+std::error_code detail::doc_core::insert(const path& parent, std::size_t index,
                             const value& scalar) {
     return guard([&] {
         if (!impl_) return make_error_code(errc::internal_error);
@@ -5308,7 +5344,7 @@ std::error_code doc::insert(const path& parent, std::size_t index,
     });
 }
 
-std::error_code doc::move(const path& list, std::size_t from,
+std::error_code detail::doc_core::move(const path& list, std::size_t from,
                           std::size_t to) {
     return guard([&] {
         if (!impl_) return make_error_code(errc::internal_error);
@@ -5319,7 +5355,7 @@ std::error_code doc::move(const path& list, std::size_t from,
     });
 }
 
-std::error_code doc::insert_counter(const path& parent, std::size_t index) {
+std::error_code detail::doc_core::insert_counter(const path& parent, std::size_t index) {
     return guard([&] {
         if (!impl_) return make_error_code(errc::internal_error);
         detail::payload data;
@@ -5331,7 +5367,7 @@ std::error_code doc::insert_counter(const path& parent, std::size_t index) {
     });
 }
 
-std::error_code doc::make_map_at(const path& parent, std::size_t index) {
+std::error_code detail::doc_core::make_map_at(const path& parent, std::size_t index) {
     return guard([&] {
         if (!impl_) return make_error_code(errc::internal_error);
         detail::payload data;
@@ -5343,7 +5379,7 @@ std::error_code doc::make_map_at(const path& parent, std::size_t index) {
     });
 }
 
-std::error_code doc::make_list_at(const path& parent, std::size_t index) {
+std::error_code detail::doc_core::make_list_at(const path& parent, std::size_t index) {
     return guard([&] {
         if (!impl_) return make_error_code(errc::internal_error);
         detail::payload data;
@@ -5355,7 +5391,7 @@ std::error_code doc::make_list_at(const path& parent, std::size_t index) {
     });
 }
 
-std::error_code doc::make_text(const path& parent, const std::string& key) {
+std::error_code detail::doc_core::make_text(const path& parent, const std::string& key) {
     return guard([&] {
         if (!impl_) return make_error_code(errc::internal_error);
         detail::payload data;
@@ -5367,7 +5403,7 @@ std::error_code doc::make_text(const path& parent, const std::string& key) {
     });
 }
 
-std::error_code doc::make_text_at(const path& parent, std::size_t index) {
+std::error_code detail::doc_core::make_text_at(const path& parent, std::size_t index) {
     return guard([&] {
         if (!impl_) return make_error_code(errc::internal_error);
         detail::payload data;
@@ -5379,7 +5415,7 @@ std::error_code doc::make_text_at(const path& parent, std::size_t index) {
     });
 }
 
-std::error_code doc::insert_text(const path& target, std::size_t index,
+std::error_code detail::doc_core::insert_text(const path& target, std::size_t index,
                                  std::string_view text) {
     return guard([&] {
         if (!impl_) return make_error_code(errc::internal_error);
@@ -5390,7 +5426,7 @@ std::error_code doc::insert_text(const path& target, std::size_t index,
     });
 }
 
-std::error_code doc::delete_text(const path& target, std::size_t index,
+std::error_code detail::doc_core::delete_text(const path& target, std::size_t index,
                                  std::size_t length) {
     return guard([&] {
         if (!impl_) return make_error_code(errc::internal_error);
@@ -5401,7 +5437,7 @@ std::error_code doc::delete_text(const path& target, std::size_t index,
     });
 }
 
-std::error_code doc::remove(const path& target) {
+std::error_code detail::doc_core::remove(const path& target) {
     return guard([&] {
         if (!impl_) return make_error_code(errc::internal_error);
         const std::size_t before = impl_->log_.size();
@@ -5411,7 +5447,7 @@ std::error_code doc::remove(const path& target) {
     });
 }
 
-std::error_code doc::increment(const path& target, std::int64_t delta) {
+std::error_code detail::doc_core::increment(const path& target, std::int64_t delta) {
     return guard([&] {
         if (!impl_) return make_error_code(errc::internal_error);
         const std::size_t before = impl_->log_.size();
@@ -5421,7 +5457,7 @@ std::error_code doc::increment(const path& target, std::int64_t delta) {
     });
 }
 
-std::error_code doc::undo() {
+std::error_code detail::doc_core::undo() {
     return guard([&] {
         if (!impl_) return make_error_code(errc::internal_error);
         if (impl_->tx_open_)
@@ -5430,7 +5466,7 @@ std::error_code doc::undo() {
     });
 }
 
-std::error_code doc::redo() {
+std::error_code detail::doc_core::redo() {
     return guard([&] {
         if (!impl_) return make_error_code(errc::internal_error);
         if (impl_->tx_open_)
@@ -5439,15 +5475,15 @@ std::error_code doc::redo() {
     });
 }
 
-bool doc::can_undo() const noexcept {
+bool detail::doc_core::can_undo() const noexcept {
     return impl_ != nullptr && !impl_->undo_stack_.empty();
 }
 
-bool doc::can_redo() const noexcept {
+bool detail::doc_core::can_redo() const noexcept {
     return impl_ != nullptr && !impl_->redo_stack_.empty();
 }
 
-std::error_code doc::get(const path& target, value& out) const {
+std::error_code detail::doc_core::get(const path& target, value& out) const {
     return guard([&] {
         if (!impl_) return make_error_code(errc::internal_error);
         if (target.empty()) {
@@ -5467,7 +5503,7 @@ std::error_code doc::get(const path& target, value& out) const {
     });
 }
 
-std::error_code doc::dump(std::string& out) const {
+std::error_code detail::doc_core::dump(std::string& out) const {
     return guard([&] {
         if (!impl_) return make_error_code(errc::internal_error);
         out = canonical(impl_->snapshot(impl_->root()));
@@ -5475,7 +5511,7 @@ std::error_code doc::dump(std::string& out) const {
     });
 }
 
-std::error_code doc::state_vector(crdt::state_vector& out) const {
+std::error_code detail::doc_core::state_vector(crdt::state_vector& out) const {
     return guard([&] {
         if (!impl_) return make_error_code(errc::internal_error);
         impl_->current_vector(out);
@@ -5483,7 +5519,7 @@ std::error_code doc::state_vector(crdt::state_vector& out) const {
     });
 }
 
-std::error_code doc::save(std::vector<std::uint8_t>& out) const {
+std::error_code detail::doc_core::save(std::vector<std::uint8_t>& out) const {
     return guard([&] {
         if (!impl_) return make_error_code(errc::internal_error);
         // Encode straight from the log: no intermediate op vector.
@@ -5491,7 +5527,7 @@ std::error_code doc::save(std::vector<std::uint8_t>& out) const {
     });
 }
 
-std::error_code doc::save_incremental(const crdt::state_vector& since,
+std::error_code detail::doc_core::save_incremental(const crdt::state_vector& since,
                                       std::vector<std::uint8_t>& out) const {
     return guard([&] {
         if (!impl_) return make_error_code(errc::internal_error);
@@ -5614,7 +5650,7 @@ std::error_code doc::save_incremental(const crdt::state_vector& since,
     });
 }
 
-std::error_code doc::load(const std::uint8_t* data, std::size_t size) {
+std::error_code detail::doc_core::load(const std::uint8_t* data, std::size_t size) {
     return guard([&] {
         if (!impl_) return make_error_code(errc::internal_error);
         if (data == nullptr && size != 0)
@@ -5626,18 +5662,18 @@ std::error_code doc::load(const std::uint8_t* data, std::size_t size) {
     });
 }
 
-std::error_code doc::load(const std::vector<std::uint8_t>& bytes) {
+std::error_code detail::doc_core::load(const std::vector<std::uint8_t>& bytes) {
     return load(bytes.data(), bytes.size());
 }
 
-std::error_code doc::snapshot(std::vector<std::uint8_t>& out) const {
+std::error_code detail::doc_core::snapshot(std::vector<std::uint8_t>& out) const {
     return guard([&] {
         if (!impl_) return make_error_code(errc::internal_error);
         return impl_->snapshot_to(out);
     });
 }
 
-std::error_code doc::load_snapshot(const std::uint8_t* data,
+std::error_code detail::doc_core::load_snapshot(const std::uint8_t* data,
                                    std::size_t size) {
     return guard([&] {
         if (!impl_) return make_error_code(errc::internal_error);
@@ -5679,7 +5715,8 @@ std::error_code doc::load_snapshot(const std::uint8_t* data,
         // Swapping the impl would dangle a live transaction's
         // owner pointer, so a transaction being open is refused
         // above instead.
-        auto fresh = std::make_unique<doc>(impl_->actor_id);
+        auto fresh = std::make_unique<detail::doc_core>(
+            impl_->actor_id, impl_->hooks_);
         fresh->impl_->reset_from_snapshot(snap, impl_->clock);
         fresh->impl_->generation_ = impl_->generation_ + 1;
         // Replay the ops the snapshot does not cover: log ops
@@ -5718,18 +5755,18 @@ std::error_code doc::load_snapshot(const std::uint8_t* data,
     });
 }
 
-std::error_code doc::load_snapshot(const std::vector<std::uint8_t>& bytes) {
+std::error_code detail::doc_core::load_snapshot(const std::vector<std::uint8_t>& bytes) {
     return load_snapshot(bytes.data(), bytes.size());
 }
 
-std::error_code doc::compact(const crdt::state_vector& stable_frontier) {
+std::error_code detail::doc_core::compact(const crdt::state_vector& stable_frontier) {
     return guard([&] {
         if (!impl_) return make_error_code(errc::internal_error);
         return impl_->compact(stable_frontier);
     });
 }
 
-std::error_code doc::take_patches(std::vector<patch>& out) {
+std::error_code detail::doc_core::take_patches(std::vector<patch>& out) {
     return guard([&] {
         if (!impl_) return make_error_code(errc::internal_error);
         // Convert into a local vector first: if an allocation fails
@@ -5891,8 +5928,8 @@ std::error_code doc::take_patches(std::vector<patch>& out) {
 }
 
 struct transaction::impl {
-    doc::impl* owner = nullptr;  // the doc's impl; must outlive this transaction
-    std::unique_ptr<doc> scratch;  // validation copy, built lazily on first stage
+    detail::doc_core::impl* owner = nullptr;  // the doc's impl; must outlive this transaction
+    std::unique_ptr<detail::doc_core> scratch;  // validation copy, built lazily on first stage
     std::vector<intent> intents;  // staged intents, in staging order
     std::error_code begin_error;  // set when begin failed (nested / no doc)
     bool closed = false;  // commit() called, or discarded
@@ -5970,7 +6007,7 @@ std::error_code transaction::put(const path& parent, const std::string& key,
         in.target = parent;
         in.key = key;
         in.data = payload_from_value(scalar);
-        return impl_->stage(std::move(in), [&](doc& d) {
+        return impl_->stage(std::move(in), [&](detail::doc_core& d) {
             return d.put(parent, key, scalar);
         });
     });
@@ -5986,7 +6023,7 @@ std::error_code transaction::put_counter(const path& parent,
         in.key = key;
         in.data.tag = detail::payload_tag::counter;
         return impl_->stage(std::move(in),
-                            [&](doc& d) { return d.put_counter(parent, key); });
+                            [&](detail::doc_core& d) { return d.put_counter(parent, key); });
     });
 }
 
@@ -6000,7 +6037,7 @@ std::error_code transaction::make_map(const path& parent,
         in.key = key;
         in.data.tag = detail::payload_tag::map;
         return impl_->stage(std::move(in),
-                            [&](doc& d) { return d.make_map(parent, key); });
+                            [&](detail::doc_core& d) { return d.make_map(parent, key); });
     });
 }
 
@@ -6014,7 +6051,7 @@ std::error_code transaction::make_list(const path& parent,
         in.key = key;
         in.data.tag = detail::payload_tag::list;
         return impl_->stage(std::move(in),
-                            [&](doc& d) { return d.make_list(parent, key); });
+                            [&](detail::doc_core& d) { return d.make_list(parent, key); });
     });
 }
 
@@ -6028,7 +6065,7 @@ std::error_code transaction::make_text(const path& parent,
         in.key = key;
         in.data.tag = detail::payload_tag::text;
         return impl_->stage(std::move(in),
-                            [&](doc& d) { return d.make_text(parent, key); });
+                            [&](detail::doc_core& d) { return d.make_text(parent, key); });
     });
 }
 
@@ -6042,7 +6079,7 @@ std::error_code transaction::insert(const path& parent, std::size_t index,
         in.target = parent;
         in.index = index;
         in.data = payload_from_value(scalar);
-        return impl_->stage(std::move(in), [&](doc& d) {
+        return impl_->stage(std::move(in), [&](detail::doc_core& d) {
             return d.insert(parent, index, scalar);
         });
     });
@@ -6057,7 +6094,7 @@ std::error_code transaction::insert_counter(const path& parent,
         in.target = parent;
         in.index = index;
         in.data.tag = detail::payload_tag::counter;
-        return impl_->stage(std::move(in), [&](doc& d) {
+        return impl_->stage(std::move(in), [&](detail::doc_core& d) {
             return d.insert_counter(parent, index);
         });
     });
@@ -6072,7 +6109,7 @@ std::error_code transaction::make_map_at(const path& parent,
         in.target = parent;
         in.index = index;
         in.data.tag = detail::payload_tag::map;
-        return impl_->stage(std::move(in), [&](doc& d) {
+        return impl_->stage(std::move(in), [&](detail::doc_core& d) {
             return d.make_map_at(parent, index);
         });
     });
@@ -6087,7 +6124,7 @@ std::error_code transaction::make_list_at(const path& parent,
         in.target = parent;
         in.index = index;
         in.data.tag = detail::payload_tag::list;
-        return impl_->stage(std::move(in), [&](doc& d) {
+        return impl_->stage(std::move(in), [&](detail::doc_core& d) {
             return d.make_list_at(parent, index);
         });
     });
@@ -6102,7 +6139,7 @@ std::error_code transaction::make_text_at(const path& parent,
         in.target = parent;
         in.index = index;
         in.data.tag = detail::payload_tag::text;
-        return impl_->stage(std::move(in), [&](doc& d) {
+        return impl_->stage(std::move(in), [&](detail::doc_core& d) {
             return d.make_text_at(parent, index);
         });
     });
@@ -6117,7 +6154,7 @@ std::error_code transaction::move(const path& list, std::size_t from,
         in.target = list;
         in.index = from;
         in.to_index = to;
-        return impl_->stage(std::move(in), [&](doc& d) {
+        return impl_->stage(std::move(in), [&](detail::doc_core& d) {
             return d.move(list, from, to);
         });
     });
@@ -6130,7 +6167,7 @@ std::error_code transaction::remove(const path& target) {
         in.k = intent::kind::remove;
         in.target = target;
         return impl_->stage(std::move(in),
-                            [&](doc& d) { return d.remove(target); });
+                            [&](detail::doc_core& d) { return d.remove(target); });
     });
 }
 
@@ -6142,7 +6179,7 @@ std::error_code transaction::increment(const path& target,
         in.k = intent::kind::increment;
         in.target = target;
         in.delta = delta;
-        return impl_->stage(std::move(in), [&](doc& d) {
+        return impl_->stage(std::move(in), [&](detail::doc_core& d) {
             return d.increment(target, delta);
         });
     });
@@ -6158,7 +6195,7 @@ std::error_code transaction::insert_text(const path& target,
         in.target = target;
         in.index = index;
         in.text = std::string(text);
-        return impl_->stage(std::move(in), [&](doc& d) {
+        return impl_->stage(std::move(in), [&](detail::doc_core& d) {
             return d.insert_text(target, index, text);
         });
     });
@@ -6174,7 +6211,7 @@ std::error_code transaction::delete_text(const path& target,
         in.target = target;
         in.index = index;
         in.length = length;
-        return impl_->stage(std::move(in), [&](doc& d) {
+        return impl_->stage(std::move(in), [&](detail::doc_core& d) {
             return d.delete_text(target, index, length);
         });
     });
@@ -6209,7 +6246,7 @@ std::error_code transaction::commit() {
             // Slow path: re-validate everything against the CURRENT doc
             // state, on a fresh scratch. Any failure leaves the real
             // doc untouched.
-            std::unique_ptr<doc> probe;
+            std::unique_ptr<detail::doc_core> probe;
             if (const std::error_code pec =
                     impl_->owner->clone_for_validation(probe);
                 pec)
@@ -6234,7 +6271,7 @@ std::error_code transaction::commit() {
     });
 }
 
-transaction doc::begin_transaction() {
+transaction detail::doc_core::begin_transaction() {
     transaction tx;
     try {
         if (!impl_) {

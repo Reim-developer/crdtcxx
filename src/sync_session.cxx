@@ -4,8 +4,8 @@
 //   u8 kind, then a kind-specific payload.
 //   1 hello:    u32 count, then count x (u64 actor, u64 lamport,
 //               u64 head hash)
-//   2 update:   op-log bytes (doc::save_incremental output)
-//   3 snapshot: snapshot bytes (doc::snapshot output)
+//   2 update:   op-log bytes (save_incremental output)
+//   3 snapshot: snapshot bytes (snapshot output)
 //   4 done:     a state vector, encoded like hello
 //
 // The loop: each side announces its state vector. A side that
@@ -102,7 +102,7 @@ void sync_session::queue_done(const vec& v) const {
     done_sent_for_ = v;
 }
 
-std::error_code sync_session::recompute(doc& d) const {
+std::error_code sync_session::recompute(detail::doc_core& d) const {
     vec my;
     if (const std::error_code ec = d.state_vector(my)) return ec;
     my_vec_ = my;
@@ -169,7 +169,7 @@ std::error_code sync_session::recompute(doc& d) const {
     return {};
 }
 
-std::error_code sync_session::start_impl(doc& d) {
+std::error_code sync_session::start_impl(detail::doc_core& d) {
     vec my;
     if (const std::error_code ec = d.state_vector(my)) return ec;
     my_vec_ = my;
@@ -184,7 +184,7 @@ std::error_code sync_session::start_impl(doc& d) {
     return {};
 }
 
-std::error_code sync_session::deliver_impl(doc& d,
+std::error_code sync_session::deliver_impl(detail::doc_core& d,
                                            const std::uint8_t* data,
                                            std::size_t size) {
     detail::reader r{data, size};
@@ -268,7 +268,7 @@ std::error_code sync_session::deliver_impl(doc& d,
     return recompute(d);
 }
 
-bool sync_session::take_outgoing_impl(doc& d,
+bool sync_session::take_outgoing_impl(detail::doc_core& d,
                                       std::vector<std::uint8_t>& out) {
     // Refresh first so local edits are picked up. An allocation
     // failure here queues nothing new; start() retries with
@@ -280,7 +280,7 @@ bool sync_session::take_outgoing_impl(doc& d,
     return true;
 }
 
-bool sync_session::converged_impl(doc& d) const {
+bool sync_session::converged_impl(detail::doc_core& d) const {
     vec my;
     if (d.state_vector(my)) return false;
     my_vec_ = my;
@@ -292,12 +292,21 @@ bool sync_session::converged_impl(doc& d) const {
 // The public entry points catch bad_alloc from the session's
 // own buffers and report no_memory, matching doc's contract
 // that no method throws.
+namespace {
+
+// The sync_doc's lock when the session is built on one;
+// an unlocked guard otherwise.
+std::unique_lock<std::mutex> session_lock(std::mutex* m) {
+    return m != nullptr ? std::unique_lock<std::mutex>(*m)
+                        : std::unique_lock<std::mutex>();
+}
+
+}  // namespace
+
 std::error_code sync_session::start() {
     try {
-        if (sync_doc_ != nullptr)
-            return sync_doc_->with_lock(
-                [this](doc& d) { return start_impl(d); });
-        return start_impl(*doc_);
+        const auto lock = session_lock(mutex_);
+        return start_impl(*core_);
     } catch (const std::bad_alloc&) {
         return make_error_code(errc::no_memory);
     }
@@ -306,11 +315,8 @@ std::error_code sync_session::start() {
 std::error_code sync_session::deliver(const std::uint8_t* data,
                                       std::size_t size) {
     try {
-        if (sync_doc_ != nullptr)
-            return sync_doc_->with_lock([this, data, size](doc& d) {
-                return deliver_impl(d, data, size);
-            });
-        return deliver_impl(*doc_, data, size);
+        const auto lock = session_lock(mutex_);
+        return deliver_impl(*core_, data, size);
     } catch (const std::bad_alloc&) {
         return make_error_code(errc::no_memory);
     }
@@ -323,11 +329,8 @@ std::error_code sync_session::deliver(
 
 bool sync_session::take_outgoing(std::vector<std::uint8_t>& out) {
     try {
-        if (sync_doc_ != nullptr)
-            return sync_doc_->with_lock([this, &out](doc& d) {
-                return take_outgoing_impl(d, out);
-            });
-        return take_outgoing_impl(*doc_, out);
+        const auto lock = session_lock(mutex_);
+        return take_outgoing_impl(*core_, out);
     } catch (const std::bad_alloc&) {
         return false;
     }
@@ -335,10 +338,8 @@ bool sync_session::take_outgoing(std::vector<std::uint8_t>& out) {
 
 bool sync_session::converged() const {
     try {
-        if (sync_doc_ != nullptr)
-            return sync_doc_->with_lock(
-                [this](doc& d) { return converged_impl(d); });
-        return converged_impl(*doc_);
+        const auto lock = session_lock(mutex_);
+        return converged_impl(*core_);
     } catch (const std::bad_alloc&) {
         return false;
     }
