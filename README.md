@@ -85,7 +85,7 @@ cmake --install build --prefix /path/to/prefix
 ```
 
 ```cmake
-find_package(crdtcxx 0.10 REQUIRED)
+find_package(crdtcxx 0.14 REQUIRED)
 target_link_libraries(my_app PRIVATE crdtcxx::crdtcxx)
 ```
 
@@ -95,7 +95,7 @@ Or fetch the source with FetchContent:
 include(FetchContent)
 FetchContent_Declare(crdtcxx
   GIT_REPOSITORY https://github.com/Reim-developer/crdtcxx.git
-  GIT_TAG v0.10.0)
+  GIT_TAG v0.14.0)
 FetchContent_MakeAvailable(crdtcxx)
 
 target_link_libraries(my_app PRIVATE crdtcxx::crdtcxx)
