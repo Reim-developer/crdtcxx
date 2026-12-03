@@ -43,6 +43,23 @@ jobs:
       - name: Test
         run: ctest --test-dir build -C Release --output-on-failure
 
+  sanitizers:
+    name: ASan+UBSan (ubuntu, clang)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure
+        run: |
+          export CXX=clang++
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-sanitize-recover=all" -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined"
+
+      - name: Build
+        run: cmake --build build
+
+      - name: Test
+        run: ctest --test-dir build --output-on-failure
+
   # Live fuzzing is Linux-only by design: Apple Clang ships no libFuzzer
   # and MSVC has none. The corpora are replayed as ordinary tests
   # on every platform (see corpus_replay), so a crash found here is
@@ -66,7 +83,7 @@ jobs:
         # Corpus seeds are stored as hex text (push-files is UTF-8-only);
         # libFuzzer needs the raw seed bytes, so decode them first.
         run: |
-          for d in corpus corpus-snapshot corpus-session; do
+          for d in corpus corpus-snapshot corpus-session corpus-presence; do
             mkdir -p build-fuzz/$d-bin
             python3 -c "import binascii,glob,os,sys; d=sys.argv[1]; [open('build-fuzz/'+d+'-bin/'+os.path.basename(p)[:-4]+'.bin','wb').write(binascii.unhexlify(open(p).read().strip())) for p in glob.glob('fuzz/'+d+'/*.hex')]" $d
           done
@@ -79,3 +96,6 @@ jobs:
 
       - name: Fuzz session
         run: ./build-fuzz/fuzz_session build-fuzz/corpus-session-bin -max_total_time=60
+
+      - name: Fuzz presence
+        run: ./build-fuzz/fuzz_presence build-fuzz/corpus-presence-bin -max_total_time=60
