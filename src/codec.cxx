@@ -508,6 +508,9 @@ std::error_code decode_ops(const std::uint8_t* data, std::size_t size,
         if (version >= 2) {
             if (!r.u64(o.prev_lamport))
                 return make_error_code(errc::bad_data);
+            // Version 2 records carry no prev_hash; ingest
+            // backfills it (see doc::ingest_ops).
+            if (version == 2) o.has_prev_hash = false;
             if (version >= 3 && o.prev_lamport == k_prev_unchained) {
                 // A re-saved legacy op: no chain link (see
                 // write_op_record).

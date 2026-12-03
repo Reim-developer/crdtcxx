@@ -145,17 +145,21 @@ std::error_code sync_session::recompute(doc& d) const {
         }
     }
 
-    // Keep the peer's picture of us current. The equal-but-
-    // pending case also lands here: re-announcing makes the
-    // peer resend its update batch, which carries whatever
-    // the pending ops are waiting on. That nudge fires once
-    // per (my vector, peer vector) pair — if the resent batch
-    // still cannot resolve the pending ops, nothing more can
-    // be done until a vector changes, and re-announcing in a
-    // loop would spin take_outgoing() forever.
+    // Keep the peer's picture of us current. The stuck cases
+    // also land here: equal-but-pending (re-announcing makes
+    // the peer resend its update batch, which carries
+    // whatever the pending ops are waiting on) and
+    // unequal-but-nothing-to-send (our picture of the peer
+    // may be stale or wrong — a hello the peer never sent
+    // honestly — and only a fresh announcement lets the peer
+    // recompute against our real vector). The nudge fires
+    // once per (my vector, peer vector) pair — if it does
+    // not unstick the exchange, nothing more can be done
+    // until a vector changes, and re-announcing in a loop
+    // would spin take_outgoing() forever.
     if (vec_sent_ != my) {
         queue_hello(my);
-    } else if (equal && d.pending_count() != 0) {
+    } else if (!equal || d.pending_count() != 0) {
         const auto key = std::make_pair(my, peer_vec_);
         if (pending_nudge_for_ != key) {
             queue_hello(my);
@@ -213,22 +217,47 @@ std::error_code sync_session::deliver_impl(doc& d,
             break;
         }
         case k_update: {
-            if (const std::error_code ec = d.load(r.p, r.n)) return ec;
+            if (const std::error_code ec = d.load(r.p, r.n)) {
+                if (ec == errc::bad_data) {
+                    // The update did not decode or named a
+                    // forked chain: our picture of the peer
+                    // (and the peer's of us) cannot be trusted
+                    // to drive recovery. Re-announce our real
+                    // vector so the peer recomputes against
+                    // it — a forked chain makes its
+                    // save_incremental answer needs_snapshot,
+                    // and the snapshot exchange repairs both
+                    // sides. Without this, each side keeps
+                    // resending the update the other rejects.
+                    vec my;
+                    if (const std::error_code vec_ec =
+                            d.state_vector(my))
+                        return vec_ec;
+                    my_vec_ = my;
+                    queue_hello(my);
+                }
+                return ec;
+            }
             break;
         }
         case k_snapshot: {
             const std::error_code ec = d.load_snapshot(r.p, r.n);
-            if (ec == errc::invalid_argument) {
-                // Stale snapshot: our absorbed frontier moved
-                // past it (we compacted since the peer computed
-                // it). Re-announce so the peer recomputes
-                // against our current vector.
+            if (ec == errc::invalid_argument ||
+                ec == errc::bad_data) {
+                // Stale snapshot (invalid_argument: our
+                // absorbed frontier moved past it — we
+                // compacted since the peer computed it) or a
+                // corrupt one (bad_data). Re-announce so the
+                // peer recomputes against our current vector
+                // and resends what we actually need.
                 vec my;
                 if (const std::error_code vec_ec = d.state_vector(my))
                     return vec_ec;
                 my_vec_ = my;
                 queue_hello(my);
-                return {};
+                return ec == errc::invalid_argument
+                           ? std::error_code{}
+                           : ec;
             }
             if (ec) return ec;
             break;

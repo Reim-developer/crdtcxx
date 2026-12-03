@@ -159,6 +159,18 @@ struct payload {
     std::variant<std::monostate, bool, std::int64_t, double, std::string> scalar;
 };
 
+// Payload equality with total real comparison (NaN equals
+// NaN): two payloads carrying the same datum compare equal
+// even when the datum is NaN, matching value::operator==.
+inline bool payload_equal(const payload& a, const payload& b) {
+    if (a.tag != b.tag) return false;
+    if (const double* x = std::get_if<double>(&a.scalar)) {
+        const double y = std::get<double>(b.scalar);
+        return *x == y || (*x != *x && y != y);
+    }
+    return a.scalar == b.scalar;
+}
+
 enum class op_kind : std::uint8_t {
     map_put,
     map_remove,
@@ -220,6 +232,13 @@ struct op {
     // just its position: two different ops cannot both claim
     // the same head.
     std::uint64_t prev_hash = 0;
+    // False only for ops decoded from a wire version 2 log,
+    // which carries no prev_hash: prev_hash is then unknown
+    // (0) until ingest backfills it from the predecessor's
+    // hash. The chain check compares hashes only when this
+    // is true, so a v2 op's missing hash is never mistaken
+    // for a forged zero.
+    bool has_prev_hash = true;
     // This op's own hash: FNV-1a over its wire record (see
     // codec.cxx). Computed when the op is recorded or decoded;
     // 0 only transiently, before either happens.

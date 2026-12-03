@@ -87,7 +87,7 @@ std::string dump(crdt::doc& d) {
     return out;
 }
 
-TEST(Regression004, RestoreNamingSelfOrAncestorIsDropped) {
+TEST(Regression004, RestoreNamingSelfOrAncestorIsRejected) {
     // The fuzz input's shape, minimal: a restore naming the root
     // as its own target. On the unfixed code load() never returns.
     crdt::doc d(1);
@@ -109,8 +109,13 @@ TEST(Regression004, RestoreNamingSelfOrAncestorIsDropped) {
         e.make_map({crdt::path_segment::key_of("a")}, "b"));
     EXPECT_EQ(dump(e), "{\"a\":{\"b\":{}}}");
     EXPECT_EQ(e.op_count(), 2u);
-    EXPECT_EQ(e.load(restore_log(3, 2, 1, 1, 1, "a")),
-              crdt::make_error_code(crdt::errc::bad_data));
+    // A strict-ancestor restore buffers instead of dropping
+    // (see 041: the ancestor relation can change when a
+    // later restore rewires a holder, so the verdict must
+    // not depend on delivery order). It never applies while
+    // the cycle would form, and the state is untouched.
+    ASSERT_FALSE(e.load(restore_log(3, 2, 1, 1, 1, "a")));
+    EXPECT_EQ(e.pending_count(), 1u);
     EXPECT_EQ(e.op_count(), 2u);
     EXPECT_EQ(dump(e), "{\"a\":{\"b\":{}}}");
 }

@@ -858,6 +858,17 @@ struct doc::impl {
         // since, so only a locally built op — hash still 0 —
         // is sealed here. tag_group re-seals the members it
         // rewrites.
+        if (!o.has_prev_hash && o.prev_lamport != 0) {
+            // A version-2 op whose predecessor landed after
+            // the ingest normalization ran: complete its
+            // chain link from the head it is about to extend.
+            const detail::chain_head head = chain_head_for(o.id.actor);
+            if (head.lamport == o.prev_lamport && head.hash != 0) {
+                o.prev_hash = head.hash;
+                o.has_prev_hash = true;
+                o.hash = 0;
+            }
+        }
         if (o.hash == 0) o.hash = detail::compute_op_hash(o);
         const detail::op_id id = o.id;
         const std::uint64_t hash = o.hash;
@@ -1570,17 +1581,21 @@ struct doc::impl {
         // nodes: recording an op anywhere but on top of its
         // actor's chain head would break the chain-prefix
         // property the state vector relies on. The predecessor
-        // must be the head exactly — lamport and, when both are
-        // known, hash. A predecessor above the head is a missing
-        // dependency (the op buffers); a predecessor below the
-        // head, or at the head's lamport with a different hash,
-        // is a fork: the stream already passed that point with
-        // a different op, so this op can never apply and is
-        // malformed. A chained op naming no predecessor (an
-        // actor's first op, or a re-saved legacy op) applies
-        // only above the head; a snapshot exchange repairs the
-        // divergence if such an op was in fact forged (see
-        // save_incremental's ancestor walk). Unchained legacy
+        // must be the head exactly — lamport and, when the
+        // head's hash is known and the op carries one, hash. A
+        // predecessor above the head is a missing dependency
+        // (the op buffers); a predecessor below the head, or at
+        // the head's lamport with a different (or unnamed, on a
+        // hash-carrying record) hash, is a fork: the stream
+        // already passed that point with a different op, so
+        // this op can never apply and is malformed. A chained
+        // op naming no predecessor is an actor's first op and
+        // applies only when the actor is unseen (head lamport
+        // 0): above a nonzero head it would jump the watermark
+        // over ops this doc never applied, and the state vector
+        // would claim coverage the state does not have — two
+        // docs that both took the jump would report equal
+        // vectors over different states. Unchained legacy
         // ops (version 1 logs carry no predecessor) skip the
         // check entirely: they have no chain position to verify,
         // and every replica treats the same legacy stream the
@@ -1605,13 +1620,14 @@ struct doc::impl {
                 if (ov != nullptr && ov->chain_lamport != 0)
                     head = {ov->chain_lamport, ov->chain_hash};
                 if (o.prev_lamport == 0) {
-                    if (o.id.lamport <= head.lamport)
+                    if (head.lamport != 0)
                         return make_error_code(errc::invalid_argument);
                 } else if (o.prev_lamport > head.lamport) {
                     return make_error_code(errc::not_found);
-                } else if (o.prev_lamport < head.lamport) {
+                } else if (o.prev_lamport < head.lamport ||
+                           o.id.lamport <= head.lamport) {
                     return make_error_code(errc::invalid_argument);
-                } else if (o.prev_hash != 0 && head.hash != 0 &&
+                } else if (o.has_prev_hash && head.hash != 0 &&
                            o.prev_hash != head.hash) {
                     return make_error_code(errc::invalid_argument);
                 }
@@ -1821,8 +1837,7 @@ struct doc::impl {
                                     ? 0
                                     : fit->second.lamport;
                             if (el->id.lamport > frontier &&
-                                (o.data.tag != el->scalar.tag ||
-                                 o.data.scalar != el->scalar.scalar))
+                                !detail::payload_equal(o.data, el->scalar))
                                 return make_error_code(
                                     errc::invalid_argument);
                         }
@@ -1854,10 +1869,10 @@ struct doc::impl {
                 if (node != nullptr) {
                     const auto* entry = node->entries.find(o.key);
                     if (entry != nullptr && entry->removed &&
-                        entry->child == nullptr && entry->husk) {
+                        entry->child == nullptr && entry->husk &&
+                        o.target == entry->husk_id) {
                         detail::node::kind husk_kind;
-                        if (o.target != entry->husk_id ||
-                            !node_kind_for_tag(o.data.tag, husk_kind) ||
+                        if (!node_kind_for_tag(o.data.tag, husk_kind) ||
                             (entry->scalar.tag !=
                                  detail::payload_tag::null &&
                              entry->scalar.tag != o.data.tag))
@@ -1865,6 +1880,11 @@ struct doc::impl {
                                 errc::invalid_argument);
                         return std::error_code{};
                     }
+                    // A husk naming a different node is local
+                    // compact() state, not a verdict on this
+                    // restore: fall through to the general
+                    // checks, which reach the same answer on
+                    // peers that never compacted.
                 }
                 // The child must exist (in the real table or the
                 // overlay): a restore names a node an earlier op
@@ -1891,8 +1911,21 @@ struct doc::impl {
                 // and runs it.
                 for (detail::node* n = node; n != nullptr;
                      n = n->holder_node) {
-                    if (n->id == o.target)
-                        return make_error_code(errc::invalid_argument);
+                    if (n->id == o.target) {
+                        // Restoring a node into itself or
+                        // restoring the root can never apply.
+                        // A strict ancestor may stop being one
+                        // when a later restore rewires a holder
+                        // on the chain, so that case buffers
+                        // instead of dropping: every peer
+                        // reaches the same verdict once the
+                        // same ops have applied.
+                        if (o.target == node->id ||
+                            o.target == detail::k_root_id)
+                            return make_error_code(
+                                errc::invalid_argument);
+                        return make_error_code(errc::not_found);
+                    }
                 }
                 // A restore must not steal a node another holder
                 // still points at: the node would render under
@@ -1913,13 +1946,18 @@ struct doc::impl {
                         if (entry != nullptr && entry->child == child &&
                             !(old == node &&
                               child->holder_key == o.key))
-                            return make_error_code(errc::invalid_argument);
+                            // Still held elsewhere: the op that
+                            // displaces it may not have applied
+                            // yet, so buffer rather than drop —
+                            // dropping here made the verdict
+                            // depend on delivery order.
+                            return make_error_code(errc::not_found);
                     } else if (old->type == detail::node::kind::list ||
                                old->type == detail::node::kind::text) {
                         detail::node::list_element* el =
                             child->holder_element;
                         if (el != nullptr && el->child == child)
-                            return make_error_code(errc::invalid_argument);
+                            return make_error_code(errc::not_found);
                     }
                 }
                 return std::error_code{};
@@ -2072,8 +2110,7 @@ struct doc::impl {
                     const bool same_scalar =
                         was_visible && child == nullptr &&
                         entry.child == nullptr &&
-                        entry.scalar.tag == o.data.tag &&
-                        entry.scalar.scalar == o.data.scalar;
+                        detail::payload_equal(entry.scalar, o.data);
                     // Replacing or healing a link that held a node
                     // breaks that node's verified chain; a put
                     // into a fresh or scalar entry breaks nothing.
@@ -2936,6 +2973,58 @@ struct doc::impl {
     // have applied).
     std::error_code ingest_ops(std::vector<detail::op>& ops) {
         dropped_malformed_ = false;
+        // Normalize wire-version-2 ops: they decode without a
+        // prev_hash, so backfill it from the predecessor's
+        // hash wherever that is known — the log, pending,
+        // this batch, or the pruned frontier's head — and
+        // recompute the op hash over the completed record.
+        // Every doc holding the same predecessor computes the
+        // same backfill, so identity comparisons below compare
+        // like with like, and a re-saved stream carries the
+        // full hash chain. An op whose predecessor is still
+        // unknown keeps its decoded hash and normalizes on a
+        // later ingest, once the predecessor lands.
+        {
+            std::unordered_map<detail::op_id, std::uint64_t,
+                               detail::op_id_hash>
+                hashes;
+            log_.for_each([&](const detail::op& o) {
+                hashes.emplace(o.id, o.hash);
+            });
+            for (const detail::op& p : pending_)
+                hashes.emplace(p.id, p.hash);
+            for (const detail::op& o : ops) hashes.emplace(o.id, o.hash);
+            const auto normalize = [&](detail::op& o) {
+                if (o.has_prev_hash || !o.chained) return false;
+                if (o.prev_lamport == 0) {
+                    o.has_prev_hash = true;
+                    return true;
+                }
+                std::uint64_t prev_hash = 0;
+                const auto hit = hashes.find(
+                    detail::op_id{o.prev_lamport, o.id.actor});
+                if (hit != hashes.end()) {
+                    prev_hash = hit->second;
+                } else {
+                    const auto fit = pruned_frontier_.find(o.id.actor);
+                    if (fit != pruned_frontier_.end() &&
+                        fit->second.lamport == o.prev_lamport)
+                        prev_hash = fit->second.hash;
+                }
+                if (prev_hash == 0) return false;
+                o.prev_hash = prev_hash;
+                o.hash = detail::compute_op_hash(o);
+                o.has_prev_hash = true;
+                hashes[o.id] = o.hash;
+                return true;
+            };
+            bool changed = true;
+            while (changed) {
+                changed = false;
+                for (detail::op& o : ops) changed |= normalize(o);
+                for (detail::op& p : pending_) changed |= normalize(p);
+            }
+        }
         // Identity pre-scan: an op id names one op forever, so
         // the same id with a different hash — in the log, in
         // pending, or at the pruned frontier's head — means the

@@ -272,7 +272,10 @@ TEST(HuskScalarSmuggle, LegitHuskMaterializationStillWorks) {
     ASSERT_FALSE(t2.put(keys({"a"}), "y", value(std::int64_t{2})));
     EXPECT_EQ(dump_of(t2), "{\"a\":{\"x\":1,\"y\":2}}");
     // But a restore naming the wrong node id for that husk is not
-    // the husk's restore: it must not materialize a node.
+    // the husk's restore: it must not materialize a node. The
+    // husk is local compact() state, so the verdict comes from
+    // the general checks (see 041): the named node does not
+    // exist here, the restore buffers, and nothing materializes.
     doc t3(6);
     ASSERT_FALSE(t3.load_snapshot(snapshot_of(s2)));
     auto rs3 = hdr(1);
@@ -281,7 +284,8 @@ TEST(HuskScalarSmuggle, LegitHuskMaterializationStillWorks) {
     keyb(rs3, "a");
     oid(rs3, 99, 5);  // target: not the husked node
     rs3.push_back(5);  // tag map
-    EXPECT_EQ(t3.load(rs3), make_error_code(errc::bad_data));
+    ASSERT_FALSE(t3.load(rs3));
+    EXPECT_EQ(t3.pending_count(), 1u);
     EXPECT_EQ(dump_of(t3), "{}");
     EXPECT_EQ(t3.op_count(), 0u);
 }

@@ -64,7 +64,18 @@ struct value {
                k == kind::real || k == kind::string;
     }
 
-    bool operator==(const value&) const = default;
+    // Data equality: two reals compare equal when both are
+    // NaN (a NaN read back from a peer is the same datum,
+    // not a different one), so equality is total — every
+    // value equals itself, NaN included.
+    bool operator==(const value& other) const {
+        if (data.index() != other.data.index()) return false;
+        if (const double* a = std::get_if<double>(&data)) {
+            const double b = std::get<double>(other.data);
+            return *a == b || (*a != *a && b != b);
+        }
+        return data == other.data;
+    }
 };
 
 }  // namespace crdt
