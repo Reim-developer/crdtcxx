@@ -11,6 +11,7 @@
 #include <cstring>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <string_view>
 #include <type_traits>
@@ -464,6 +465,18 @@ struct patch {
 // after remove). No nested transactions: begin_transaction() while
 // one is open returns a transaction whose every method returns
 // errc::transaction_open.
+//
+// Staging calls chain: each returns a tx_chain that converts
+// to the staging call's std::error_code, so existing code
+// (`if (tx.put(...))`, `std::error_code ec = tx.put(...)`)
+// keeps working, and `tx.put(...).put(...).commit()` reads
+// as one expression. The first staging failure poisons the
+// transaction: later staging calls stage nothing and report
+// that first error, and commit() applies nothing and
+// returns it. A chain therefore never applies a prefix of
+// itself past a failure.
+class tx_chain;
+
 class transaction {
 public:
     transaction(transaction&&) noexcept;
@@ -474,25 +487,25 @@ public:
     transaction& operator=(const transaction&) = delete;
 
     // -- staging: same methods as doc, staging instead of applying --
-    [[nodiscard]] std::error_code put(const path& parent, const std::string& key,
+    [[nodiscard]] tx_chain put(const path& parent, const std::string& key,
                         const value& scalar);
-    [[nodiscard]] std::error_code put_counter(const path& parent, const std::string& key);
-    [[nodiscard]] std::error_code make_map(const path& parent, const std::string& key);
-    [[nodiscard]] std::error_code make_list(const path& parent, const std::string& key);
-    [[nodiscard]] std::error_code make_text(const path& parent, const std::string& key);
-    [[nodiscard]] std::error_code insert(const path& parent, std::size_t index,
+    [[nodiscard]] tx_chain put_counter(const path& parent, const std::string& key);
+    [[nodiscard]] tx_chain make_map(const path& parent, const std::string& key);
+    [[nodiscard]] tx_chain make_list(const path& parent, const std::string& key);
+    [[nodiscard]] tx_chain make_text(const path& parent, const std::string& key);
+    [[nodiscard]] tx_chain insert(const path& parent, std::size_t index,
                            const value& scalar);
-    [[nodiscard]] std::error_code insert_counter(const path& parent, std::size_t index);
-    [[nodiscard]] std::error_code make_map_at(const path& parent, std::size_t index);
-    [[nodiscard]] std::error_code make_list_at(const path& parent, std::size_t index);
-    [[nodiscard]] std::error_code make_text_at(const path& parent, std::size_t index);
-    [[nodiscard]] std::error_code move(const path& list, std::size_t from,
+    [[nodiscard]] tx_chain insert_counter(const path& parent, std::size_t index);
+    [[nodiscard]] tx_chain make_map_at(const path& parent, std::size_t index);
+    [[nodiscard]] tx_chain make_list_at(const path& parent, std::size_t index);
+    [[nodiscard]] tx_chain make_text_at(const path& parent, std::size_t index);
+    [[nodiscard]] tx_chain move(const path& list, std::size_t from,
                                        std::size_t to);
-    [[nodiscard]] std::error_code remove(const path& target);
-    [[nodiscard]] std::error_code increment(const path& target, std::int64_t delta);
-    [[nodiscard]] std::error_code insert_text(const path& target, std::size_t index,
+    [[nodiscard]] tx_chain remove(const path& target);
+    [[nodiscard]] tx_chain increment(const path& target, std::int64_t delta);
+    [[nodiscard]] tx_chain insert_text(const path& target, std::size_t index,
                                 std::string_view text);
-    [[nodiscard]] std::error_code delete_text(const path& target, std::size_t index,
+    [[nodiscard]] tx_chain delete_text(const path& target, std::size_t index,
                                 std::size_t length);
 
     // Apply all staged ops as one atomic group. On any failure nothing
@@ -504,7 +517,87 @@ private:
     struct impl;
     std::unique_ptr<impl> impl_;
     transaction();
+    // Record a staging result: the first failure poisons
+    // the transaction and is what later staging calls and
+    // commit() report.
+    std::error_code record_staging(std::error_code ec) noexcept;
     friend class detail::doc_core;
+    friend class tx_chain;
+};
+
+// The return of a transaction staging call: carries the
+// call's error_code and the transaction, so staging calls
+// chain. Converts implicitly to std::error_code (the
+// pre-chaining return type) and contextually to bool, so
+// `if (tx.put(...))` and error_code assignments behave as
+// they did when staging returned error_code directly.
+class tx_chain {
+public:
+    tx_chain put(const path& parent, const std::string& key,
+                 const value& scalar) {
+        return tx_->put(parent, key, scalar);
+    }
+    tx_chain put_counter(const path& parent, const std::string& key) {
+        return tx_->put_counter(parent, key);
+    }
+    tx_chain make_map(const path& parent, const std::string& key) {
+        return tx_->make_map(parent, key);
+    }
+    tx_chain make_list(const path& parent, const std::string& key) {
+        return tx_->make_list(parent, key);
+    }
+    tx_chain make_text(const path& parent, const std::string& key) {
+        return tx_->make_text(parent, key);
+    }
+    tx_chain insert(const path& parent, std::size_t index,
+                    const value& scalar) {
+        return tx_->insert(parent, index, scalar);
+    }
+    tx_chain insert_counter(const path& parent, std::size_t index) {
+        return tx_->insert_counter(parent, index);
+    }
+    tx_chain make_map_at(const path& parent, std::size_t index) {
+        return tx_->make_map_at(parent, index);
+    }
+    tx_chain make_list_at(const path& parent, std::size_t index) {
+        return tx_->make_list_at(parent, index);
+    }
+    tx_chain make_text_at(const path& parent, std::size_t index) {
+        return tx_->make_text_at(parent, index);
+    }
+    tx_chain move(const path& list, std::size_t from, std::size_t to) {
+        return tx_->move(list, from, to);
+    }
+    tx_chain remove(const path& target) { return tx_->remove(target); }
+    tx_chain increment(const path& target, std::int64_t delta) {
+        return tx_->increment(target, delta);
+    }
+    tx_chain insert_text(const path& target, std::size_t index,
+                         std::string_view text) {
+        return tx_->insert_text(target, index, text);
+    }
+    tx_chain delete_text(const path& target, std::size_t index,
+                         std::size_t length) {
+        return tx_->delete_text(target, index, length);
+    }
+
+    // Commit the transaction (see transaction::commit).
+    [[nodiscard]] std::error_code commit() { return tx_->commit(); }
+
+    // The staging call's error (the transaction's first
+    // staging error, once poisoned).
+    std::error_code error() const noexcept { return ec_; }
+    operator std::error_code() const noexcept { return ec_; }
+    explicit operator bool() const noexcept {
+        return static_cast<bool>(ec_);
+    }
+
+private:
+    transaction* tx_;
+    std::error_code ec_;
+    tx_chain(transaction& tx, std::error_code ec) noexcept
+        : tx_(&tx), ec_(ec) {}
+    friend class transaction;
 };
 
 // A CRDT document: a JSON-like tree (maps, ordered lists, scalars,
@@ -764,6 +857,144 @@ private:
 
 class sync_session;
 
+template <class Alloc>
+class basic_doc;
+template <class Alloc>
+class basic_sync_doc;
+
+// A fluent builder over a doc's mutating methods, from
+// basic_doc::edit() (or basic_sync_doc::edit(), which locks
+// per call). Each method applies immediately, exactly like
+// the doc method it mirrors, and returns the editor for
+// chaining. The first failure is recorded: later calls
+// apply nothing, and done() returns that first error — a
+// chain never applies a prefix of itself past a failure,
+// and the error is never hidden.
+//
+// The editor is a facade, not a transaction: ops apply one
+// by one as the chain runs, undo grouping stays with
+// explicit transactions, and calling doc methods directly
+// while an editor is alive is ordinary doc use. The editor
+// must not outlive its doc.
+class editor {
+public:
+    editor(editor&&) noexcept = default;
+    editor& operator=(editor&&) noexcept = default;
+    editor(const editor&) = delete;
+    editor& operator=(const editor&) = delete;
+
+    editor& put(const path& parent, const std::string& key,
+                const value& scalar) {
+        return step([&](detail::doc_core& d) {
+            return d.put(parent, key, scalar);
+        });
+    }
+    editor& put_counter(const path& parent, const std::string& key) {
+        return step([&](detail::doc_core& d) {
+            return d.put_counter(parent, key);
+        });
+    }
+    editor& make_map(const path& parent, const std::string& key) {
+        return step([&](detail::doc_core& d) {
+            return d.make_map(parent, key);
+        });
+    }
+    editor& make_list(const path& parent, const std::string& key) {
+        return step([&](detail::doc_core& d) {
+            return d.make_list(parent, key);
+        });
+    }
+    editor& make_text(const path& parent, const std::string& key) {
+        return step([&](detail::doc_core& d) {
+            return d.make_text(parent, key);
+        });
+    }
+    editor& insert(const path& parent, std::size_t index,
+                   const value& scalar) {
+        return step([&](detail::doc_core& d) {
+            return d.insert(parent, index, scalar);
+        });
+    }
+    editor& insert_counter(const path& parent, std::size_t index) {
+        return step([&](detail::doc_core& d) {
+            return d.insert_counter(parent, index);
+        });
+    }
+    editor& make_map_at(const path& parent, std::size_t index) {
+        return step([&](detail::doc_core& d) {
+            return d.make_map_at(parent, index);
+        });
+    }
+    editor& make_list_at(const path& parent, std::size_t index) {
+        return step([&](detail::doc_core& d) {
+            return d.make_list_at(parent, index);
+        });
+    }
+    editor& make_text_at(const path& parent, std::size_t index) {
+        return step([&](detail::doc_core& d) {
+            return d.make_text_at(parent, index);
+        });
+    }
+    editor& insert_text(const path& target, std::size_t index,
+                        std::string_view text) {
+        return step([&](detail::doc_core& d) {
+            return d.insert_text(target, index, text);
+        });
+    }
+    editor& delete_text(const path& target, std::size_t index,
+                        std::size_t length) {
+        return step([&](detail::doc_core& d) {
+            return d.delete_text(target, index, length);
+        });
+    }
+    editor& remove(const path& target) {
+        return step(
+            [&](detail::doc_core& d) { return d.remove(target); });
+    }
+    editor& increment(const path& target, std::int64_t delta) {
+        return step([&](detail::doc_core& d) {
+            return d.increment(target, delta);
+        });
+    }
+    editor& move(const path& list, std::size_t from, std::size_t to) {
+        return step([&](detail::doc_core& d) {
+            return d.move(list, from, to);
+        });
+    }
+
+    // The first error the chain hit, or success if every
+    // call applied. Calls after the first error applied
+    // nothing.
+    [[nodiscard]] std::error_code done() const noexcept { return err_; }
+    // The recorded error so far, without ending the chain.
+    std::error_code error() const noexcept { return err_; }
+
+private:
+    detail::doc_core* core_ = nullptr;
+    std::mutex* mutex_ = nullptr;  // a sync_doc's, when built on one
+    std::error_code err_;
+
+    editor(detail::doc_core& core, std::mutex* mutex) noexcept
+        : core_(&core), mutex_(mutex) {}
+
+    template <class F>
+    editor& step(F&& f) {
+        if (err_ || core_ == nullptr) return *this;
+        if (mutex_ != nullptr) {
+            std::lock_guard<std::mutex> guard(*mutex_);
+            err_ = f(*core_);
+        } else {
+            err_ = f(*core_);
+        }
+        return *this;
+    }
+
+    template <class Alloc>
+    friend class basic_doc;
+    template <class Alloc>
+    friend class basic_sync_doc;
+};
+
 // A doc whose bulk storage (arena blocks, op-log blocks)
 // is allocated through Alloc instead of the global
 // allocator. The API is doc_core's, forwarded unchanged;
@@ -903,6 +1134,10 @@ public:
 
     transaction begin_transaction() { return core_.begin_transaction(); }
 
+    // A fluent builder over this doc's mutating methods
+    // (see editor). The editor must not outlive the doc.
+    editor edit() { return editor(core_, nullptr); }
+
     [[nodiscard]] std::error_code undo() { return core_.undo(); }
     [[nodiscard]] std::error_code redo() { return core_.redo(); }
     bool can_undo() const noexcept { return core_.can_undo(); }
@@ -957,6 +1192,8 @@ private:
     detail::doc_core core_;
 
     friend class sync_session;
+    template <class A>
+    friend class basic_sync_doc;
 };
 
 // The default-allocator doc.

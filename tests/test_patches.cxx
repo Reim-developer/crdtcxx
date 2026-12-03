@@ -666,6 +666,7 @@ void do_random_tx(crdt::doc& d, std::mt19937_64& rng) {
     slots s;
     collect(root, {}, s);
     auto tx = d.begin_transaction();
+    std::error_code poison;
     const int count = 2 + static_cast<int>(rng() % 3);  // 2..4
     for (int i = 0; i < count; ++i) {
         const int action = static_cast<int>(rng() % 8);
@@ -718,8 +719,8 @@ void do_random_tx(crdt::doc& d, std::mt19937_64& rng) {
             }
             case 6: {
                 // Type into a text node (or create one). On a plain
-                // scalar this is a type error — the op just does not
-                // join the transaction.
+                // scalar this is a type error — it poisons the
+                // transaction (handled below).
                 if (s.strings.empty()) {
                     const crdt::path& parent =
                         s.maps[pick(rng, s.maps.size())];
@@ -751,11 +752,16 @@ void do_random_tx(crdt::doc& d, std::mt19937_64& rng) {
                 break;
             }
         }
-        // A staging failure just means this op does not join the
-        // transaction; the rest still stage.
-        (void)ec;
+        // A staging failure poisons the transaction: the
+        // rest stage nothing and commit applies nothing.
+        if (!poison && ec) poison = ec;
     }
-    ASSERT_FALSE(tx.commit());
+    const std::error_code cec = tx.commit();
+    if (poison) {
+        EXPECT_EQ(cec, poison);
+    } else {
+        ASSERT_FALSE(cec);
+    }
 }
 
 void do_random_op(crdt::doc& d, std::mt19937_64& rng) {

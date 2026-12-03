@@ -210,19 +210,23 @@ TEST(Transaction, GroupOf100Ops) {
     EXPECT_EQ(peer.pending_count(), 0u);
 }
 
-TEST(Transaction, StagingFailureRecordsNothing) {
+TEST(Transaction, StagingFailurePoisonsTransaction) {
     crdt::doc d = seeded_doc(1);
     auto tx = d.begin_transaction();
     ASSERT_FALSE(tx.put({}, "a", crdt::value{std::int64_t{1}}));
-    // A staging call that fails (bad path) records no intent...
-    EXPECT_TRUE(tx.put(k("missing"), "b", crdt::value{std::int64_t{2}}));
-    // ...and a staging call that creates no op (empty insert)
-    // records nothing either.
-    ASSERT_FALSE(tx.insert_text(k("l"), 0, ""));
-    ASSERT_FALSE(tx.put({}, "d", crdt::value{std::int64_t{3}}));
-    ASSERT_FALSE(tx.commit());
-    EXPECT_EQ(d.op_count(), 5u);  // 3 seeded + a + d
-    EXPECT_EQ(dump_of(d), R"({"a":1,"c":counter(0),"d":3,"l":["x"]})");
+    // A staging call that fails (bad path) poisons the
+    // transaction: later staging calls stage nothing and
+    // report the first error...
+    const std::error_code bad =
+        tx.put(k("missing"), "b", crdt::value{std::int64_t{2}});
+    EXPECT_TRUE(is_err(bad, crdt::errc::not_found));
+    EXPECT_EQ(tx.insert_text(k("l"), 0, "").error(), bad);
+    EXPECT_EQ(tx.put({}, "d", crdt::value{std::int64_t{3}}).error(),
+              bad);
+    // ...and commit applies nothing, returning that error.
+    EXPECT_EQ(tx.commit(), bad);
+    EXPECT_EQ(d.op_count(), 3u);  // the seeded ops only
+    EXPECT_EQ(dump_of(d), R"({"c":counter(0),"l":["x"]})");
 }
 
 TEST(Transaction, OneOpTransactionIsPlainOp) {

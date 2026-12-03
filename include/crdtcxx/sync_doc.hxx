@@ -30,6 +30,8 @@ namespace crdt {
 // the raw doc); inside it, use the doc it hands you, not this
 // sync_doc's methods.
 
+class sync_tx_chain;
+
 class sync_transaction {
 public:
     sync_transaction(transaction tx, std::unique_lock<std::mutex> lock)
@@ -40,55 +42,27 @@ public:
     sync_transaction(sync_transaction&&) = default;
     sync_transaction& operator=(sync_transaction&&) = default;
 
-    [[nodiscard]] std::error_code put(const path& parent, const std::string& key,
-                        const value& scalar) {
-        return tx_.put(parent, key, scalar);
-    }
-    [[nodiscard]] std::error_code put_counter(const path& parent,
-                                const std::string& key) {
-        return tx_.put_counter(parent, key);
-    }
-    [[nodiscard]] std::error_code make_map(const path& parent, const std::string& key) {
-        return tx_.make_map(parent, key);
-    }
-    [[nodiscard]] std::error_code make_list(const path& parent, const std::string& key) {
-        return tx_.make_list(parent, key);
-    }
-    [[nodiscard]] std::error_code make_text(const path& parent, const std::string& key) {
-        return tx_.make_text(parent, key);
-    }
-    [[nodiscard]] std::error_code insert(const path& parent, std::size_t index,
-                           const value& scalar) {
-        return tx_.insert(parent, index, scalar);
-    }
-    [[nodiscard]] std::error_code insert_counter(const path& parent, std::size_t index) {
-        return tx_.insert_counter(parent, index);
-    }
-    [[nodiscard]] std::error_code make_map_at(const path& parent, std::size_t index) {
-        return tx_.make_map_at(parent, index);
-    }
-    [[nodiscard]] std::error_code make_list_at(const path& parent, std::size_t index) {
-        return tx_.make_list_at(parent, index);
-    }
-    [[nodiscard]] std::error_code make_text_at(const path& parent, std::size_t index) {
-        return tx_.make_text_at(parent, index);
-    }
-    [[nodiscard]] std::error_code move(const path& list, std::size_t from,
-                                       std::size_t to) {
-        return tx_.move(list, from, to);
-    }
-    [[nodiscard]] std::error_code remove(const path& target) { return tx_.remove(target); }
-    [[nodiscard]] std::error_code increment(const path& target, std::int64_t delta) {
-        return tx_.increment(target, delta);
-    }
-    [[nodiscard]] std::error_code insert_text(const path& target, std::size_t index,
-                                std::string_view text) {
-        return tx_.insert_text(target, index, text);
-    }
-    [[nodiscard]] std::error_code delete_text(const path& target, std::size_t index,
-                                std::size_t length) {
-        return tx_.delete_text(target, index, length);
-    }
+    [[nodiscard]] sync_tx_chain put(const path& parent, const std::string& key,
+                        const value& scalar);
+    [[nodiscard]] sync_tx_chain put_counter(const path& parent,
+                                const std::string& key);
+    [[nodiscard]] sync_tx_chain make_map(const path& parent, const std::string& key);
+    [[nodiscard]] sync_tx_chain make_list(const path& parent, const std::string& key);
+    [[nodiscard]] sync_tx_chain make_text(const path& parent, const std::string& key);
+    [[nodiscard]] sync_tx_chain insert(const path& parent, std::size_t index,
+                           const value& scalar);
+    [[nodiscard]] sync_tx_chain insert_counter(const path& parent, std::size_t index);
+    [[nodiscard]] sync_tx_chain make_map_at(const path& parent, std::size_t index);
+    [[nodiscard]] sync_tx_chain make_list_at(const path& parent, std::size_t index);
+    [[nodiscard]] sync_tx_chain make_text_at(const path& parent, std::size_t index);
+    [[nodiscard]] sync_tx_chain move(const path& list, std::size_t from,
+                                       std::size_t to);
+    [[nodiscard]] sync_tx_chain remove(const path& target);
+    [[nodiscard]] sync_tx_chain increment(const path& target, std::int64_t delta);
+    [[nodiscard]] sync_tx_chain insert_text(const path& target, std::size_t index,
+                                std::string_view text);
+    [[nodiscard]] sync_tx_chain delete_text(const path& target, std::size_t index,
+                                std::size_t length);
     // Commit, then release the lock. Either way the transaction
     // is closed afterwards, as with transaction::commit.
     [[nodiscard]] std::error_code commit() {
@@ -100,7 +74,134 @@ public:
 private:
     transaction tx_;
     std::unique_lock<std::mutex> lock_;
+    friend class sync_tx_chain;
 };
+
+// The return of a sync_transaction staging call; the
+// sync_doc counterpart of tx_chain, with the same
+// conversion behavior. commit() commits and releases the
+// sync_transaction's lock.
+class sync_tx_chain {
+public:
+    sync_tx_chain put(const path& parent, const std::string& key,
+                      const value& scalar) {
+        return tx_->put(parent, key, scalar);
+    }
+    sync_tx_chain put_counter(const path& parent,
+                              const std::string& key) {
+        return tx_->put_counter(parent, key);
+    }
+    sync_tx_chain make_map(const path& parent, const std::string& key) {
+        return tx_->make_map(parent, key);
+    }
+    sync_tx_chain make_list(const path& parent, const std::string& key) {
+        return tx_->make_list(parent, key);
+    }
+    sync_tx_chain make_text(const path& parent, const std::string& key) {
+        return tx_->make_text(parent, key);
+    }
+    sync_tx_chain insert(const path& parent, std::size_t index,
+                         const value& scalar) {
+        return tx_->insert(parent, index, scalar);
+    }
+    sync_tx_chain insert_counter(const path& parent, std::size_t index) {
+        return tx_->insert_counter(parent, index);
+    }
+    sync_tx_chain make_map_at(const path& parent, std::size_t index) {
+        return tx_->make_map_at(parent, index);
+    }
+    sync_tx_chain make_list_at(const path& parent, std::size_t index) {
+        return tx_->make_list_at(parent, index);
+    }
+    sync_tx_chain make_text_at(const path& parent, std::size_t index) {
+        return tx_->make_text_at(parent, index);
+    }
+    sync_tx_chain move(const path& list, std::size_t from,
+                       std::size_t to) {
+        return tx_->move(list, from, to);
+    }
+    sync_tx_chain remove(const path& target) {
+        return tx_->remove(target);
+    }
+    sync_tx_chain increment(const path& target, std::int64_t delta) {
+        return tx_->increment(target, delta);
+    }
+    sync_tx_chain insert_text(const path& target, std::size_t index,
+                              std::string_view text) {
+        return tx_->insert_text(target, index, text);
+    }
+    sync_tx_chain delete_text(const path& target, std::size_t index,
+                              std::size_t length) {
+        return tx_->delete_text(target, index, length);
+    }
+
+    [[nodiscard]] std::error_code commit() { return tx_->commit(); }
+
+    std::error_code error() const noexcept { return ec_; }
+    operator std::error_code() const noexcept { return ec_; }
+    explicit operator bool() const noexcept {
+        return static_cast<bool>(ec_);
+    }
+
+private:
+    sync_transaction* tx_;
+    std::error_code ec_;
+    sync_tx_chain(sync_transaction& tx, std::error_code ec) noexcept
+        : tx_(&tx), ec_(ec) {}
+    friend class sync_transaction;
+};
+
+inline sync_tx_chain sync_transaction::put(const path& parent, const std::string& key,
+                        const value& scalar) {
+    return sync_tx_chain(*this, tx_.put(parent, key, scalar));
+}
+inline sync_tx_chain sync_transaction::put_counter(const path& parent,
+                                const std::string& key) {
+    return sync_tx_chain(*this, tx_.put_counter(parent, key));
+}
+inline sync_tx_chain sync_transaction::make_map(const path& parent, const std::string& key) {
+    return sync_tx_chain(*this, tx_.make_map(parent, key));
+}
+inline sync_tx_chain sync_transaction::make_list(const path& parent, const std::string& key) {
+    return sync_tx_chain(*this, tx_.make_list(parent, key));
+}
+inline sync_tx_chain sync_transaction::make_text(const path& parent, const std::string& key) {
+    return sync_tx_chain(*this, tx_.make_text(parent, key));
+}
+inline sync_tx_chain sync_transaction::insert(const path& parent, std::size_t index,
+                           const value& scalar) {
+    return sync_tx_chain(*this, tx_.insert(parent, index, scalar));
+}
+inline sync_tx_chain sync_transaction::insert_counter(const path& parent, std::size_t index) {
+    return sync_tx_chain(*this, tx_.insert_counter(parent, index));
+}
+inline sync_tx_chain sync_transaction::make_map_at(const path& parent, std::size_t index) {
+    return sync_tx_chain(*this, tx_.make_map_at(parent, index));
+}
+inline sync_tx_chain sync_transaction::make_list_at(const path& parent, std::size_t index) {
+    return sync_tx_chain(*this, tx_.make_list_at(parent, index));
+}
+inline sync_tx_chain sync_transaction::make_text_at(const path& parent, std::size_t index) {
+    return sync_tx_chain(*this, tx_.make_text_at(parent, index));
+}
+inline sync_tx_chain sync_transaction::move(const path& list, std::size_t from,
+                                       std::size_t to) {
+    return sync_tx_chain(*this, tx_.move(list, from, to));
+}
+inline sync_tx_chain sync_transaction::increment(const path& target, std::int64_t delta) {
+    return sync_tx_chain(*this, tx_.increment(target, delta));
+}
+inline sync_tx_chain sync_transaction::insert_text(const path& target, std::size_t index,
+                                std::string_view text) {
+    return sync_tx_chain(*this, tx_.insert_text(target, index, text));
+}
+inline sync_tx_chain sync_transaction::delete_text(const path& target, std::size_t index,
+                                std::size_t length) {
+    return sync_tx_chain(*this, tx_.delete_text(target, index, length));
+}
+inline sync_tx_chain sync_transaction::remove(const path& target) {
+    return sync_tx_chain(*this, tx_.remove(target));
+}
 
 template <class Alloc = std::allocator<std::byte>>
 class basic_sync_doc {
@@ -224,6 +325,10 @@ public:
 
     // The returned transaction holds this doc's lock until it
     // commits or is destroyed.
+    // A fluent builder over this doc's mutating methods
+    // (see editor), locking per call.
+    editor edit() { return editor(doc_.core_, &mutex_); }
+
     sync_transaction begin_transaction() {
         std::unique_lock<std::mutex> lock(mutex_);
         return sync_transaction(doc_.begin_transaction(), std::move(lock));

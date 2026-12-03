@@ -60,52 +60,69 @@ public:
     checked_transaction(checked_transaction&&) = default;
     checked_transaction& operator=(checked_transaction&&) = default;
 
-    void put(const path& parent, const std::string& key,
+    checked_transaction& put(const path& parent, const std::string& key,
              const value& scalar) {
         must(tx_.put(parent, key, scalar));
+        return *this;
     }
-    void put_counter(const path& parent, const std::string& key) {
+    checked_transaction& put_counter(const path& parent, const std::string& key) {
         must(tx_.put_counter(parent, key));
+        return *this;
     }
-    void make_map(const path& parent, const std::string& key) {
+    checked_transaction& make_map(const path& parent, const std::string& key) {
         must(tx_.make_map(parent, key));
+        return *this;
     }
-    void make_list(const path& parent, const std::string& key) {
+    checked_transaction& make_list(const path& parent, const std::string& key) {
         must(tx_.make_list(parent, key));
+        return *this;
     }
-    void make_text(const path& parent, const std::string& key) {
+    checked_transaction& make_text(const path& parent, const std::string& key) {
         must(tx_.make_text(parent, key));
+        return *this;
     }
-    void insert(const path& parent, std::size_t index,
+    checked_transaction& insert(const path& parent, std::size_t index,
                 const value& scalar) {
         must(tx_.insert(parent, index, scalar));
+        return *this;
     }
-    void insert_counter(const path& parent, std::size_t index) {
+    checked_transaction& insert_counter(const path& parent, std::size_t index) {
         must(tx_.insert_counter(parent, index));
+        return *this;
     }
-    void make_map_at(const path& parent, std::size_t index) {
+    checked_transaction& make_map_at(const path& parent, std::size_t index) {
         must(tx_.make_map_at(parent, index));
+        return *this;
     }
-    void make_list_at(const path& parent, std::size_t index) {
+    checked_transaction& make_list_at(const path& parent, std::size_t index) {
         must(tx_.make_list_at(parent, index));
+        return *this;
     }
-    void make_text_at(const path& parent, std::size_t index) {
+    checked_transaction& make_text_at(const path& parent, std::size_t index) {
         must(tx_.make_text_at(parent, index));
+        return *this;
     }
-    void move(const path& list, std::size_t from, std::size_t to) {
+    checked_transaction& move(const path& list, std::size_t from, std::size_t to) {
         must(tx_.move(list, from, to));
+        return *this;
     }
-    void remove(const path& target) { must(tx_.remove(target)); }
-    void increment(const path& target, std::int64_t delta) {
+    checked_transaction& remove(const path& target) {
+        must(tx_.remove(target));
+        return *this;
+    }
+    checked_transaction& increment(const path& target, std::int64_t delta) {
         must(tx_.increment(target, delta));
+        return *this;
     }
-    void insert_text(const path& target, std::size_t index,
+    checked_transaction& insert_text(const path& target, std::size_t index,
                      std::string_view text) {
         must(tx_.insert_text(target, index, text));
+        return *this;
     }
-    void delete_text(const path& target, std::size_t index,
+    checked_transaction& delete_text(const path& target, std::size_t index,
                      std::size_t length) {
         must(tx_.delete_text(target, index, length));
+        return *this;
     }
     void commit() { must(tx_.commit()); }
 
@@ -152,52 +169,66 @@ public:
         return doc_.pending_count();
     }
 
-    void put(const path& parent, const std::string& key,
+    basic_checked_doc& put(const path& parent, const std::string& key,
              const value& scalar) {
         must(doc_.put(parent, key, scalar));
+        return *this;
     }
-    void put_counter(const path& parent, const std::string& key) {
+    basic_checked_doc& put_counter(const path& parent, const std::string& key) {
         must(doc_.put_counter(parent, key));
+        return *this;
     }
-    void make_map(const path& parent, const std::string& key) {
+    basic_checked_doc& make_map(const path& parent, const std::string& key) {
         must(doc_.make_map(parent, key));
+        return *this;
     }
-    void make_list(const path& parent, const std::string& key) {
+    basic_checked_doc& make_list(const path& parent, const std::string& key) {
         must(doc_.make_list(parent, key));
+        return *this;
     }
-    void insert(const path& parent, std::size_t index,
+    basic_checked_doc& insert(const path& parent, std::size_t index,
                 const value& scalar) {
         must(doc_.insert(parent, index, scalar));
+        return *this;
     }
-    void insert_counter(const path& parent, std::size_t index) {
+    basic_checked_doc& insert_counter(const path& parent, std::size_t index) {
         must(doc_.insert_counter(parent, index));
+        return *this;
     }
-    void make_map_at(const path& parent, std::size_t index) {
+    basic_checked_doc& make_map_at(const path& parent, std::size_t index) {
         must(doc_.make_map_at(parent, index));
+        return *this;
     }
-    void make_list_at(const path& parent, std::size_t index) {
+    basic_checked_doc& make_list_at(const path& parent, std::size_t index) {
         must(doc_.make_list_at(parent, index));
+        return *this;
     }
-    void move(const path& list, std::size_t from, std::size_t to) {
+    basic_checked_doc& move(const path& list, std::size_t from, std::size_t to) {
         must(doc_.move(list, from, to));
+        return *this;
     }
-    void remove(const path& target) { must(doc_.remove(target)); }
-    void increment(const path& target, std::int64_t delta) {
+    basic_checked_doc& remove(const path& target) { must(doc_.remove(target)); }
+    basic_checked_doc& increment(const path& target, std::int64_t delta) {
         must(doc_.increment(target, delta));
+        return *this;
     }
-    void make_text(const path& parent, const std::string& key) {
+    basic_checked_doc& make_text(const path& parent, const std::string& key) {
         must(doc_.make_text(parent, key));
+        return *this;
     }
-    void make_text_at(const path& parent, std::size_t index) {
+    basic_checked_doc& make_text_at(const path& parent, std::size_t index) {
         must(doc_.make_text_at(parent, index));
+        return *this;
     }
-    void insert_text(const path& target, std::size_t index,
+    basic_checked_doc& insert_text(const path& target, std::size_t index,
                      std::string_view text) {
         must(doc_.insert_text(target, index, text));
+        return *this;
     }
-    void delete_text(const path& target, std::size_t index,
+    basic_checked_doc& delete_text(const path& target, std::size_t index,
                      std::size_t length) {
         must(doc_.delete_text(target, index, length));
+        return *this;
     }
 
     value get(const path& target) const {
@@ -215,8 +246,14 @@ public:
         return checked_transaction(doc_.begin_transaction());
     }
 
-    void undo() { must(doc_.undo()); }
-    void redo() { must(doc_.redo()); }
+    basic_checked_doc& undo() {
+        must(doc_.undo());
+        return *this;
+    }
+    basic_checked_doc& redo() {
+        must(doc_.redo());
+        return *this;
+    }
     bool can_undo() const noexcept { return doc_.can_undo(); }
     bool can_redo() const noexcept { return doc_.can_redo(); }
 
@@ -236,11 +273,13 @@ public:
         must(doc_.save_incremental(since, out));
         return out;
     }
-    void load(const std::uint8_t* data, std::size_t size) {
+    basic_checked_doc& load(const std::uint8_t* data, std::size_t size) {
         must(doc_.load(data, size));
+        return *this;
     }
-    void load(const std::vector<std::uint8_t>& bytes) {
+    basic_checked_doc& load(const std::vector<std::uint8_t>& bytes) {
         must(doc_.load(bytes));
+        return *this;
     }
 
     std::vector<std::uint8_t> snapshot() const {
@@ -248,15 +287,18 @@ public:
         must(doc_.snapshot(out));
         return out;
     }
-    void load_snapshot(const std::uint8_t* data, std::size_t size) {
+    basic_checked_doc& load_snapshot(const std::uint8_t* data, std::size_t size) {
         must(doc_.load_snapshot(data, size));
+        return *this;
     }
-    void load_snapshot(const std::vector<std::uint8_t>& bytes) {
+    basic_checked_doc& load_snapshot(const std::vector<std::uint8_t>& bytes) {
         must(doc_.load_snapshot(bytes));
+        return *this;
     }
-    void compact(
+    basic_checked_doc& compact(
         const crdt::state_vector& stable_frontier) {
         must(doc_.compact(stable_frontier));
+        return *this;
     }
 
     std::vector<patch> take_patches() {

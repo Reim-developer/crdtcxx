@@ -713,6 +713,53 @@ void BM_MapPutNewPool(benchmark::State& state) {
 }
 BENCHMARK(BM_MapPutNewPool)->Iterations(5)->Repetitions(3)->Unit(benchmark::kMicrosecond);
 
+// ---------------------------------------------------------------- fluent --
+
+// The same 100-op sequence written two ways: sequential doc
+// calls, and one editor chain. The editor is a facade over
+// the same calls, so the two must cost the same.
+void BM_SequentialOps100(benchmark::State& state) {
+    std::int64_t done = 0;
+    std::unique_ptr<crdt::doc> prev;
+    for (auto _ : state) {
+        state.PauseTiming();
+        prev.reset();
+        auto d = std::make_unique<crdt::doc>(1);
+        (void)d->make_list({}, "items");
+        state.ResumeTiming();
+        for (int i = 0; i < 100; ++i) {
+            if (d->insert({"items"}, static_cast<std::size_t>(i),
+                          crdt::value{static_cast<std::int64_t>(i)}))
+                state.SkipWithError("insert failed");
+        }
+        prev = std::move(d);
+        done += 100;
+    }
+    state.SetItemsProcessed(done);
+}
+BENCHMARK(BM_SequentialOps100)->Iterations(5)->Repetitions(3)->Unit(benchmark::kMicrosecond);
+
+void BM_FluentChain100(benchmark::State& state) {
+    std::int64_t done = 0;
+    std::unique_ptr<crdt::doc> prev;
+    for (auto _ : state) {
+        state.PauseTiming();
+        prev.reset();
+        auto d = std::make_unique<crdt::doc>(1);
+        (void)d->make_list({}, "items");
+        state.ResumeTiming();
+        auto ed = d->edit();
+        for (int i = 0; i < 100; ++i)
+            ed.insert({"items"}, static_cast<std::size_t>(i),
+                      crdt::value{static_cast<std::int64_t>(i)});
+        if (ed.done()) state.SkipWithError("chain failed");
+        prev = std::move(d);
+        done += 100;
+    }
+    state.SetItemsProcessed(done);
+}
+BENCHMARK(BM_FluentChain100)->Iterations(5)->Repetitions(3)->Unit(benchmark::kMicrosecond);
+
 // Session sync with a small delta: both sides hold the 100k-op
 // log, one adds 100 ops, sessions converge.
 void BM_SessionSyncDelta(benchmark::State& state) {

@@ -5932,6 +5932,7 @@ struct transaction::impl {
     std::unique_ptr<detail::doc_core> scratch;  // validation copy, built lazily on first stage
     std::vector<intent> intents;  // staged intents, in staging order
     std::error_code begin_error;  // set when begin failed (nested / no doc)
+    std::error_code poison;  // first staging failure; poisons the transaction
     bool closed = false;  // commit() called, or discarded
     std::uint64_t base_op_count = 0;  // owner's op count when the scratch was built
     std::uint64_t base_generation = 0;  // owner's generation then:
@@ -5966,12 +5967,15 @@ struct transaction::impl {
     // Stage one intent: validate it against the scratch (creating
     // the scratch if needed) and record it when it creates an op.
     // `apply` applies the intent's method to a doc. A staging call
-    // that fails, or that creates no op (an empty insert/delete),
-    // records nothing.
+    // that creates no op (an empty insert/delete) records
+    // nothing; a staging call that fails poisons the
+    // transaction (see record_staging), and commit() then
+    // applies nothing.
     template <typename F>
     std::error_code stage(intent&& in, F&& apply) {
         if (begin_error) return begin_error;
         if (closed) return make_error_code(errc::invalid_argument);
+        if (poison) return poison;
         if (const std::error_code ec = ensure_scratch(); ec) return ec;
         const std::size_t before = scratch->op_count();
         if (const std::error_code ec = apply(*scratch); ec) return ec;
@@ -5997,9 +6001,14 @@ transaction::~transaction() {
     if (impl_) impl_->close();  // discard: no commit, no effect
 }
 
-std::error_code transaction::put(const path& parent, const std::string& key,
+std::error_code transaction::record_staging(std::error_code ec) noexcept {
+    if (ec && impl_ && !impl_->poison) impl_->poison = ec;
+    return impl_ && impl_->poison ? impl_->poison : ec;
+}
+
+tx_chain transaction::put(const path& parent, const std::string& key,
                                 const value& scalar) {
-    return guard([&] {
+    return tx_chain(*this, record_staging(guard([&] {
         if (!impl_) return make_error_code(errc::invalid_argument);
         if (!scalar.is_scalar()) return make_error_code(errc::invalid_argument);
         intent in;
@@ -6010,12 +6019,12 @@ std::error_code transaction::put(const path& parent, const std::string& key,
         return impl_->stage(std::move(in), [&](detail::doc_core& d) {
             return d.put(parent, key, scalar);
         });
-    });
+    })));
 }
 
-std::error_code transaction::put_counter(const path& parent,
+tx_chain transaction::put_counter(const path& parent,
                                         const std::string& key) {
-    return guard([&] {
+    return tx_chain(*this, record_staging(guard([&] {
         if (!impl_) return make_error_code(errc::invalid_argument);
         intent in;
         in.k = intent::kind::put;
@@ -6024,12 +6033,12 @@ std::error_code transaction::put_counter(const path& parent,
         in.data.tag = detail::payload_tag::counter;
         return impl_->stage(std::move(in),
                             [&](detail::doc_core& d) { return d.put_counter(parent, key); });
-    });
+    })));
 }
 
-std::error_code transaction::make_map(const path& parent,
+tx_chain transaction::make_map(const path& parent,
                                       const std::string& key) {
-    return guard([&] {
+    return tx_chain(*this, record_staging(guard([&] {
         if (!impl_) return make_error_code(errc::invalid_argument);
         intent in;
         in.k = intent::kind::put;
@@ -6038,12 +6047,12 @@ std::error_code transaction::make_map(const path& parent,
         in.data.tag = detail::payload_tag::map;
         return impl_->stage(std::move(in),
                             [&](detail::doc_core& d) { return d.make_map(parent, key); });
-    });
+    })));
 }
 
-std::error_code transaction::make_list(const path& parent,
+tx_chain transaction::make_list(const path& parent,
                                        const std::string& key) {
-    return guard([&] {
+    return tx_chain(*this, record_staging(guard([&] {
         if (!impl_) return make_error_code(errc::invalid_argument);
         intent in;
         in.k = intent::kind::put;
@@ -6052,12 +6061,12 @@ std::error_code transaction::make_list(const path& parent,
         in.data.tag = detail::payload_tag::list;
         return impl_->stage(std::move(in),
                             [&](detail::doc_core& d) { return d.make_list(parent, key); });
-    });
+    })));
 }
 
-std::error_code transaction::make_text(const path& parent,
+tx_chain transaction::make_text(const path& parent,
                                        const std::string& key) {
-    return guard([&] {
+    return tx_chain(*this, record_staging(guard([&] {
         if (!impl_) return make_error_code(errc::invalid_argument);
         intent in;
         in.k = intent::kind::put;
@@ -6066,12 +6075,12 @@ std::error_code transaction::make_text(const path& parent,
         in.data.tag = detail::payload_tag::text;
         return impl_->stage(std::move(in),
                             [&](detail::doc_core& d) { return d.make_text(parent, key); });
-    });
+    })));
 }
 
-std::error_code transaction::insert(const path& parent, std::size_t index,
+tx_chain transaction::insert(const path& parent, std::size_t index,
                                     const value& scalar) {
-    return guard([&] {
+    return tx_chain(*this, record_staging(guard([&] {
         if (!impl_) return make_error_code(errc::invalid_argument);
         if (!scalar.is_scalar()) return make_error_code(errc::invalid_argument);
         intent in;
@@ -6082,12 +6091,12 @@ std::error_code transaction::insert(const path& parent, std::size_t index,
         return impl_->stage(std::move(in), [&](detail::doc_core& d) {
             return d.insert(parent, index, scalar);
         });
-    });
+    })));
 }
 
-std::error_code transaction::insert_counter(const path& parent,
+tx_chain transaction::insert_counter(const path& parent,
                                            std::size_t index) {
-    return guard([&] {
+    return tx_chain(*this, record_staging(guard([&] {
         if (!impl_) return make_error_code(errc::invalid_argument);
         intent in;
         in.k = intent::kind::insert;
@@ -6097,12 +6106,12 @@ std::error_code transaction::insert_counter(const path& parent,
         return impl_->stage(std::move(in), [&](detail::doc_core& d) {
             return d.insert_counter(parent, index);
         });
-    });
+    })));
 }
 
-std::error_code transaction::make_map_at(const path& parent,
+tx_chain transaction::make_map_at(const path& parent,
                                          std::size_t index) {
-    return guard([&] {
+    return tx_chain(*this, record_staging(guard([&] {
         if (!impl_) return make_error_code(errc::invalid_argument);
         intent in;
         in.k = intent::kind::insert;
@@ -6112,12 +6121,12 @@ std::error_code transaction::make_map_at(const path& parent,
         return impl_->stage(std::move(in), [&](detail::doc_core& d) {
             return d.make_map_at(parent, index);
         });
-    });
+    })));
 }
 
-std::error_code transaction::make_list_at(const path& parent,
+tx_chain transaction::make_list_at(const path& parent,
                                           std::size_t index) {
-    return guard([&] {
+    return tx_chain(*this, record_staging(guard([&] {
         if (!impl_) return make_error_code(errc::invalid_argument);
         intent in;
         in.k = intent::kind::insert;
@@ -6127,12 +6136,12 @@ std::error_code transaction::make_list_at(const path& parent,
         return impl_->stage(std::move(in), [&](detail::doc_core& d) {
             return d.make_list_at(parent, index);
         });
-    });
+    })));
 }
 
-std::error_code transaction::make_text_at(const path& parent,
+tx_chain transaction::make_text_at(const path& parent,
                                           std::size_t index) {
-    return guard([&] {
+    return tx_chain(*this, record_staging(guard([&] {
         if (!impl_) return make_error_code(errc::invalid_argument);
         intent in;
         in.k = intent::kind::insert;
@@ -6142,12 +6151,12 @@ std::error_code transaction::make_text_at(const path& parent,
         return impl_->stage(std::move(in), [&](detail::doc_core& d) {
             return d.make_text_at(parent, index);
         });
-    });
+    })));
 }
 
-std::error_code transaction::move(const path& list, std::size_t from,
+tx_chain transaction::move(const path& list, std::size_t from,
                                   std::size_t to) {
-    return guard([&] {
+    return tx_chain(*this, record_staging(guard([&] {
         if (!impl_) return make_error_code(errc::invalid_argument);
         intent in;
         in.k = intent::kind::move;
@@ -6157,23 +6166,23 @@ std::error_code transaction::move(const path& list, std::size_t from,
         return impl_->stage(std::move(in), [&](detail::doc_core& d) {
             return d.move(list, from, to);
         });
-    });
+    })));
 }
 
-std::error_code transaction::remove(const path& target) {
-    return guard([&] {
+tx_chain transaction::remove(const path& target) {
+    return tx_chain(*this, record_staging(guard([&] {
         if (!impl_) return make_error_code(errc::invalid_argument);
         intent in;
         in.k = intent::kind::remove;
         in.target = target;
         return impl_->stage(std::move(in),
                             [&](detail::doc_core& d) { return d.remove(target); });
-    });
+    })));
 }
 
-std::error_code transaction::increment(const path& target,
+tx_chain transaction::increment(const path& target,
                                        std::int64_t delta) {
-    return guard([&] {
+    return tx_chain(*this, record_staging(guard([&] {
         if (!impl_) return make_error_code(errc::invalid_argument);
         intent in;
         in.k = intent::kind::increment;
@@ -6182,13 +6191,13 @@ std::error_code transaction::increment(const path& target,
         return impl_->stage(std::move(in), [&](detail::doc_core& d) {
             return d.increment(target, delta);
         });
-    });
+    })));
 }
 
-std::error_code transaction::insert_text(const path& target,
+tx_chain transaction::insert_text(const path& target,
                                          std::size_t index,
                                          std::string_view text) {
-    return guard([&] {
+    return tx_chain(*this, record_staging(guard([&] {
         if (!impl_) return make_error_code(errc::invalid_argument);
         intent in;
         in.k = intent::kind::insert_text;
@@ -6198,13 +6207,13 @@ std::error_code transaction::insert_text(const path& target,
         return impl_->stage(std::move(in), [&](detail::doc_core& d) {
             return d.insert_text(target, index, text);
         });
-    });
+    })));
 }
 
-std::error_code transaction::delete_text(const path& target,
+tx_chain transaction::delete_text(const path& target,
                                          std::size_t index,
                                          std::size_t length) {
-    return guard([&] {
+    return tx_chain(*this, record_staging(guard([&] {
         if (!impl_) return make_error_code(errc::invalid_argument);
         intent in;
         in.k = intent::kind::delete_text;
@@ -6214,7 +6223,7 @@ std::error_code transaction::delete_text(const path& target,
         return impl_->stage(std::move(in), [&](detail::doc_core& d) {
             return d.delete_text(target, index, length);
         });
-    });
+    })));
 }
 
 std::error_code transaction::commit() {
@@ -6223,6 +6232,7 @@ std::error_code transaction::commit() {
         if (impl_->begin_error) return impl_->begin_error;
         if (impl_->closed) return make_error_code(errc::invalid_argument);
         impl_->close();  // closed whether commit succeeds or fails
+        if (impl_->poison) return impl_->poison;
         if (impl_->intents.empty()) return std::error_code{};
         // The owner's log size before the commit: the commit closes
         // the staged intents as ONE undo step and clears the redo
