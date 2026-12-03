@@ -2983,46 +2983,59 @@ struct doc::impl {
         // like with like, and a re-saved stream carries the
         // full hash chain. An op whose predecessor is still
         // unknown keeps its decoded hash and normalizes on a
-        // later ingest, once the predecessor lands.
+        // later ingest, once the predecessor lands. Pure
+        // version-3 traffic (the hot path) skips this entirely.
         {
-            std::unordered_map<detail::op_id, std::uint64_t,
-                               detail::op_id_hash>
-                hashes;
-            log_.for_each([&](const detail::op& o) {
-                hashes.emplace(o.id, o.hash);
-            });
+            bool any_v2 = false;
+            for (const detail::op& o : ops)
+                any_v2 |= !o.has_prev_hash && o.chained;
             for (const detail::op& p : pending_)
-                hashes.emplace(p.id, p.hash);
-            for (const detail::op& o : ops) hashes.emplace(o.id, o.hash);
-            const auto normalize = [&](detail::op& o) {
-                if (o.has_prev_hash || !o.chained) return false;
-                if (o.prev_lamport == 0) {
+                any_v2 |= !p.has_prev_hash && p.chained;
+            if (any_v2) {
+                std::unordered_map<detail::op_id, std::uint64_t,
+                                   detail::op_id_hash>
+                    hashes;
+                hashes.reserve(ops.size() + pending_.size());
+                for (const detail::op& p : pending_)
+                    hashes.emplace(p.id, p.hash);
+                for (const detail::op& o : ops)
+                    hashes.emplace(o.id, o.hash);
+                const auto normalize = [&](detail::op& o) {
+                    if (o.has_prev_hash || !o.chained) return false;
+                    if (o.prev_lamport == 0) {
+                        o.has_prev_hash = true;
+                        return true;
+                    }
+                    const detail::op_id prev{o.prev_lamport,
+                                             o.id.actor};
+                    std::uint64_t prev_hash = 0;
+                    const auto hit = hashes.find(prev);
+                    if (hit != hashes.end()) {
+                        prev_hash = hit->second;
+                    } else if (const detail::op* logged =
+                                   log_.find(prev)) {
+                        prev_hash = logged->hash;
+                    } else {
+                        const auto fit =
+                            pruned_frontier_.find(o.id.actor);
+                        if (fit != pruned_frontier_.end() &&
+                            fit->second.lamport == o.prev_lamport)
+                            prev_hash = fit->second.hash;
+                    }
+                    if (prev_hash == 0) return false;
+                    o.prev_hash = prev_hash;
+                    o.hash = detail::compute_op_hash(o);
                     o.has_prev_hash = true;
+                    hashes[o.id] = o.hash;
                     return true;
+                };
+                bool changed = true;
+                while (changed) {
+                    changed = false;
+                    for (detail::op& o : ops) changed |= normalize(o);
+                    for (detail::op& p : pending_)
+                        changed |= normalize(p);
                 }
-                std::uint64_t prev_hash = 0;
-                const auto hit = hashes.find(
-                    detail::op_id{o.prev_lamport, o.id.actor});
-                if (hit != hashes.end()) {
-                    prev_hash = hit->second;
-                } else {
-                    const auto fit = pruned_frontier_.find(o.id.actor);
-                    if (fit != pruned_frontier_.end() &&
-                        fit->second.lamport == o.prev_lamport)
-                        prev_hash = fit->second.hash;
-                }
-                if (prev_hash == 0) return false;
-                o.prev_hash = prev_hash;
-                o.hash = detail::compute_op_hash(o);
-                o.has_prev_hash = true;
-                hashes[o.id] = o.hash;
-                return true;
-            };
-            bool changed = true;
-            while (changed) {
-                changed = false;
-                for (detail::op& o : ops) changed |= normalize(o);
-                for (detail::op& p : pending_) changed |= normalize(p);
             }
         }
         // Identity pre-scan: an op id names one op forever, so

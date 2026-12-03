@@ -145,21 +145,21 @@ std::error_code sync_session::recompute(doc& d) const {
         }
     }
 
-    // Keep the peer's picture of us current. The stuck cases
-    // also land here: equal-but-pending (re-announcing makes
-    // the peer resend its update batch, which carries
-    // whatever the pending ops are waiting on) and
-    // unequal-but-nothing-to-send (our picture of the peer
-    // may be stale or wrong — a hello the peer never sent
-    // honestly — and only a fresh announcement lets the peer
-    // recompute against our real vector). The nudge fires
-    // once per (my vector, peer vector) pair — if it does
-    // not unstick the exchange, nothing more can be done
-    // until a vector changes, and re-announcing in a loop
-    // would spin take_outgoing() forever.
+    // Keep the peer's picture of us current. The
+    // equal-but-pending case also lands here: re-announcing
+    // makes the peer resend its update batch, which carries
+    // whatever the pending ops are waiting on. That nudge
+    // fires once per (my vector, peer vector) pair — if the
+    // resent batch still cannot resolve the pending ops,
+    // nothing more can be done until a vector changes, and
+    // re-announcing in a loop would spin take_outgoing()
+    // forever. (Re-announcing on every unequal-but-quiet
+    // recompute was tried and removed: a hello resets the
+    // peer's sent-markers, so each nudge cost a full update
+    // resend on the honest path.)
     if (vec_sent_ != my) {
         queue_hello(my);
-    } else if (!equal || d.pending_count() != 0) {
+    } else if (equal && d.pending_count() != 0) {
         const auto key = std::make_pair(my, peer_vec_);
         if (pending_nudge_for_ != key) {
             queue_hello(my);
