@@ -1,5 +1,87 @@
 # crdtcxx performance
 
+## v0.15.0
+
+v0.15.0 adds a fluent API (editor chains, chaining
+transactions, checked chains), an allocator policy
+(`basic_doc<Alloc>`), path precomputation, and build
+toggles. Core semantics, the wire format, and the snapshot
+format are unchanged. Numbers are CPU-time medians of
+interleaved A/B runs, g++ 13.3.0 Release, this machine;
+read small deltas against the ±10% noise floor.
+
+### Path precomputation
+
+`path_segment` now carries its key's resolution hash
+(computed at construction with a small FNV-1a variant),
+map entry tables probe with that same hash, `path` keeps
+up to four segments inline, and `resolve_target` walks
+the parent prefix in place instead of copying it.
+
+| Benchmark | v0.14.0 | v0.15.0 | Change |
+|---|---|---|---:|
+| PathGetDeep (prebuilt path, depth 7) | 166 ns | 72 ns | -57% |
+| PathGetDeepLiteral (path rebuilt per call) | 190 ns | 250 ns | +32% |
+| PathPutDeep (literal parent, depth 6) | 552 ns | 670 ns | +21% |
+| PathConstructLiteral (7 segments) | 115 ns | 167 ns | +45% |
+| PathConstructShort (2 segments) | 43 ns | 52 ns | +21% |
+
+The trade is explicit: resolving a path that already
+exists is ~2.3x faster (no re-hash per segment, no parent
+copy), while building a literal path pays ~7 ns per
+segment to precompute its hash. Call sites that rebuild
+deep literal paths per call pay the precompute without
+reusing it; call sites that hold paths (the usual shape
+for repeated access) win. Headline benches (MapPutNew,
+MapPutSame, LoadFresh, Save, SessionSyncLarge) stay
+within ±5% of v0.14.0.
+
+Two dead ends are worth recording: precomputing with
+`std::hash<std::string>` made literal construction ~3x
+slower (its murmur costs more than the lookup it
+replaces), and a variable-size `memcpy` in the hash
+became a PLT call per segment. The shipped hash is a
+byte-loop FNV-1a with a murmur-style finalizer, small
+enough to inline into the segment constructors — an
+out-of-line segment constructor also loses the
+literal-length optimization on the string construction
+inside it, which cost more than the hash itself.
+
+### Allocator policy
+
+`basic_doc<Alloc>` routes the arena and op-log block
+allocations through `Alloc`. Against a monotonic pool
+allocator (256 KiB blocks, bump allocation, no-op free),
+interleaved A/B medians are at parity with the default
+allocator: MapPutNew 17.7 ms (default) vs 18.0 ms (pool),
+LoadFresh and SessionSyncLarge within noise. The bulk
+allocators were already block-based, so there is little
+malloc traffic for a pool to remove; the policy exists
+for arena and embedded users who need allocation control,
+not as a speed claim. (An early bench run suggested a
+38% pool win on MapPutNew; interleaved measurement
+showed it was a cold-start artifact of bench ordering —
+the default bench runs first in its process.)
+
+### Fluent API
+
+An editor chain is a facade over the same doc calls, and
+measures as one: a 100-op editor chain runs 67-70 us
+against 73-75 us for the same sequence written as
+sequential doc calls — parity within noise, no fluent
+tax.
+
+### Build toggles
+
+`CRDTCXX_NO_TEXT` and `CRDTCXX_NO_COUNTER` exclude their
+subsystems (API absent; their ops and snapshot nodes are
+rejected). Release sizes: `libcrdtcxx.a` 931,112 ->
+909,032 (NO_TEXT), 917,302 (NO_COUNTER), 895,046 (both);
+a linked consumer binary 432,448 -> 411,968 with both.
+The shared apply/undo/snapshot machinery stays compiled
+but unreachable in toggled builds, which bounds the
+saving.
+
 ## v0.14.0
 
 v0.14.0 adds the list move operation, the presence module,

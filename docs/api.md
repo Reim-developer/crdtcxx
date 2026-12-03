@@ -62,7 +62,10 @@ explicit doc(std::uint64_t actor_id);  // deterministic id, for tests
 Actor ids must be unique per live doc instance; two live docs sharing
 an actor id will corrupt each other's counter state. The
 deterministic constructor exists for tests — the caller owns
-uniqueness. `doc` is move-only.
+uniqueness. `doc` is move-only. `doc` is the
+default-allocator form of `basic_doc<Alloc>` (see Allocator
+policy below); everything in this section applies to every
+`basic_doc<Alloc>` unchanged.
 
 ```cpp
 std::uint64_t actor_id() const noexcept;
@@ -300,13 +303,17 @@ atomic group, locally and on every peer:
 crdt::transaction begin_transaction();
 ```
 
-The transaction exposes the same fourteen mutation methods as
-`doc` (`put`, `insert`, `remove`, `increment`, `put_counter`,
+The transaction exposes the same mutation methods as `doc`
+(`put`, `insert`, `remove`, `increment`, `put_counter`,
 `make_map`, `make_list`, `make_text`, `insert_counter`,
 `make_map_at`, `make_list_at`, `make_text_at`, `insert_text`,
-`delete_text`), each returning `std::error_code` and staging the
-op without applying it. `commit()` applies all staged ops as one
-atomic group:
+`delete_text`, `move`), each staging the op without applying
+it. A staging call returns a `tx_chain`, which converts to
+the call's `std::error_code` — `if (tx.put(...))` and
+error_code assignments behave as they always have — and
+chains into the next staging call or `commit()`:
+`tx.put(...).put(...).commit()` is one expression.
+`commit()` applies all staged ops as one atomic group:
 
 ```cpp
 std::error_code commit();  // all staged ops, or none of them
@@ -322,6 +329,13 @@ Semantics:
   because direct `doc` mutations may have happened between
   staging and commit. Lamport timestamps are assigned at commit
   time, in staging order.
+- **Staging failure poisons.** The first staging call that
+  fails (a bad path, a wrong type) poisons the transaction:
+  later staging calls stage nothing and report that first
+  error, and `commit()` applies nothing and returns it. A
+  chain therefore never commits a prefix of itself past a
+  failure. (Before 0.15.0 a failed staging call was silently
+  skipped and the rest committed.)
 - **No read-your-writes.** Reads (`get`/`dump`) on the doc while a
   transaction is open see the pre-transaction state. A
   transaction has no read-your-writes.
@@ -493,6 +507,110 @@ Note `bob`'s drain is 6 patches, not 5: the single `put` of
 drain can mix single ops and a whole group. And the failed commit
 removed nothing the direct mutation had not already removed: the
 staged `put` of `x` never applied, so `x` never appears.
+
+### Fluent editing (`editor`)
+
+`doc.edit()` returns an `editor`: chainable mirrors of every
+mutating method, for building a document in one expression.
+Each call applies immediately, exactly like the doc method it
+mirrors, and returns the editor. The first failure is
+recorded — later calls apply nothing — and `done()` returns
+that first error. A chain never applies a prefix of itself
+past a failure, and the error is never hidden.
+
+```cpp
+editor edit();                       // on basic_doc<Alloc>
+std::error_code editor::done();      // first error, or success
+```
+
+The editor is a facade, not a transaction: ops apply one by
+one as the chain runs, undo grouping stays with explicit
+transactions, and calling doc methods directly while an
+editor is alive is ordinary doc use. The editor must not
+outlive its doc. `sync_doc.edit()` returns the same editor
+locking per call; `checked_doc` mutating methods return the
+checked_doc itself, so checked chains read the same way and
+throw at the failing call. Transaction staging chains into
+`commit()` (see Transactions above).
+
+Example (verified against the real binary — the output below
+is what this program prints):
+
+```cpp
+#include <crdtcxx/crdtcxx.hxx>
+
+#include <cstdio>
+#include <string>
+
+namespace {
+
+std::string dump_of(crdt::doc& d) {
+    std::string out;
+    if (d.dump(out)) return "<dump failed>";
+    return out;
+}
+
+}  // namespace
+
+int main() {
+    // Editor: one chain builds a small document.
+    crdt::doc d(1);
+    const std::error_code ec =
+        d.edit()
+            .make_map({}, "user")
+            .put({"user"}, "name", crdt::value{std::string{"ada"}})
+            .make_list({}, "tags")
+            .insert({"tags"}, 0, crdt::value{std::string{"crdt"}})
+            .done();
+    if (ec) {
+        std::printf("editor chain failed\n");
+        return 1;
+    }
+    std::printf("after editor chain: %s\n", dump_of(d).c_str());
+
+    // A chain that fails stops there: the put after the bad
+    // path never applies, and done() says why.
+    const std::error_code bad =
+        d.edit()
+            .put({"user"}, "age", crdt::value{std::int64_t{36}})
+            .put({"missing"}, "x", crdt::value{std::int64_t{1}})
+            .put({"user"}, "city", crdt::value{std::string{"hue"}})
+            .done();
+    std::printf("failing chain error: %s\n",
+                bad ? "not_found (expected)" : "none (unexpected)");
+    std::printf("after failing chain: %s\n", dump_of(d).c_str());
+
+    // Transaction: staging chains into commit(). A staging
+    // failure poisons the transaction, so this commit
+    // applies nothing — not even the first put.
+    auto tx = d.begin_transaction();
+    const std::error_code tec =
+        tx.put({"user"}, "city", crdt::value{std::string{"hue"}})
+            .put({"missing"}, "y", crdt::value{std::int64_t{2}})
+            .commit();
+    std::printf("poisoned commit error: %s\n",
+                tec ? "not_found (expected)" : "none (unexpected)");
+    std::printf("after poisoned commit: %s\n", dump_of(d).c_str());
+
+    // checked_doc: the same shape, throwing instead.
+    crdt::checked_doc c(2);
+    c.make_map({}, "cfg")
+        .put({"cfg"}, "level", crdt::value{std::int64_t{3}})
+        .put_counter({}, "hits")
+        .increment({"hits"}, 2);
+    std::printf("checked chain: %s\n", c.dump().c_str());
+    return 0;
+}
+```
+
+```
+after editor chain: {"tags":["crdt"],"user":{"name":"ada"}}
+failing chain error: not_found (expected)
+after failing chain: {"tags":["crdt"],"user":{"age":36,"name":"ada"}}
+poisoned commit error: not_found (expected)
+after poisoned commit: {"tags":["crdt"],"user":{"age":36,"name":"ada"}}
+checked chain: {"cfg":{"level":3},"hits":counter(2)}
+```
 
 ### Undo and redo
 
@@ -1064,6 +1182,78 @@ crdt::must(shared.put_counter({}, "visits"));
 crdt::must(shared.increment({"visits"}, 1));
 ```
 
+## Allocator policy (`basic_doc<Alloc>`)
+
+`crdt::doc` is `basic_doc<std::allocator<std::byte>>`. A
+`basic_doc<Alloc>` runs the same implementation with its bulk
+storage allocated through `Alloc`:
+
+```cpp
+template <class Alloc = std::allocator<std::byte>>
+class basic_doc {
+public:
+    basic_doc();
+    explicit basic_doc(std::uint64_t actor_id);
+    explicit basic_doc(const Alloc& alloc);
+    basic_doc(std::uint64_t actor_id, const Alloc& alloc);
+    allocator_type get_allocator() const;
+    // ... every doc method, forwarded unchanged
+};
+using doc = basic_doc<>;
+```
+
+`checked_doc` and `sync_doc` are the same shape
+(`basic_checked_doc<Alloc>`, `basic_sync_doc<Alloc>`, with
+the plain names as the default-allocator aliases), and
+`sync_session` accepts any `basic_doc<Alloc>` or
+`basic_sync_doc<Alloc>` — sessions between differently
+allocated docs converge like any others, since saved bytes
+do not depend on the allocator.
+
+The allocator is rebound to `std::byte` and wrapped for
+alignment, so any allocator works, including
+`std::pmr::polymorphic_allocator`. What it covers: the arena
+blocks holding nodes and list elements, and the op-log
+blocks — the doc's large, long-lived allocations, freed
+together at destruction. What it does not cover: container
+internals inside those objects (map buckets, strings,
+vectors), patch records, and values returned to the caller,
+which stay on the global allocator.
+
+Moving a `basic_doc` moves its allocator with it; blocks
+allocated before the move are freed through the moved-to
+allocator, which must therefore be able to release them
+(true for stateless allocators, for allocators that compare
+equal after a move, and for resource-backed allocators
+sharing one resource).
+
+The pool shape fits a doc well — bulk storage is long-lived
+and freed together:
+
+```cpp
+pool_state pool;
+crdt::basic_doc<pool_allocator<std::byte>> d(
+    1, pool_allocator<std::byte>(&pool));
+```
+
+See `examples/allocator.cxx` for a complete pool allocator.
+
+## Build options
+
+Two CMake options exclude subsystems at build time:
+
+- `CRDTCXX_NO_TEXT` — the text API (`make_text`,
+  `insert_text`, …) is absent, and text ops and snapshot
+  text nodes are rejected with `errc::bad_data`.
+- `CRDTCXX_NO_COUNTER` — the counter API (`put_counter`,
+  `increment`, …) is absent, with the same rejection for
+  counter ops and snapshot counter nodes.
+
+A toggled build therefore fails cleanly on a full build's
+bytes instead of misreading them; map/list traffic is
+unaffected. The compile definitions are `PUBLIC`, so CMake
+consumers see the same API the library was built with.
+
 ## `crdt::sync_session` (convergence over your transport)
 
 Syncing two docs by hand means exchanging state vectors, sending
@@ -1252,13 +1442,27 @@ the `int` and `int64_t` constructors — use plain ints or `int64_t`.
 
 ```cpp
 struct path_segment {
+    std::string key;
+    std::size_t index = 0;
+    bool is_index = false;
+    std::size_t key_hash;  // resolution hash of key (see below)
     static path_segment key_of(std::string k);
     static path_segment index_of(std::size_t i);
+    void rehash() noexcept;
 };
-using path = std::vector<path_segment>;
+class path;  // a sequence of path_segment, vector-like
 ```
 
-The empty path is the root map.
+The empty path is the root map. A `path` keeps up to four
+segments inline (no allocation) and spills to the heap
+beyond that; its interface is the vector subset call sites
+use (iterators, `operator[]`, `push_back`, `size`, equality,
+range and initializer-list construction). Each key segment
+carries its resolution hash, computed at construction, so
+resolving a path never re-hashes a key. `key_hash` is
+derived state: assigning `key` directly invalidates it —
+build a fresh segment or call `rehash()` after mutating
+`key` by hand.
 
 ## Convergence rules
 

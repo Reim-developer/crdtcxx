@@ -76,6 +76,28 @@ These hold across the whole public API and are part of the
 - A mutating call that fails changes nothing. `load` and
   `load_snapshot` apply what they can and report the first
   error; a `bad_data` load leaves the document usable.
+- Fluent chains never apply past a failure: an `editor`
+  chain stops at its first error (`done()` returns it), and
+  a transaction's first staging failure poisons it —
+  `commit()` applies nothing and returns that error. The
+  poison rule replaced the pre-0.15.0 behavior of silently
+  skipping a failed staging call; it is the one deliberate
+  behavior change in 0.15.0, made because a chain that
+  commits a prefix of itself past a failure hides the
+  failure from the caller.
+- `path` is a small-buffer sequence type with a
+  vector-like interface, not a `std::vector` alias (changed
+  in 0.15.0). Code that named `std::vector<path_segment>`
+  for a path, or relied on vector-specific members beyond
+  the documented interface, must adjust; construction,
+  iteration, indexing, and equality are unchanged.
+  `path_segment::key_hash` is derived state (see the API
+  docs).
+- Builds with `CRDTCXX_NO_TEXT` / `CRDTCXX_NO_COUNTER`
+  reject the excluded subsystem's ops and snapshot nodes
+  with `bad_data`. A toggled build and a full build
+  therefore do not converge on documents using the
+  excluded subsystem; they converge on all others.
 - `doc` and `presence` are single-threaded; `sync_doc` is
   the thread-safe wrapper. Neither reads a wall clock:
   presence takes the caller's `now_ms`.

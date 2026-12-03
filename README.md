@@ -51,6 +51,14 @@ per-peer state (cursors, online flags) lives outside the doc in
 numbers and receiver-local expiry, over the same byte-buffer
 transport.
 
+Editing can be fluent: `doc.edit()` chains mutations in one
+expression, stopping at the first error and reporting it from
+`done()`; transaction staging chains into `commit()`. The doc
+is allocator-templated (`basic_doc<Alloc>`, with `doc` as the
+default-allocator alias), so its bulk storage can come from a
+pool or arena you own. Builds can exclude the text or counter
+subsystems (`CRDTCXX_NO_TEXT`, `CRDTCXX_NO_COUNTER`).
+
 ## Examples
 
 One small example per feature, each self-contained with a header
@@ -72,6 +80,8 @@ comment saying what it shows:
 - `examples/paths.cxx` — addressing nodes with string and integer path segments
 - `examples/move.cxx` — concurrent list moves, including a position cycle, converge
 - `examples/presence.cxx` — ephemeral cursors over a loopback, expiry and leave
+- `examples/fluent.cxx` — editor chains, poisoned transactions, checked chains
+- `examples/allocator.cxx` — a doc whose bulk storage comes from a pool you own
 - `examples/demo.cxx` — two peers edit one shared note concurrently, then sync
 
 ## Use in your project
@@ -85,7 +95,7 @@ cmake --install build --prefix /path/to/prefix
 ```
 
 ```cmake
-find_package(crdtcxx 0.14 REQUIRED)
+find_package(crdtcxx 0.15 REQUIRED)
 target_link_libraries(my_app PRIVATE crdtcxx::crdtcxx)
 ```
 
@@ -95,7 +105,7 @@ Or fetch the source with FetchContent:
 include(FetchContent)
 FetchContent_Declare(crdtcxx
   GIT_REPOSITORY https://github.com/Reim-developer/crdtcxx.git
-  GIT_TAG v0.14.0)
+  GIT_TAG v0.15.0)
 FetchContent_MakeAvailable(crdtcxx)
 
 target_link_libraries(my_app PRIVATE crdtcxx::crdtcxx)

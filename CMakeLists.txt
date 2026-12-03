@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(crdtcxx VERSION 0.14.0 LANGUAGES CXX)
+project(crdtcxx VERSION 0.15.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -174,7 +174,7 @@ if(CRDTCXX_BUILD_EXAMPLES)
     # One small example per feature (see examples/). Each is its own
     # executable and, when tests are on, its own ctest entry, so an
     # example that stops compiling or running fails the suite.
-    foreach(CRDTCXX_EXAMPLE basic counter list text transaction patches sync snapshot undo paths todo checked sync_doc sync_session move presence)
+    foreach(CRDTCXX_EXAMPLE basic counter list text transaction patches sync snapshot undo paths todo checked sync_doc sync_session move presence fluent allocator)
         add_executable(crdtcxx_example_${CRDTCXX_EXAMPLE}
             examples/${CRDTCXX_EXAMPLE}.cxx)
         target_link_libraries(crdtcxx_example_${CRDTCXX_EXAMPLE}

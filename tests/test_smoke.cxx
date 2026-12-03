@@ -3,7 +3,7 @@
 #include <gtest/gtest.h>
 
 TEST(Smoke, Version) {
-    EXPECT_STREQ(crdt::version_string(), "0.14.0");
+    EXPECT_STREQ(crdt::version_string(), "0.15.0");
     EXPECT_EQ(CRDTCXX_VERSION_MAJOR, 0);
     EXPECT_EQ(CRDTCXX_VERSION_MINOR, 14);
     EXPECT_EQ(CRDTCXX_VERSION_PATCH, 1);
