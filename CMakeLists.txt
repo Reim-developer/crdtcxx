@@ -17,6 +17,11 @@ target_include_directories(crdtcxx PUBLIC
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
     $<INSTALL_INTERFACE:include>
 )
+# The public headers need C++20 (concepts, defaulted
+# comparisons); propagate that to consumers so linking
+# crdtcxx::crdtcxx is enough, with no standard setup of
+# their own.
+target_compile_features(crdtcxx PUBLIC cxx_std_20)
 # The namespaced name is what consumers link, in the build tree
 # (FetchContent) and after install (find_package) alike.
 add_library(crdtcxx::crdtcxx ALIAS crdtcxx)
