@@ -304,13 +304,23 @@ bool decode_payload_typed<k_tag_list>(reader&, payload& out) {
 }
 template <>
 bool decode_payload_typed<k_tag_counter>(reader&, payload& out) {
+#ifdef CRDTCXX_NO_COUNTER
+    (void)out;
+    return false;  // counter payloads are rejected in this build
+#else
     out.tag = payload_tag::counter;
     return true;
+#endif
 }
 template <>
 bool decode_payload_typed<k_tag_text>(reader&, payload& out) {
+#ifdef CRDTCXX_NO_TEXT
+    (void)out;
+    return false;  // text payloads are rejected in this build
+#else
     out.tag = payload_tag::text;
     return true;
+#endif
 }
 
 // Table order matches the wire tag (null..text = 0..8).
@@ -349,14 +359,31 @@ bool decode_op_typed<op_kind::list_remove>(reader& r, op& o) {
 }
 template <>
 bool decode_op_typed<op_kind::counter_inc>(reader& r, op& o) {
+#ifdef CRDTCXX_NO_COUNTER
+    (void)r;
+    (void)o;
+    return false;  // counter ops are rejected in this build
+#else
     return r.id(o.target) && r.i64(o.delta) && r.i64(o.total);
+#endif
 }
 template <>
 bool decode_op_typed<op_kind::text_insert>(reader& r, op& o) {
+#ifdef CRDTCXX_NO_TEXT
+    (void)r;
+    (void)o;
+    return false;  // text ops are rejected in this build
+#else
     return r.id(o.parent) && r.id(o.after) && read_payload(r, o.data);
+#endif
 }
 template <>
 bool decode_op_typed<op_kind::text_delete>(reader& r, op& o) {
+#ifdef CRDTCXX_NO_TEXT
+    (void)r;
+    (void)o;
+    return false;  // text ops are rejected in this build
+#endif
     if (!r.id(o.parent)) return false;
     std::uint32_t count = 0;
     if (!r.u32(count)) return false;

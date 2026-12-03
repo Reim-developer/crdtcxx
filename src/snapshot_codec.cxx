@@ -264,6 +264,14 @@ std::error_code decode_node_header(
     std::uint8_t kind = 0;
     if (!r.u8(kind) || kind > 3) return make_error_code(errc::bad_data);
     n.kind = static_cast<node::kind>(kind);
+#ifdef CRDTCXX_NO_TEXT
+    if (n.kind == node::kind::text)
+        return make_error_code(errc::bad_data);
+#endif
+#ifdef CRDTCXX_NO_COUNTER
+    if (n.kind == node::kind::counter)
+        return make_error_code(errc::bad_data);
+#endif
     if (!r.id(n.holder) || !r.str(n.holder_key) ||
         !r.id(n.holder_element))
         return make_error_code(errc::bad_data);

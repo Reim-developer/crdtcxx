@@ -1596,6 +1596,20 @@ struct detail::doc_core::impl {
     // always returns a real node.
     std::error_code validate_op(const detail::op& o, const group_overlay* ov,
                                 detail::node** resolved = nullptr) {
+        // Builds without text/counter reject those ops here
+        // too (the wire decoder already refuses them; this
+        // keeps every entry path consistent).
+#ifdef CRDTCXX_NO_TEXT
+        if (o.kind == detail::op_kind::text_insert ||
+            o.kind == detail::op_kind::text_delete ||
+            o.data.tag == detail::payload_tag::text)
+            return make_error_code(errc::bad_data);
+#endif
+#ifdef CRDTCXX_NO_COUNTER
+        if (o.kind == detail::op_kind::counter_inc ||
+            o.data.tag == detail::payload_tag::counter)
+            return make_error_code(errc::bad_data);
+#endif
         // The node this op acts on: the parent for map/list/text
         // ops, the counter itself for counter_inc.
         const detail::op_id& acted =
@@ -5296,6 +5310,7 @@ std::error_code detail::doc_core::put(const path& parent, const std::string& key
     });
 }
 
+#ifndef CRDTCXX_NO_COUNTER
 std::error_code detail::doc_core::put_counter(const path& parent, const std::string& key) {
     return guard([&] {
         if (!impl_) return make_error_code(errc::internal_error);
@@ -5307,6 +5322,7 @@ std::error_code detail::doc_core::put_counter(const path& parent, const std::str
         return ec;
     });
 }
+#endif
 
 std::error_code detail::doc_core::make_map(const path& parent, const std::string& key) {
     return guard([&] {
@@ -5355,6 +5371,7 @@ std::error_code detail::doc_core::move(const path& list, std::size_t from,
     });
 }
 
+#ifndef CRDTCXX_NO_COUNTER
 std::error_code detail::doc_core::insert_counter(const path& parent, std::size_t index) {
     return guard([&] {
         if (!impl_) return make_error_code(errc::internal_error);
@@ -5366,6 +5383,7 @@ std::error_code detail::doc_core::insert_counter(const path& parent, std::size_t
         return ec;
     });
 }
+#endif
 
 std::error_code detail::doc_core::make_map_at(const path& parent, std::size_t index) {
     return guard([&] {
@@ -5391,6 +5409,7 @@ std::error_code detail::doc_core::make_list_at(const path& parent, std::size_t i
     });
 }
 
+#ifndef CRDTCXX_NO_TEXT
 std::error_code detail::doc_core::make_text(const path& parent, const std::string& key) {
     return guard([&] {
         if (!impl_) return make_error_code(errc::internal_error);
@@ -5402,7 +5421,9 @@ std::error_code detail::doc_core::make_text(const path& parent, const std::strin
         return ec;
     });
 }
+#endif
 
+#ifndef CRDTCXX_NO_TEXT
 std::error_code detail::doc_core::make_text_at(const path& parent, std::size_t index) {
     return guard([&] {
         if (!impl_) return make_error_code(errc::internal_error);
@@ -5414,7 +5435,9 @@ std::error_code detail::doc_core::make_text_at(const path& parent, std::size_t i
         return ec;
     });
 }
+#endif
 
+#ifndef CRDTCXX_NO_TEXT
 std::error_code detail::doc_core::insert_text(const path& target, std::size_t index,
                                  std::string_view text) {
     return guard([&] {
@@ -5425,7 +5448,9 @@ std::error_code detail::doc_core::insert_text(const path& target, std::size_t in
         return ec;
     });
 }
+#endif
 
+#ifndef CRDTCXX_NO_TEXT
 std::error_code detail::doc_core::delete_text(const path& target, std::size_t index,
                                  std::size_t length) {
     return guard([&] {
@@ -5436,6 +5461,7 @@ std::error_code detail::doc_core::delete_text(const path& target, std::size_t in
         return ec;
     });
 }
+#endif
 
 std::error_code detail::doc_core::remove(const path& target) {
     return guard([&] {
@@ -5447,6 +5473,7 @@ std::error_code detail::doc_core::remove(const path& target) {
     });
 }
 
+#ifndef CRDTCXX_NO_COUNTER
 std::error_code detail::doc_core::increment(const path& target, std::int64_t delta) {
     return guard([&] {
         if (!impl_) return make_error_code(errc::internal_error);
@@ -5456,6 +5483,7 @@ std::error_code detail::doc_core::increment(const path& target, std::int64_t del
         return ec;
     });
 }
+#endif
 
 std::error_code detail::doc_core::undo() {
     return guard([&] {
@@ -6022,6 +6050,7 @@ tx_chain transaction::put(const path& parent, const std::string& key,
     })));
 }
 
+#ifndef CRDTCXX_NO_COUNTER
 tx_chain transaction::put_counter(const path& parent,
                                         const std::string& key) {
     return tx_chain(*this, record_staging(guard([&] {
@@ -6035,6 +6064,7 @@ tx_chain transaction::put_counter(const path& parent,
                             [&](detail::doc_core& d) { return d.put_counter(parent, key); });
     })));
 }
+#endif
 
 tx_chain transaction::make_map(const path& parent,
                                       const std::string& key) {
@@ -6064,6 +6094,7 @@ tx_chain transaction::make_list(const path& parent,
     })));
 }
 
+#ifndef CRDTCXX_NO_TEXT
 tx_chain transaction::make_text(const path& parent,
                                        const std::string& key) {
     return tx_chain(*this, record_staging(guard([&] {
@@ -6077,6 +6108,7 @@ tx_chain transaction::make_text(const path& parent,
                             [&](detail::doc_core& d) { return d.make_text(parent, key); });
     })));
 }
+#endif
 
 tx_chain transaction::insert(const path& parent, std::size_t index,
                                     const value& scalar) {
@@ -6094,6 +6126,7 @@ tx_chain transaction::insert(const path& parent, std::size_t index,
     })));
 }
 
+#ifndef CRDTCXX_NO_COUNTER
 tx_chain transaction::insert_counter(const path& parent,
                                            std::size_t index) {
     return tx_chain(*this, record_staging(guard([&] {
@@ -6108,6 +6141,7 @@ tx_chain transaction::insert_counter(const path& parent,
         });
     })));
 }
+#endif
 
 tx_chain transaction::make_map_at(const path& parent,
                                          std::size_t index) {
@@ -6139,6 +6173,7 @@ tx_chain transaction::make_list_at(const path& parent,
     })));
 }
 
+#ifndef CRDTCXX_NO_TEXT
 tx_chain transaction::make_text_at(const path& parent,
                                           std::size_t index) {
     return tx_chain(*this, record_staging(guard([&] {
@@ -6153,6 +6188,7 @@ tx_chain transaction::make_text_at(const path& parent,
         });
     })));
 }
+#endif
 
 tx_chain transaction::move(const path& list, std::size_t from,
                                   std::size_t to) {
@@ -6180,6 +6216,7 @@ tx_chain transaction::remove(const path& target) {
     })));
 }
 
+#ifndef CRDTCXX_NO_COUNTER
 tx_chain transaction::increment(const path& target,
                                        std::int64_t delta) {
     return tx_chain(*this, record_staging(guard([&] {
@@ -6193,7 +6230,9 @@ tx_chain transaction::increment(const path& target,
         });
     })));
 }
+#endif
 
+#ifndef CRDTCXX_NO_TEXT
 tx_chain transaction::insert_text(const path& target,
                                          std::size_t index,
                                          std::string_view text) {
@@ -6209,7 +6248,9 @@ tx_chain transaction::insert_text(const path& target,
         });
     })));
 }
+#endif
 
+#ifndef CRDTCXX_NO_TEXT
 tx_chain transaction::delete_text(const path& target,
                                          std::size_t index,
                                          std::size_t length) {
@@ -6225,6 +6266,7 @@ tx_chain transaction::delete_text(const path& target,
         });
     })));
 }
+#endif
 
 std::error_code transaction::commit() {
     return guard([&] {

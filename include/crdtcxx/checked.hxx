@@ -65,10 +65,12 @@ public:
         must(tx_.put(parent, key, scalar));
         return *this;
     }
+#ifndef CRDTCXX_NO_COUNTER
     checked_transaction& put_counter(const path& parent, const std::string& key) {
         must(tx_.put_counter(parent, key));
         return *this;
     }
+#endif
     checked_transaction& make_map(const path& parent, const std::string& key) {
         must(tx_.make_map(parent, key));
         return *this;
@@ -77,19 +79,23 @@ public:
         must(tx_.make_list(parent, key));
         return *this;
     }
+#ifndef CRDTCXX_NO_TEXT
     checked_transaction& make_text(const path& parent, const std::string& key) {
         must(tx_.make_text(parent, key));
         return *this;
     }
+#endif
     checked_transaction& insert(const path& parent, std::size_t index,
                 const value& scalar) {
         must(tx_.insert(parent, index, scalar));
         return *this;
     }
+#ifndef CRDTCXX_NO_COUNTER
     checked_transaction& insert_counter(const path& parent, std::size_t index) {
         must(tx_.insert_counter(parent, index));
         return *this;
     }
+#endif
     checked_transaction& make_map_at(const path& parent, std::size_t index) {
         must(tx_.make_map_at(parent, index));
         return *this;
@@ -98,10 +104,12 @@ public:
         must(tx_.make_list_at(parent, index));
         return *this;
     }
+#ifndef CRDTCXX_NO_TEXT
     checked_transaction& make_text_at(const path& parent, std::size_t index) {
         must(tx_.make_text_at(parent, index));
         return *this;
     }
+#endif
     checked_transaction& move(const path& list, std::size_t from, std::size_t to) {
         must(tx_.move(list, from, to));
         return *this;
@@ -110,20 +118,26 @@ public:
         must(tx_.remove(target));
         return *this;
     }
+#ifndef CRDTCXX_NO_COUNTER
     checked_transaction& increment(const path& target, std::int64_t delta) {
         must(tx_.increment(target, delta));
         return *this;
     }
+#endif
+#ifndef CRDTCXX_NO_TEXT
     checked_transaction& insert_text(const path& target, std::size_t index,
                      std::string_view text) {
         must(tx_.insert_text(target, index, text));
         return *this;
     }
+#endif
+#ifndef CRDTCXX_NO_TEXT
     checked_transaction& delete_text(const path& target, std::size_t index,
                      std::size_t length) {
         must(tx_.delete_text(target, index, length));
         return *this;
     }
+#endif
     void commit() { must(tx_.commit()); }
 
     // The wrapped transaction, for calls that need the
@@ -174,10 +188,12 @@ public:
         must(doc_.put(parent, key, scalar));
         return *this;
     }
+#ifndef CRDTCXX_NO_COUNTER
     basic_checked_doc& put_counter(const path& parent, const std::string& key) {
         must(doc_.put_counter(parent, key));
         return *this;
     }
+#endif
     basic_checked_doc& make_map(const path& parent, const std::string& key) {
         must(doc_.make_map(parent, key));
         return *this;
@@ -191,10 +207,12 @@ public:
         must(doc_.insert(parent, index, scalar));
         return *this;
     }
+#ifndef CRDTCXX_NO_COUNTER
     basic_checked_doc& insert_counter(const path& parent, std::size_t index) {
         must(doc_.insert_counter(parent, index));
         return *this;
     }
+#endif
     basic_checked_doc& make_map_at(const path& parent, std::size_t index) {
         must(doc_.make_map_at(parent, index));
         return *this;
@@ -208,28 +226,38 @@ public:
         return *this;
     }
     basic_checked_doc& remove(const path& target) { must(doc_.remove(target)); }
+#ifndef CRDTCXX_NO_COUNTER
     basic_checked_doc& increment(const path& target, std::int64_t delta) {
         must(doc_.increment(target, delta));
         return *this;
     }
+#endif
+#ifndef CRDTCXX_NO_TEXT
     basic_checked_doc& make_text(const path& parent, const std::string& key) {
         must(doc_.make_text(parent, key));
         return *this;
     }
+#endif
+#ifndef CRDTCXX_NO_TEXT
     basic_checked_doc& make_text_at(const path& parent, std::size_t index) {
         must(doc_.make_text_at(parent, index));
         return *this;
     }
+#endif
+#ifndef CRDTCXX_NO_TEXT
     basic_checked_doc& insert_text(const path& target, std::size_t index,
                      std::string_view text) {
         must(doc_.insert_text(target, index, text));
         return *this;
     }
+#endif
+#ifndef CRDTCXX_NO_TEXT
     basic_checked_doc& delete_text(const path& target, std::size_t index,
                      std::size_t length) {
         must(doc_.delete_text(target, index, length));
         return *this;
     }
+#endif
 
     value get(const path& target) const {
         value out;

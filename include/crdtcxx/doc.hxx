@@ -489,24 +489,38 @@ public:
     // -- staging: same methods as doc, staging instead of applying --
     [[nodiscard]] tx_chain put(const path& parent, const std::string& key,
                         const value& scalar);
+#ifndef CRDTCXX_NO_COUNTER
     [[nodiscard]] tx_chain put_counter(const path& parent, const std::string& key);
+#endif
     [[nodiscard]] tx_chain make_map(const path& parent, const std::string& key);
     [[nodiscard]] tx_chain make_list(const path& parent, const std::string& key);
+#ifndef CRDTCXX_NO_TEXT
     [[nodiscard]] tx_chain make_text(const path& parent, const std::string& key);
+#endif
     [[nodiscard]] tx_chain insert(const path& parent, std::size_t index,
                            const value& scalar);
+#ifndef CRDTCXX_NO_COUNTER
     [[nodiscard]] tx_chain insert_counter(const path& parent, std::size_t index);
+#endif
     [[nodiscard]] tx_chain make_map_at(const path& parent, std::size_t index);
     [[nodiscard]] tx_chain make_list_at(const path& parent, std::size_t index);
+#ifndef CRDTCXX_NO_TEXT
     [[nodiscard]] tx_chain make_text_at(const path& parent, std::size_t index);
+#endif
     [[nodiscard]] tx_chain move(const path& list, std::size_t from,
                                        std::size_t to);
     [[nodiscard]] tx_chain remove(const path& target);
+#ifndef CRDTCXX_NO_COUNTER
     [[nodiscard]] tx_chain increment(const path& target, std::int64_t delta);
+#endif
+#ifndef CRDTCXX_NO_TEXT
     [[nodiscard]] tx_chain insert_text(const path& target, std::size_t index,
                                 std::string_view text);
+#endif
+#ifndef CRDTCXX_NO_TEXT
     [[nodiscard]] tx_chain delete_text(const path& target, std::size_t index,
                                 std::size_t length);
+#endif
 
     // Apply all staged ops as one atomic group. On any failure nothing
     // applies and the error is returned. Either way the transaction is
@@ -537,49 +551,63 @@ public:
                  const value& scalar) {
         return tx_->put(parent, key, scalar);
     }
+#ifndef CRDTCXX_NO_COUNTER
     tx_chain put_counter(const path& parent, const std::string& key) {
         return tx_->put_counter(parent, key);
     }
+#endif
     tx_chain make_map(const path& parent, const std::string& key) {
         return tx_->make_map(parent, key);
     }
     tx_chain make_list(const path& parent, const std::string& key) {
         return tx_->make_list(parent, key);
     }
+#ifndef CRDTCXX_NO_TEXT
     tx_chain make_text(const path& parent, const std::string& key) {
         return tx_->make_text(parent, key);
     }
+#endif
     tx_chain insert(const path& parent, std::size_t index,
                     const value& scalar) {
         return tx_->insert(parent, index, scalar);
     }
+#ifndef CRDTCXX_NO_COUNTER
     tx_chain insert_counter(const path& parent, std::size_t index) {
         return tx_->insert_counter(parent, index);
     }
+#endif
     tx_chain make_map_at(const path& parent, std::size_t index) {
         return tx_->make_map_at(parent, index);
     }
     tx_chain make_list_at(const path& parent, std::size_t index) {
         return tx_->make_list_at(parent, index);
     }
+#ifndef CRDTCXX_NO_TEXT
     tx_chain make_text_at(const path& parent, std::size_t index) {
         return tx_->make_text_at(parent, index);
     }
+#endif
     tx_chain move(const path& list, std::size_t from, std::size_t to) {
         return tx_->move(list, from, to);
     }
     tx_chain remove(const path& target) { return tx_->remove(target); }
+#ifndef CRDTCXX_NO_COUNTER
     tx_chain increment(const path& target, std::int64_t delta) {
         return tx_->increment(target, delta);
     }
+#endif
+#ifndef CRDTCXX_NO_TEXT
     tx_chain insert_text(const path& target, std::size_t index,
                          std::string_view text) {
         return tx_->insert_text(target, index, text);
     }
+#endif
+#ifndef CRDTCXX_NO_TEXT
     tx_chain delete_text(const path& target, std::size_t index,
                          std::size_t length) {
         return tx_->delete_text(target, index, length);
     }
+#endif
 
     // Commit the transaction (see transaction::commit).
     [[nodiscard]] std::error_code commit() { return tx_->commit(); }
@@ -660,13 +688,17 @@ public:
     // containers and counters have their own ops below.
     [[nodiscard]] std::error_code put(const path& parent, const std::string& key,
                         const value& scalar);
+#ifndef CRDTCXX_NO_COUNTER
     [[nodiscard]] std::error_code put_counter(const path& parent, const std::string& key);
+#endif
     [[nodiscard]] std::error_code make_map(const path& parent, const std::string& key);
     [[nodiscard]] std::error_code make_list(const path& parent, const std::string& key);
     // Insert at `index` in the visible list; index == size appends.
     [[nodiscard]] std::error_code insert(const path& parent, std::size_t index,
                            const value& scalar);
+#ifndef CRDTCXX_NO_COUNTER
     [[nodiscard]] std::error_code insert_counter(const path& parent, std::size_t index);
+#endif
     [[nodiscard]] std::error_code make_map_at(const path& parent, std::size_t index);
     [[nodiscard]] std::error_code make_list_at(const path& parent, std::size_t index);
     // Move the visible element at index `from` of the list at
@@ -685,7 +717,9 @@ public:
     // Remove the map entry or list element at `target` (not the root).
     [[nodiscard]] std::error_code remove(const path& target);
     // Add `delta` to the counter at `target` (may be negative).
+#ifndef CRDTCXX_NO_COUNTER
     [[nodiscard]] std::error_code increment(const path& target, std::int64_t delta);
+#endif
 
     // -- text: a node kind with character-level merging --
     // A text node reads back as a plain string via get()/dump(); it
@@ -700,12 +734,20 @@ public:
     // empty insert, or a delete of length 0, succeeds and creates
     // no op. An index past the end is invalid_argument; a delete
     // length running past the end is clamped to the end.
+#ifndef CRDTCXX_NO_TEXT
     [[nodiscard]] std::error_code make_text(const path& parent, const std::string& key);
+#endif
+#ifndef CRDTCXX_NO_TEXT
     [[nodiscard]] std::error_code make_text_at(const path& parent, std::size_t index);
+#endif
+#ifndef CRDTCXX_NO_TEXT
     [[nodiscard]] std::error_code insert_text(const path& target, std::size_t index,
                                 std::string_view text);
+#endif
+#ifndef CRDTCXX_NO_TEXT
     [[nodiscard]] std::error_code delete_text(const path& target, std::size_t index,
                                 std::size_t length);
+#endif
 
     // -- reads --
     // Snapshot of the visible subtree at `target` (empty path = root).
@@ -889,11 +931,13 @@ public:
             return d.put(parent, key, scalar);
         });
     }
+#ifndef CRDTCXX_NO_COUNTER
     editor& put_counter(const path& parent, const std::string& key) {
         return step([&](detail::doc_core& d) {
             return d.put_counter(parent, key);
         });
     }
+#endif
     editor& make_map(const path& parent, const std::string& key) {
         return step([&](detail::doc_core& d) {
             return d.make_map(parent, key);
@@ -904,22 +948,26 @@ public:
             return d.make_list(parent, key);
         });
     }
+#ifndef CRDTCXX_NO_TEXT
     editor& make_text(const path& parent, const std::string& key) {
         return step([&](detail::doc_core& d) {
             return d.make_text(parent, key);
         });
     }
+#endif
     editor& insert(const path& parent, std::size_t index,
                    const value& scalar) {
         return step([&](detail::doc_core& d) {
             return d.insert(parent, index, scalar);
         });
     }
+#ifndef CRDTCXX_NO_COUNTER
     editor& insert_counter(const path& parent, std::size_t index) {
         return step([&](detail::doc_core& d) {
             return d.insert_counter(parent, index);
         });
     }
+#endif
     editor& make_map_at(const path& parent, std::size_t index) {
         return step([&](detail::doc_core& d) {
             return d.make_map_at(parent, index);
@@ -930,32 +978,40 @@ public:
             return d.make_list_at(parent, index);
         });
     }
+#ifndef CRDTCXX_NO_TEXT
     editor& make_text_at(const path& parent, std::size_t index) {
         return step([&](detail::doc_core& d) {
             return d.make_text_at(parent, index);
         });
     }
+#endif
+#ifndef CRDTCXX_NO_TEXT
     editor& insert_text(const path& target, std::size_t index,
                         std::string_view text) {
         return step([&](detail::doc_core& d) {
             return d.insert_text(target, index, text);
         });
     }
+#endif
+#ifndef CRDTCXX_NO_TEXT
     editor& delete_text(const path& target, std::size_t index,
                         std::size_t length) {
         return step([&](detail::doc_core& d) {
             return d.delete_text(target, index, length);
         });
     }
+#endif
     editor& remove(const path& target) {
         return step(
             [&](detail::doc_core& d) { return d.remove(target); });
     }
+#ifndef CRDTCXX_NO_COUNTER
     editor& increment(const path& target, std::int64_t delta) {
         return step([&](detail::doc_core& d) {
             return d.increment(target, delta);
         });
     }
+#endif
     editor& move(const path& list, std::size_t from, std::size_t to) {
         return step([&](detail::doc_core& d) {
             return d.move(list, from, to);
@@ -1065,10 +1121,12 @@ public:
                                       const value& scalar) {
         return core_.put(parent, key, scalar);
     }
+#ifndef CRDTCXX_NO_COUNTER
     [[nodiscard]] std::error_code put_counter(const path& parent,
                                               const std::string& key) {
         return core_.put_counter(parent, key);
     }
+#endif
     [[nodiscard]] std::error_code make_map(const path& parent,
                                            const std::string& key) {
         return core_.make_map(parent, key);
@@ -1082,10 +1140,12 @@ public:
                                          const value& scalar) {
         return core_.insert(parent, index, scalar);
     }
+#ifndef CRDTCXX_NO_COUNTER
     [[nodiscard]] std::error_code insert_counter(const path& parent,
                                                  std::size_t index) {
         return core_.insert_counter(parent, index);
     }
+#endif
     [[nodiscard]] std::error_code make_map_at(const path& parent,
                                               std::size_t index) {
         return core_.make_map_at(parent, index);
@@ -1101,28 +1161,38 @@ public:
     [[nodiscard]] std::error_code remove(const path& target) {
         return core_.remove(target);
     }
+#ifndef CRDTCXX_NO_COUNTER
     [[nodiscard]] std::error_code increment(const path& target,
                                             std::int64_t delta) {
         return core_.increment(target, delta);
     }
+#endif
+#ifndef CRDTCXX_NO_TEXT
     [[nodiscard]] std::error_code make_text(const path& parent,
                                             const std::string& key) {
         return core_.make_text(parent, key);
     }
+#endif
+#ifndef CRDTCXX_NO_TEXT
     [[nodiscard]] std::error_code make_text_at(const path& parent,
                                                std::size_t index) {
         return core_.make_text_at(parent, index);
     }
+#endif
+#ifndef CRDTCXX_NO_TEXT
     [[nodiscard]] std::error_code insert_text(const path& target,
                                               std::size_t index,
                                               std::string_view text) {
         return core_.insert_text(target, index, text);
     }
+#endif
+#ifndef CRDTCXX_NO_TEXT
     [[nodiscard]] std::error_code delete_text(const path& target,
                                               std::size_t index,
                                               std::size_t length) {
         return core_.delete_text(target, index, length);
     }
+#endif
 
     [[nodiscard]] std::error_code get(const path& target,
                                       value& out) const {
