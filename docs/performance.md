@@ -20,9 +20,9 @@ the parent prefix in place instead of copying it.
 
 | Benchmark | v0.14.0 | v0.15.0 | Change |
 |---|---|---|---:|
-| PathGetDeep (prebuilt path, depth 7) | 166 ns | 72 ns | -57% |
-| PathGetDeepLiteral (path rebuilt per call) | 190 ns | 250 ns | +32% |
-| PathPutDeep (literal parent, depth 6) | 552 ns | 670 ns | +21% |
+| PathGetDeep (prebuilt path, depth 7) | 164 ns | 75 ns | -54% |
+| PathGetDeepLiteral (path rebuilt per call) | 193 ns | 260 ns | +35% |
+| PathPutDeep (literal parent, depth 6) | 572 ns | 645 ns | +13% |
 | PathConstructLiteral (7 segments) | 115 ns | 167 ns | +45% |
 | PathConstructShort (2 segments) | 43 ns | 52 ns | +21% |
 
@@ -32,9 +32,10 @@ copy), while building a literal path pays ~7 ns per
 segment to precompute its hash. Call sites that rebuild
 deep literal paths per call pay the precompute without
 reusing it; call sites that hold paths (the usual shape
-for repeated access) win. Headline benches (MapPutNew,
-MapPutSame, LoadFresh, Save, SessionSyncLarge) stay
-within ±5% of v0.14.0.
+for repeated access) win. Headline benches move a few
+percent against v0.14.0 (MapPutNew +3%, MapPutSame +3%,
+Save +2%, LoadFresh +6%, SessionSyncLarge unchanged) —
+the cost of hashing each literal segment on the way in.
 
 Two dead ends are worth recording: precomputing with
 `std::hash<std::string>` made literal construction ~3x

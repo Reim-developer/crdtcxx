@@ -7,6 +7,7 @@
 // In every case a chain never applies past a failure.
 #include <crdtcxx/crdtcxx.hxx>
 
+#include <cstdint>
 #include <cstdio>
 #include <string>
 

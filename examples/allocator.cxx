@@ -9,6 +9,7 @@
 #include <crdtcxx/crdtcxx.hxx>
 
 #include <cstddef>
+#include <cstdint>
 #include <cstdio>
 #include <string>
 #include <vector>
