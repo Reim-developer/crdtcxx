@@ -55,6 +55,16 @@ if(CRDTCXX_NO_COUNTER)
     target_compile_definitions(crdtcxx PUBLIC CRDTCXX_NO_COUNTER=1)
 endif()
 
+# A toggled build excludes whole subsystems, so targets that
+# exercise them (the main test suite, benchmarks, examples
+# using the excluded APIs) cannot build. They are replaced
+# below: a dedicated toggle test target, and the examples
+# that only use the remaining subsystems.
+set(CRDTCXX_TOGGLED OFF)
+if(CRDTCXX_NO_TEXT OR CRDTCXX_NO_COUNTER)
+    set(CRDTCXX_TOGGLED ON)
+endif()
+
 if(CRDTCXX_BUILD_TESTS)
     include(FetchContent)
     FetchContent_Declare(
@@ -76,6 +86,7 @@ if(CRDTCXX_BUILD_TESTS)
         add_compile_definitions(CRDTCXX_UNDER_SANITIZERS=1)
     endif()
 
+    if(NOT CRDTCXX_TOGGLED)
     add_executable(crdtcxx_tests
         tests/test_smoke.cxx
         tests/test_doc.cxx
@@ -157,9 +168,29 @@ if(CRDTCXX_BUILD_TESTS)
     add_test(NAME corpus_replay_presence
         COMMAND crdtcxx_corpus_replay presence
             ${CRDTCXX_PRESENCE_CORPUS_FILES})
+    else()
+    # Toggled build: the main suite exercises the excluded
+    # APIs, so it is replaced by the toggle boundary tests.
+    add_executable(crdtcxx_toggle_tests tests/test_toggles.cxx)
+    find_package(Threads REQUIRED)
+    target_link_libraries(crdtcxx_toggle_tests PRIVATE crdtcxx
+        GTest::gtest_main Threads::Threads)
+    if(MSVC)
+        target_compile_options(crdtcxx_toggle_tests PRIVATE /W4 /WX)
+    else()
+        target_compile_options(crdtcxx_toggle_tests PRIVATE
+            -Wall -Wextra -Werror)
+    endif()
+    include(GoogleTest)
+    gtest_discover_tests(crdtcxx_toggle_tests)
+    endif()
 endif()
 
 if(CRDTCXX_BUILD_EXAMPLES)
+    # The demo and several examples use the counter API, and
+    # the text example uses the text API; each is built only
+    # when its subsystem is present.
+    if(NOT CRDTCXX_NO_COUNTER)
     add_executable(crdtcxx_demo examples/demo.cxx)
     target_link_libraries(crdtcxx_demo PRIVATE crdtcxx)
     if(MSVC)
@@ -170,11 +201,21 @@ if(CRDTCXX_BUILD_EXAMPLES)
     if(CRDTCXX_BUILD_TESTS)
         add_test(NAME demo COMMAND crdtcxx_demo)
     endif()
+    endif()
 
     # One small example per feature (see examples/). Each is its own
     # executable and, when tests are on, its own ctest entry, so an
     # example that stops compiling or running fails the suite.
-    foreach(CRDTCXX_EXAMPLE basic counter list text transaction patches sync snapshot undo paths todo checked sync_doc sync_session move presence fluent allocator)
+    set(CRDTCXX_EXAMPLES list transaction sync undo todo checked
+        move presence allocator)
+    if(NOT CRDTCXX_NO_COUNTER)
+        list(APPEND CRDTCXX_EXAMPLES basic counter fluent patches
+            paths snapshot sync_doc sync_session)
+    endif()
+    if(NOT CRDTCXX_NO_TEXT)
+        list(APPEND CRDTCXX_EXAMPLES text)
+    endif()
+    foreach(CRDTCXX_EXAMPLE ${CRDTCXX_EXAMPLES})
         add_executable(crdtcxx_example_${CRDTCXX_EXAMPLE}
             examples/${CRDTCXX_EXAMPLE}.cxx)
         target_link_libraries(crdtcxx_example_${CRDTCXX_EXAMPLE}
@@ -191,11 +232,13 @@ if(CRDTCXX_BUILD_EXAMPLES)
                 COMMAND crdtcxx_example_${CRDTCXX_EXAMPLE})
         endif()
     endforeach()
-    find_package(Threads REQUIRED)
-    target_link_libraries(crdtcxx_example_sync_doc PRIVATE Threads::Threads)
+    if(NOT CRDTCXX_NO_COUNTER)
+        find_package(Threads REQUIRED)
+        target_link_libraries(crdtcxx_example_sync_doc PRIVATE Threads::Threads)
+    endif()
 endif()
 
-if(CRDTCXX_BUILD_BENCHMARKS)
+if(CRDTCXX_BUILD_BENCHMARKS AND NOT CRDTCXX_TOGGLED)
     include(FetchContent)
     FetchContent_Declare(
         googlebenchmark

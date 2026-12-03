@@ -1253,6 +1253,10 @@ A toggled build therefore fails cleanly on a full build's
 bytes instead of misreading them; map/list traffic is
 unaffected. The compile definitions are `PUBLIC`, so CMake
 consumers see the same API the library was built with.
+Building the project itself with a toggle on replaces the
+main test suite (which exercises the excluded APIs) with
+toggle boundary tests and builds only the examples that
+use the remaining subsystems.
 
 ## `crdt::sync_session` (convergence over your transport)
 
