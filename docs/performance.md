@@ -1,5 +1,58 @@
 # crdtcxx performance
 
+## v0.14.0
+
+v0.14.0 adds the list move operation, the presence module,
+and hardening (a sanitizer CI job, a stability contract,
+and three fuzz-found correctness fixes). The move operation
+adds a position claim (stamp + anchor) to every list
+element; sibling order now compares claim stamps instead of
+element ids, which costs one extra comparison on the insert
+path. Numbers are CPU-time medians of 3 interleaved runs
+per version (each run the median of 3 repetitions), g++
+13.3.0 Release, this machine, measured while fuzz campaigns
+shared the VM — read small deltas against the ±10% noise
+floor.
+
+### Before / after
+
+| Benchmark | v0.13.1 | v0.14.0 | Change |
+|---|---|---|---:|
+| Save (100k ops) | 18.3 ms | 18.0 ms | -2% |
+| LoadFresh (100k ops) | 59.5 ms | 60.6 ms | +2% |
+| SessionSyncLarge (100k ops) | 170 ms | 171 ms | +1% |
+| MoveMiddle (200 moves, 10k list) | — | 440 ms | new |
+| MoveSyncConcurrent (200 moves + 100 merges) | — | 144 ms | new |
+
+The existing paths stay within noise of v0.13.1. Two
+regressions were caught and fixed during the round: the
+version-2 op normalization built a hash map over the whole
+log on every ingest (SessionSyncLarge +123%), and a
+session re-announce nudge cost a full update resend per
+sync round (+79%). Both are now off the hot path —
+normalization runs only when a batch actually carries
+version-2 ops, and the nudge fires only on the
+equal-but-pending case it was designed for.
+
+### What a move costs
+
+MoveMiddle moves a mid-list element across half of a
+10,000-element list 200 times: 2.2 ms per move. The bench
+list is append-built, so it is a chain — each element's
+parent is its predecessor — and the element at index 2500
+carries a ~7,500-element descendant segment. A move
+relocates the whole segment in the visible sequence and
+emits one patch per relocated visible element, so the cost
+scales with the segment, not the list: moving a leaf
+element (no descendants) is a treap split/merge plus a
+sibling relink, independent of list size. A move that forms
+a position cycle rebuilds that list's order
+deterministically instead — O(n log n) in the list's
+element count — which is the rare path; ordinary acyclic
+moves stay incremental. MoveSyncConcurrent (two docs
+moving in the same region and merging 100 times) runs at
+~1,400 moves/s including the merges.
+
 ## v0.13.0
 
 v0.13.0 is a performance round; no wire format or API
