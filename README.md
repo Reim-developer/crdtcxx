@@ -146,6 +146,6 @@ compatibility contract.
 
 ## License
 
-Dual-licensed under the MIT License and the Apache License 2.0.
-See `LICENSE-MIT` and `LICENSE-APACHE`. Attribution notices are in
-the `NOTICE` file.
+Licensed under the Apache License, Version 2.0. See
+[LICENSE](LICENSE) for the license text and [NOTICE](NOTICE)
+for attribution notices.
